@@ -2940,7 +2940,10 @@ const LONG_POLLING_DURATION: Duration = Duration::from_secs(1);
 /// catches up and the backlog stays near `n`. Slow-served hits (promotions),
 /// misses, sets and deletes are always sent. The policy sees fewer recency
 /// updates while the worker is behind (LRU on the Meta replay: the same miss
-/// ratio to 5 digits). `HybridStats::shed_gets` / `shed_spells` count it.
+/// ratio to 5 digits). With `PAPER_WORKER_SHED_SAMPLE=<k>` (k >= 2) one
+/// fast-served get in k per client thread is still sent while shedding, so
+/// the policy keeps a sample of the hits; unset, all are shed.
+/// `HybridStats::shed_gets` / `shed_spells` / `shed_active_ns` count it.
 ///
 /// `PAPER_WORKER_PASS_EVENTS=<n>` bounds the symptom instead: a pass takes at
 /// most `n` events, so the copy, the evictions, the publication and the
@@ -2980,6 +2983,23 @@ pub(crate) mod worker_load {
 		*EVENTS.get_or_init(|| parse(std::env::var("PAPER_WORKER_SHED_EVENTS").ok().as_deref()))
 	}
 
+	/// While shedding, one fast-served get in this many is still sent
+	/// (`PAPER_WORKER_SHED_SAMPLE`, at least 2); `usize::MAX` -- none -- when
+	/// unset, 0, 1 or not a whole number.
+	pub fn shed_sample() -> usize {
+		static SAMPLE: OnceLock<usize> = OnceLock::new();
+
+		*SAMPLE.get_or_init(|| sample(std::env::var("PAPER_WORKER_SHED_SAMPLE").ok().as_deref()))
+	}
+
+	/// `shed_sample` for a value of the variable.
+	pub fn sample(value: Option<&str>) -> usize {
+		match parse(value) {
+			k if k >= 2 && k != usize::MAX => k,
+			_ => usize::MAX,
+		}
+	}
+
 	/// Whether shedding should be `on` after a pass that found `backlog`
 	/// events, under `threshold`: on at the threshold, off under a quarter of
 	/// it.
@@ -3014,6 +3034,16 @@ pub(crate) mod worker_load {
 			assert!(shed(true, 250, 1_000));
 			assert!(!shed(true, 249, 1_000));
 			assert!(!shed(false, 0, usize::MAX), "off never turns on");
+		}
+
+		#[test]
+		fn the_shed_sample_is_at_least_two_or_none() {
+			assert_eq!(sample(None), usize::MAX);
+			assert_eq!(sample(Some("0")), usize::MAX);
+			assert_eq!(sample(Some("1")), usize::MAX);
+			assert_eq!(sample(Some("x")), usize::MAX);
+			assert_eq!(sample(Some("2")), 2);
+			assert_eq!(sample(Some("8")), 8);
 		}
 	}
 }

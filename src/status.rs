@@ -1069,6 +1069,7 @@ impl AtomicStatus {
 			max_waiters: gate.max_waiters,
 			shed_gets: gate.shed_gets,
 			shed_spells: gate.shed_spells,
+			shed_active_ns: gate.shed_active_ns,
 			waiters: gate.waiters,
 			reserved_bytes: gate.reserved,
 			band_s: gate.bands.s,

@@ -340,6 +340,7 @@ pub struct HybridStats {
 	/// and the spells of it.
 	pub shed_gets: u64,
 	pub shed_spells: u64,
+	pub shed_active_ns: u64,
 
 	/// Gauges: sets waiting in the bytes lane now, and the bytes admitted sets
 	/// hold reserved until their values are built.

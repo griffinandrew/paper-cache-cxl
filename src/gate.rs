@@ -904,6 +904,11 @@ pub(crate) struct Gate {
 	shed: AtomicBool,
 	shed_gets: Sharded,
 	shed_spells: AtomicU64,
+
+	/// Nanoseconds (since `obs_born`) the current spell began, and the
+	/// nanoseconds of the spells that have ended.
+	shed_on_at: AtomicU64,
+	shed_active_ns: AtomicU64,
 	gate_waits: AtomicU64,
 	gate_wait_ns_total: AtomicU64,
 	gate_wait_ns_max: AtomicU64,
@@ -1020,6 +1025,8 @@ impl Default for Gate {
 			shed: AtomicBool::new(false),
 			shed_gets: Sharded::new(),
 			shed_spells: AtomicU64::new(0),
+			shed_on_at: AtomicU64::new(0),
+			shed_active_ns: AtomicU64::new(0),
 			gate_waits: AtomicU64::new(0),
 			gate_wait_ns_total: AtomicU64::new(0),
 			gate_wait_ns_max: AtomicU64::new(0),
@@ -1137,6 +1144,7 @@ pub(crate) struct GateStats {
 	pub(crate) max_waiters: u64,
 	pub(crate) shed_gets: u64,
 	pub(crate) shed_spells: u64,
+	pub(crate) shed_active_ns: u64,
 	pub(crate) waiters: u64,
 	pub(crate) reserved: u64,
 	pub(crate) bands: Bands,
@@ -1423,6 +1431,7 @@ impl Gate {
 			&self.near_kicks,
 			&self.max_waiters,
 			&self.shed_spells,
+			&self.shed_active_ns,
 			&self.promo_gated,
 			&self.promo_gated_bytes,
 			&self.promo_retried,
@@ -1442,6 +1451,11 @@ impl Gate {
 
 		self.gate_slow_paths.reset();
 		self.shed_gets.reset();
+
+		// A spell in progress is timed from the wipe on.
+		if self.shedding() {
+			self.shed_on_at.store(self.obs_born.elapsed().as_nanos() as u64, Ordering::Relaxed);
+		}
 	}
 
 	pub(crate) fn stats(&self) -> GateStats {
@@ -1479,6 +1493,7 @@ impl Gate {
 			max_waiters: self.max_waiters.load(Ordering::Relaxed),
 			shed_gets: self.shed_gets.sum(),
 			shed_spells: self.shed_spells.load(Ordering::Relaxed),
+			shed_active_ns: self.shed_active_ns(),
 			waiters: self.bytes_lane.len() as u64,
 			reserved: self.reserved.load(Ordering::Relaxed),
 			bands: self.bands(),
@@ -2257,11 +2272,37 @@ impl Gate {
 		self.shed.load(Ordering::Relaxed)
 	}
 
-	/// The policy worker's decision for its pass; a spell counted as it
-	/// begins.
+	/// The policy worker's decision for its pass: written only when it
+	/// changes; a spell counted, and timed, from when it begins.
 	pub(crate) fn set_shedding(&self, on: bool) {
-		if self.shed.swap(on, Ordering::Relaxed) != on && on {
-			self.shed_spells.fetch_add(1, Ordering::Relaxed);
+		if self.shed.load(Ordering::Relaxed) == on {
+			return;
+		}
+
+		let now = self.obs_born.elapsed().as_nanos() as u64;
+
+		match on {
+			true => {
+				self.shed_spells.fetch_add(1, Ordering::Relaxed);
+				self.shed_on_at.store(now, Ordering::Relaxed);
+			},
+
+			false => {
+				let since = self.shed_on_at.load(Ordering::Relaxed);
+				self.shed_active_ns.fetch_add(now.saturating_sub(since), Ordering::Relaxed);
+			},
+		}
+
+		self.shed.store(on, Ordering::Relaxed);
+	}
+
+	/// Nanoseconds spent shedding, the current spell included.
+	pub(crate) fn shed_active_ns(&self) -> u64 {
+		let ended = self.shed_active_ns.load(Ordering::Relaxed);
+
+		match self.shedding() {
+			true => ended + (self.obs_born.elapsed().as_nanos() as u64).saturating_sub(self.shed_on_at.load(Ordering::Relaxed)),
+			false => ended,
 		}
 	}
 

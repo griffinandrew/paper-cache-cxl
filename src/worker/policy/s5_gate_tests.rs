@@ -1236,7 +1236,11 @@ fn shedding_under_a_backlog(n: usize, reads: usize) -> (bool, u64, bool, u64) {
 	let passes = cache.status.policy_worker_passes();
 	wait_for("a pass after it", Duration::from_secs(10), || cache.status.policy_worker_passes() > passes + 1);
 
-	(shed_during, shed_gets, gate.shedding(), cache.hybrid_stats().shed_spells)
+	let stats = cache.hybrid_stats();
+
+	assert!(!shed_during || stats.shed_active_ns > 0, "a spell with no time");
+
+	(shed_during, shed_gets, gate.shedding(), stats.shed_spells)
 }
 
 /// `PAPER_WORKER_SHED_EVENTS` (`worker_load`): while the policy worker's
@@ -1259,6 +1263,26 @@ fn fast_gets_are_shed_while_the_worker_is_backlogged() {
 			assert_eq!(shed, 100, "every fast-served get during the backlog is shed");
 			assert!(!after, "the gate still sheds after the backlog drained");
 			assert_eq!(spells, 1);
+		},
+	);
+}
+
+/// `PAPER_WORKER_SHED_SAMPLE`: while shedding, one fast-served get in k per
+/// thread is still sent -- 100 reads on one thread at k = 4 shed 75.
+#[test]
+fn a_shed_sample_still_sends_one_get_in_k() {
+	super::test_support::alone_in_with_env(
+		module_path!(),
+		"a_shed_sample_still_sends_one_get_in_k",
+		&[("PAPER_WORKER_SHED_EVENTS", "1000"), ("PAPER_WORKER_SHED_SAMPLE", "4")],
+		|| {
+			assert_eq!(crate::worker::shed_sample(), 4);
+
+			let (during, shed, after, spells) = shedding_under_a_backlog(2_000, 100);
+
+			eprintln!("sampled shedding: during {during}, {shed} shed, after {after}, {spells} spells");
+			assert!(during && !after);
+			assert_eq!(shed, 75, "one get in four is sent");
 		},
 	);
 }

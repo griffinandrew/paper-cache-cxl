@@ -1096,13 +1096,27 @@ where
 
 	/// A read's `Get`: not sent for a hit served from the FAST tier while the
 	/// policy worker sheds them (`worker::policy::worker_load`, off unless
-	/// `PAPER_WORKER_SHED_EVENTS` is set) -- one relaxed load otherwise.
+	/// `PAPER_WORKER_SHED_EVENTS` is set) -- one relaxed load otherwise --
+	/// except one in `PAPER_WORKER_SHED_SAMPLE` per thread, if that is set.
 	#[inline]
 	fn send_get(&self, hashed_key: HashedKey, served: Option<Tier>) -> Result<(), CacheError> {
 		#[cfg(feature = "hybrid_cache_common")]
 		if matches!(served, Some(Tier::Fast)) && self.status.gate().shedding() {
-			self.status.gate().count_shed();
-			return Ok(());
+			thread_local! {
+				static TICK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+			}
+
+			let sample = crate::worker::shed_sample();
+			let send = sample != usize::MAX && TICK.with(|tick| {
+				let n = tick.get() + 1;
+				tick.set(if n >= sample { 0 } else { n });
+				n >= sample
+			});
+
+			if !send {
+				self.status.gate().count_shed();
+				return Ok(());
+			}
 		}
 
 		self.broadcast(WorkerEvent::Get(hashed_key, served))
