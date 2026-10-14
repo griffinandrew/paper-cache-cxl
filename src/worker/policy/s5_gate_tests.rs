@@ -1124,6 +1124,158 @@ fn a_backlogged_worker_is_not_a_stall() {
 	});
 }
 
+/// Holds a gated LRU cache's policy worker while `n` gets queue, releases it,
+/// and returns the passes it took to handle them and how many of those were
+/// WHOLE passes for the watchdog.
+fn passes_for_a_backlog(n: usize) -> (u64, u64) {
+	let cache = cache(PaperPolicy::LruCompactHybrid, gated(Duration::from_secs(2), OnStall::Error));
+	let gate = cache.status.gate();
+
+	// Held at the top of its loop, before it takes the channel (a worker on
+	// its 1 s idle poll gets there within it).
+	let hold = test_hooks::hold_workers();
+	thread::sleep(Duration::from_millis(1_200));
+
+	let events = gate.worker_progress();
+	let passes = cache.status.policy_worker_passes();
+	let whole = gate.passes();
+
+	for key in 0..n as u64 {
+		let _ = cache.get(&key);
+	}
+
+	drop(hold);
+
+	wait_for("the backlog to be handled", Duration::from_secs(30), || gate.worker_progress() >= events + n as u64);
+	wait_for("a whole pass after it", Duration::from_secs(10), || gate.passes() > whole);
+
+	(cache.status.policy_worker_passes() - passes, gate.passes() - whole)
+}
+
+/// `PAPER_WORKER_PASS_EVENTS` (`worker_load`): a tiered cache's policy worker
+/// takes a backlog that many events at a time -- three and a half bounds of
+/// gets, queued while it is held, in at least four passes, each with its
+/// evictions, publication and resettle -- and the three that hit the bound
+/// are not WHOLE passes for the watchdog, which counts only a pass that took
+/// the channel as it stood (`a_backlogged_worker_is_not_a_stall`).
+#[test]
+fn a_pass_bound_takes_a_backlog_in_bounded_passes() {
+	super::test_support::alone_in_with_env(
+		module_path!(),
+		"a_pass_bound_takes_a_backlog_in_bounded_passes",
+		&[("PAPER_WORKER_PASS_EVENTS", "4096")],
+		|| {
+			assert_eq!(super::worker_load::pass_events(), 4_096);
+
+			let n = 3 * 4_096 + 2_048;
+			let (passes, whole) = passes_for_a_backlog(n);
+
+			eprintln!("bounded passes: {n} events in {passes} passes, {whole} whole");
+			assert!(passes >= 4, "{n} events in {passes} passes: the pass is not bounded at 4096");
+			assert!(passes - whole >= 3, "{passes} passes, {whole} whole: a pass that hit the bound counted as whole");
+		},
+	);
+}
+
+/// No `PAPER_WORKER_PASS_EVENTS`: no bound, the behaviour before it -- the same
+/// backlog is one pass, and a whole one.
+#[test]
+fn without_a_pass_bound_a_backlog_is_one_pass() {
+	alone("without_a_pass_bound_a_backlog_is_one_pass", || {
+		assert_eq!(super::worker_load::pass_events(), usize::MAX, "PAPER_WORKER_PASS_EVENTS is unset in the tests");
+
+		let n = 3 * 4_096 + 2_048;
+		let (passes, whole) = passes_for_a_backlog(n);
+
+		eprintln!("unbounded: {n} events in {passes} passes, {whole} whole");
+		assert!(passes <= 2, "{n} events in {passes} passes with no bound");
+		assert_eq!(passes, whole, "an unbounded pass is a whole pass");
+	});
+}
+
+/// A slowed worker held behind `n` gets of absent keys, then released; while
+/// it works through them the test reads a FAST key `reads` times. Returns
+/// (whether the gate shed while the backlog lasted, the fast gets it shed
+/// then, whether it still sheds after the backlog, the stats' spells).
+fn shedding_under_a_backlog(n: usize, reads: usize) -> (bool, u64, bool, u64) {
+	let _flush = test_hooks::no_flush();
+	let cache = cache(PaperPolicy::LruCompactHybrid, gated(Duration::from_secs(5), OnStall::Error));
+	let gate = cache.status.gate();
+
+	cache.set(u64::MAX, &value(1), None).expect("a set into an empty tier");
+	wait_for("the key to be fast", Duration::from_secs(10), || cache.hybrid_stats().fast_objects == 1);
+
+	let hold = test_hooks::hold_workers();
+	thread::sleep(Duration::from_millis(1_200));
+
+	for key in 0..n as u64 {
+		let _ = cache.get(&key);
+	}
+
+	// ~1 ms an event: the backlog lasts seconds once the worker takes it.
+	let slow = test_hooks::slow_worker(Duration::from_millis(1));
+	let events = gate.worker_progress();
+
+	drop(hold);
+
+	wait_for("the worker to take the backlog", Duration::from_secs(10), || gate.worker_progress() > events);
+
+	let shed_during = gate.shedding();
+
+	for _ in 0..reads {
+		cache.get(&u64::MAX).expect("the fast key is a hit");
+	}
+
+	let shed_gets = cache.hybrid_stats().shed_gets;
+
+	drop(slow);
+
+	wait_for("the backlog to be handled", Duration::from_secs(60), || gate.worker_progress() >= events + n as u64);
+
+	// The pass after the backlog sees an empty channel.
+	let passes = cache.status.policy_worker_passes();
+	wait_for("a pass after it", Duration::from_secs(10), || cache.status.policy_worker_passes() > passes + 1);
+
+	(shed_during, shed_gets, gate.shedding(), cache.hybrid_stats().shed_spells)
+}
+
+/// `PAPER_WORKER_SHED_EVENTS` (`worker_load`): while the policy worker's
+/// backlog is at least the threshold, a hit served from the fast tier sends
+/// it no `Get` (counted), and once the backlog has drained it sends them
+/// again.
+#[test]
+fn fast_gets_are_shed_while_the_worker_is_backlogged() {
+	super::test_support::alone_in_with_env(
+		module_path!(),
+		"fast_gets_are_shed_while_the_worker_is_backlogged",
+		&[("PAPER_WORKER_SHED_EVENTS", "1000")],
+		|| {
+			assert_eq!(super::worker_load::shed_events(), 1_000);
+
+			let (during, shed, after, spells) = shedding_under_a_backlog(2_000, 100);
+
+			eprintln!("shedding: during {during}, {shed} shed, after {after}, {spells} spells");
+			assert!(during, "a 2,000-event backlog over a 1,000 threshold did not shed");
+			assert_eq!(shed, 100, "every fast-served get during the backlog is shed");
+			assert!(!after, "the gate still sheds after the backlog drained");
+			assert_eq!(spells, 1);
+		},
+	);
+}
+
+/// No `PAPER_WORKER_SHED_EVENTS`: nothing is shed, however deep the backlog.
+#[test]
+fn without_a_shed_threshold_nothing_is_shed() {
+	alone("without_a_shed_threshold_nothing_is_shed", || {
+		assert_eq!(super::worker_load::shed_events(), usize::MAX, "PAPER_WORKER_SHED_EVENTS is unset in the tests");
+
+		let (during, shed, after, spells) = shedding_under_a_backlog(2_000, 100);
+
+		assert!(!during && !after, "the gate shed with no threshold");
+		assert_eq!((shed, spells), (0, 0));
+	});
+}
+
 /// A HUNG worker is a stall (the correctness review): with nothing freed and
 /// the worker held -- no pass ended, no event handled -- a waiting set errs
 /// after five windows, while the worker is still held. (A late worker, held

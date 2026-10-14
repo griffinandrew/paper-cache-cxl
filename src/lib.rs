@@ -659,7 +659,7 @@ where
 		};
 
 
-		self.broadcast(WorkerEvent::Get(hashed_key, served))?;
+		self.send_get(hashed_key, served)?;
 
 		result
 	}
@@ -720,7 +720,7 @@ where
 			},
 		};
 
-		self.broadcast(WorkerEvent::Get(hashed_key, served))?;
+		self.send_get(hashed_key, served)?;
 
 		result
 	}
@@ -1092,6 +1092,20 @@ where
 
 	fn broadcast(&self, event: WorkerEvent) -> Result<(), CacheError> {
 		self.workers.send(event)
+	}
+
+	/// A read's `Get`: not sent for a hit served from the FAST tier while the
+	/// policy worker sheds them (`worker::policy::worker_load`, off unless
+	/// `PAPER_WORKER_SHED_EVENTS` is set) -- one relaxed load otherwise.
+	#[inline]
+	fn send_get(&self, hashed_key: HashedKey, served: Option<Tier>) -> Result<(), CacheError> {
+		#[cfg(feature = "hybrid_cache_common")]
+		if matches!(served, Some(Tier::Fast)) && self.status.gate().shedding() {
+			self.status.gate().count_shed();
+			return Ok(());
+		}
+
+		self.broadcast(WorkerEvent::Get(hashed_key, served))
 	}
 
 	fn hash_key(&self, key: &K) -> HashedKey {

@@ -2911,6 +2911,113 @@ const SET_RECENCY_DURATION: Duration = Duration::from_secs(5);
 const SHORT_POLLING_DURATION: Duration = Duration::from_millis(1);
 const LONG_POLLING_DURATION: Duration = Duration::from_secs(1);
 
+/// The policy worker's two defences against falling behind its channel --
+/// both off unless their variable is set (read once per process), both for a
+/// TIERED cache's worker only (a flat cache's is unchanged).
+///
+/// Why: every read sends the worker a `Get` and every write a `Set`, over an
+/// unbounded channel, and one thread handles them all. When the clients send
+/// faster than it handles them -- the Meta kvcache_202401 replay at ~2M
+/// gets/s with 8 clients, on a layout with more usable fast room (more fast
+/// hits, faster clients) -- its backlog grows to 5-8M events, and:
+///
+///   * the backlog's unbooked set bytes hold P above the settle target S (P -
+///     S = the bytes of the sets the worker has not seen), up to the byte
+///     gate's close level B;
+///   * a pass takes the whole backlog -- a 0.1-0.3 s copy out of the channel,
+///     then 2.5-4 s of events -- and its `apply_evictions` then evicts what
+///     the clients inserted meanwhile in one loop (240-450K victims, 0.3-0.7
+///     s). Neither the copy nor the loop handles an event, so nothing is
+///     settled and no demotion decided while the fast-path sets keep charging
+///     P: every set waits at the gate until the next pass reaches its events
+///     (`gate_wait_ns_max` 0.3-0.7 s; the queued events are also DRAM no
+///     budget counts, ~60 B each).
+///
+/// `PAPER_WORKER_SHED_EVENTS=<n>` removes the cause: while the backlog is at
+/// least `n` events (until it falls under `n / 4`) a hit served from the FAST
+/// tier sends no `Get` -- a recency update of a key already fast, the bulk of
+/// the traffic (~90% of the events at these hit ratios) -- so the worker
+/// catches up and the backlog stays near `n`. Slow-served hits (promotions),
+/// misses, sets and deletes are always sent. The policy sees fewer recency
+/// updates while the worker is behind (LRU on the Meta replay: the same miss
+/// ratio to 5 digits). `HybridStats::shed_gets` / `shed_spells` count it.
+///
+/// `PAPER_WORKER_PASS_EVENTS=<n>` bounds the symptom instead: a pass takes at
+/// most `n` events, so the copy, the evictions, the publication and the
+/// resettle all keep their cadence however deep the backlog, and no set waits
+/// for more than a pass of `n` events. It does not make the worker faster: a
+/// worker still behind holds P at B, and the sets then wait often and briefly
+/// instead of rarely and long (measured: max 0.5 s -> 14 ms, p99.9 35 us ->
+/// 1.1 ms at n = 16384). A pass that hit the bound does not park, and is not a
+/// WHOLE pass for the byte gate's watchdog (`Gate::end_pass`): it did not take
+/// the channel as it stood, so a worker behind its channel still never counts
+/// as caught up (`gate::STALL_PASSES`).
+#[cfg_attr(not(feature = "hybrid_cache_common"), allow(dead_code))]
+pub(crate) mod worker_load {
+	use std::sync::OnceLock;
+
+	/// A threshold variable's value (`None`: unset): `usize::MAX` -- off --
+	/// when unset, empty, 0 or not a whole number.
+	pub fn parse(value: Option<&str>) -> usize {
+		match value.map(str::trim).map(str::parse::<usize>) {
+			Some(Ok(events)) if events > 0 => events,
+			_ => usize::MAX,
+		}
+	}
+
+	/// The most events one pass takes (`PAPER_WORKER_PASS_EVENTS`).
+	pub fn pass_events() -> usize {
+		static EVENTS: OnceLock<usize> = OnceLock::new();
+
+		*EVENTS.get_or_init(|| parse(std::env::var("PAPER_WORKER_PASS_EVENTS").ok().as_deref()))
+	}
+
+	/// The backlog at which fast-served gets are shed
+	/// (`PAPER_WORKER_SHED_EVENTS`).
+	pub fn shed_events() -> usize {
+		static EVENTS: OnceLock<usize> = OnceLock::new();
+
+		*EVENTS.get_or_init(|| parse(std::env::var("PAPER_WORKER_SHED_EVENTS").ok().as_deref()))
+	}
+
+	/// Whether shedding should be `on` after a pass that found `backlog`
+	/// events, under `threshold`: on at the threshold, off under a quarter of
+	/// it.
+	pub fn shed(on: bool, backlog: usize, threshold: usize) -> bool {
+		match on {
+			false => backlog >= threshold,
+			true => backlog >= threshold / 4,
+		}
+	}
+
+	#[cfg(test)]
+	mod tests {
+		use super::*;
+
+		#[test]
+		fn the_worker_load_thresholds_parse_and_default_off() {
+			assert_eq!(parse(None), usize::MAX);
+			assert_eq!(parse(Some("")), usize::MAX);
+			assert_eq!(parse(Some(" ")), usize::MAX);
+			assert_eq!(parse(Some("x")), usize::MAX);
+			assert_eq!(parse(Some("-3")), usize::MAX);
+			assert_eq!(parse(Some("0")), usize::MAX, "0 is off");
+			assert_eq!(parse(Some("1")), 1);
+			assert_eq!(parse(Some(" 65536 ")), 65_536);
+		}
+
+		#[test]
+		fn shedding_turns_on_at_the_threshold_and_off_under_a_quarter() {
+			assert!(!shed(false, 999, 1_000));
+			assert!(shed(false, 1_000, 1_000));
+			assert!(shed(true, 1_000, 1_000));
+			assert!(shed(true, 250, 1_000));
+			assert!(!shed(true, 249, 1_000));
+			assert!(!shed(false, 0, usize::MAX), "off never turns on");
+		}
+	}
+}
+
 pub struct PolicyWorker<K, V> {
 	listener: Receiver<WorkerEvent>,
 
@@ -3143,7 +3250,31 @@ where
 			crate::gate::test_hooks::worker_hold();
 
 			events.clear();
-			events.extend(self.listener.try_iter());
+
+			// A tiered cache's pass takes at most `worker_load::pass_events()`
+			// of them (all, unless the variable is set); a flat cache's, all.
+			#[cfg(feature = "hybrid_cache_common")]
+			let bound = match self.tier_migration {
+				true => worker_load::pass_events(),
+				false => usize::MAX,
+			};
+			#[cfg(not(feature = "hybrid_cache_common"))]
+			let bound = usize::MAX;
+
+			events.extend(self.listener.try_iter().take(bound));
+
+			let backlogged = events.len() >= bound;
+
+			// Fast-served gets shed while the backlog is deep (off unless
+			// `PAPER_WORKER_SHED_EVENTS` is set).
+			#[cfg(feature = "hybrid_cache_common")]
+			if self.tier_migration && worker_load::shed_events() != usize::MAX {
+				let gate = self.status.gate();
+				let backlog = events.len() + self.listener.len();
+				let on = worker_load::shed(gate.shedding(), backlog, worker_load::shed_events());
+
+				gate.set_shedding(on);
+			}
 
 			// Whether this pass's slow-served hits may heal with the
 			// corrections off: the gate's configuration, once per pass.
@@ -3323,8 +3454,12 @@ where
 
 				// A WHOLE pass ended -- this batch's events, the evictions, the
 				// publication and its resettle -- what the byte gate's watchdog
-				// counts (`gate::STALL_PASSES`); no other publication is one.
-				self.status.gate().end_pass();
+				// counts (`gate::STALL_PASSES`); no other publication is one. A
+				// pass that hit `worker_load::pass_events` took only part of
+				// the channel, and is not one.
+				if !backlogged {
+					self.status.gate().end_pass();
+				}
 			}
 
 			// Once per pass: push this thread's retired values into the global
@@ -3351,7 +3486,7 @@ where
 			#[cfg(test)]
 			self.status.record_policy_worker_pass();
 
-			self.delay_event_loop(now, has_current_set);
+			self.delay_event_loop(now, has_current_set, backlogged);
 		}
 	}
 }
@@ -4857,7 +4992,17 @@ where
 	/// does not park: the first set after an idle spell is taken at once, in
 	/// both stores. Nor does it park long while a set waits in either of the
 	/// gate's lanes: it polls SHORT then (S5 B2).
-	fn delay_event_loop(&mut self, now: Instant, has_current_set: bool) {
+	fn delay_event_loop(&mut self, now: Instant, has_current_set: bool, backlogged: bool) {
+		// A pass that hit `worker_load::pass_events`: the next one's events
+		// are waiting.
+		if backlogged {
+			if has_current_set {
+				self.last_set_time = Some(now);
+			}
+
+			return;
+		}
+
 		let delay = polling_delay(now, self.last_set_time, has_current_set);
 
 		// S5 B2: SHORT while a set waits in either lane -- every pass resettles
