@@ -2412,7 +2412,7 @@ mod tests {
 		let fast_node = node_of(fast.bytes().as_ptr());
 		let slow_node = node_of(slow.bytes().as_ptr());
 
-		assert_eq!(fast_node, NODE_FAST as i32, "a fast value must be on node {NODE_FAST}, not {fast_node}");
+		assert_eq!(fast_node, numa_alloc::fast_node_physical() as i32, "a fast value must be on node {NODE_FAST}, not {fast_node}");
 		assert_eq!(slow_node, NODE_SLOW as i32, "a slow value must be on node {NODE_SLOW}, not {slow_node}");
 	}
 
@@ -2425,7 +2425,7 @@ mod tests {
 	#[test]
 	#[cfg(not(feature = "stock_jemalloc"))]
 	fn a_slow_value_keeps_its_count_in_dram_and_its_item_on_the_slow_node() {
-		use crate::numa_alloc::{self, NODE_FAST, NODE_SLOW, tests::node_of};
+		use crate::numa_alloc::{self, NODE_SLOW, tests::node_of};
 
 		assert!(numa_alloc::init(), "the node-0 and node-1 arena pools must build");
 
@@ -2449,7 +2449,7 @@ mod tests {
 		let tail_node = node_of(&slow.bytes()[bytes.len() - 1]);
 
 		assert_eq!(
-			header_node, NODE_FAST as i32,
+			header_node, numa_alloc::fast_node_physical() as i32,
 			"the count and the tag must stay in DRAM: header on node {header_node}",
 		);
 		assert_eq!(item_node, NODE_SLOW as i32, "the length and expiry must tier: item on node {item_node}");
@@ -2461,8 +2461,8 @@ mod tests {
 		// is DRAM like every header.
 		let fast = slow.migrated_to(Tier::Fast);
 
-		assert_eq!(node_of(fast.raw() as *const u8), NODE_FAST as i32, "a promoted header is in DRAM");
-		assert_eq!(node_of(fast.item_ptr() as *const u8), NODE_FAST as i32, "a promoted item is in DRAM");
+		assert_eq!(node_of(fast.raw() as *const u8), numa_alloc::fast_node_physical() as i32, "a promoted header is in DRAM");
+		assert_eq!(node_of(fast.item_ptr() as *const u8), numa_alloc::fast_node_physical() as i32, "a promoted item is in DRAM");
 	}
 
 	/// A cluster19 key, 43 bytes: what a real Twitter trace hands the cache.
@@ -2665,7 +2665,7 @@ mod tests {
 	#[test]
 	#[cfg(not(feature = "stock_jemalloc"))]
 	fn a_slow_string_keys_bytes_are_on_the_slow_node() {
-		use crate::numa_alloc::{self, NODE_FAST, NODE_SLOW, tests::node_of};
+		use crate::numa_alloc::{self, NODE_SLOW, tests::node_of};
 
 		assert!(numa_alloc::init(), "the node-0 and node-1 arena pools must build");
 
@@ -2681,14 +2681,14 @@ mod tests {
 		let slow = TieredValue::new_slow(key.clone(), &vec![0x5Au8; 8192], None);
 		let stored = slow.key_bytes().expect("a String key is held as bytes");
 
-		assert_eq!(node_of(slow.raw() as *const u8), NODE_FAST as i32, "the header stays in DRAM");
+		assert_eq!(node_of(slow.raw() as *const u8), numa_alloc::fast_node_physical() as i32, "the header stays in DRAM");
 		assert_eq!(node_of(stored.as_ptr()), NODE_SLOW as i32, "the key's first byte is on the slow node");
 		assert_eq!(node_of(&stored[stored.len() - 1]), NODE_SLOW as i32, "and its last");
 
 		let fast = slow.migrated_to(Tier::Fast);
 		let stored = fast.key_bytes().expect("a String key is held as bytes");
 
-		assert_eq!(node_of(stored.as_ptr()), NODE_FAST as i32, "a promoted key comes home with its item");
+		assert_eq!(node_of(stored.as_ptr()), numa_alloc::fast_node_physical() as i32, "a promoted key comes home with its item");
 		assert_eq!(fast.key_owned(), key);
 	}
 

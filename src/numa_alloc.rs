@@ -67,7 +67,7 @@
 
 use std::ffi::c_char;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use libc::{c_int, c_uint, c_void, size_t};
 
@@ -573,27 +573,241 @@ fn arenas_per_node() -> usize {
 	})
 }
 
-/// Node hosting DRAM (the fast tier), and node hosting PMEM/CXL (the slow tier).
+/// Logical pool index of DRAM (the fast tier), and node hosting PMEM/CXL (the
+/// slow tier).
 ///
-/// Machine-specific: on mlsys-03 the CXL expander is the CPU-less node 2.
+/// `NODE_FAST` is the fast pool's *logical* index and its fallback physical
+/// node. The physical node its arenas are bound to is [`fast_node_physical`]:
+/// `PAPER_FAST_NODE`, else the node the process was started on (see there),
+/// else `NODE_FAST`. `NODE_SLOW` is always physical.
+///
+/// Machine-specific: on mlsys-03 the CXL expander is the CPU-less node 2,
+/// attached to socket/node 1.
 pub const NODE_FAST: u32 = 0;
 pub const NODE_SLOW: u32 = 2;
 
 /// Logical index for the segregated value pool. Its arenas are `mbind`ed to
-/// the *physical* fast node (`NODE_FAST`) -- this is a DRAM pool, not a third
-/// NUMA node -- but it keeps its own arena set and its own explicit tcache so
-/// long-lived value buffers never share allocator structures with the transient
-/// per-GET `to_vec()` destinations. See the `segregated_value_arena` feature.
+/// the *physical* fast node ([`fast_node_physical`]) -- this is a DRAM pool,
+/// not a third NUMA node -- but it keeps its own arena set and its own explicit
+/// tcache so long-lived value buffers never share allocator structures with the
+/// transient per-GET `to_vec()` destinations. See the `segregated_value_arena`
+/// feature.
 ///
 /// Must never equal a physical node id: `physical_node` remaps this index to
-/// DRAM, so a collision would silently put that node's pool on node 0. No
-/// node id reaches the nodemask's width.
+/// DRAM, so a collision would silently put that node's pool in DRAM. No node id
+/// reaches the nodemask's width.
 pub const NODE_FAST_VALUES: u32 = NODEMASK_BITS as u32;
 
 /// The physical NUMA node backing a logical pool index.
+///
+/// Both DRAM pools -- the global allocator's `NODE_FAST` arenas (index,
+/// metadata, fast-tier values, everything Rust allocates) and the segregated
+/// value pool -- go to [`fast_node_physical`]. The logical index stays
+/// `NODE_FAST`, so routing, tcaches and accounting do not depend on it; only
+/// the arenas' VMA policy moves.
 #[inline]
 fn physical_node(node: u32) -> u32 {
-	if node == NODE_FAST_VALUES { NODE_FAST } else { node }
+	if node == NODE_FAST_VALUES || node == NODE_FAST { fast_node_physical() } else { node }
+}
+
+/// The physical node the DRAM pools (and, by default, the cache's own threads,
+/// see [`worker_bind_node`]) are bound to. Decided once per process:
+///
+/// 1. `PAPER_FAST_NODE=<n>`: explicit override, any node id.
+/// 2. Else the node the process was started on. The calling thread's memory
+///    policy first: a `bind`/`preferred` policy (`numactl --membind=1`,
+///    `--preferred=1`) naming exactly one node other than `NODE_SLOW` picks
+///    that node. Failing that, its CPU affinity: when every allowed CPU is on
+///    one node (`numactl --cpunodebind=1`), that node.
+/// 3. Else `NODE_FAST` (node 0) -- an unpinned process is unchanged.
+///
+/// So `numactl --cpunodebind=1 --membind=1` alone puts the DRAM tier on
+/// node 1, next to the CXL expander's socket; the slow tier stays `NODE_SLOW`.
+///
+/// Allocation-free (raw `getenv`, syscalls and stack buffers): it runs inside
+/// the global allocator's first call, when the first arena is built. The first
+/// caller is the main thread before `main`, which has the policy and affinity
+/// `numactl` gave the process.
+pub fn fast_node_physical() -> u32 {
+	const UNSET: u32 = u32::MAX;
+	static NODE: AtomicU32 = AtomicU32::new(UNSET);
+
+	let cached = NODE.load(Ordering::Relaxed);
+	if cached != UNSET {
+		return cached;
+	}
+
+	let node = fast_node_from_env()
+		.or_else(fast_node_from_mempolicy)
+		.or_else(fast_node_from_affinity)
+		.unwrap_or(NODE_FAST);
+
+	NODE.store(node, Ordering::Relaxed);
+	node
+}
+
+/// `PAPER_FAST_NODE`, if set to a valid node id. Read with `libc::getenv`.
+fn fast_node_from_env() -> Option<u32> {
+	let raw = unsafe { libc::getenv(c"PAPER_FAST_NODE".as_ptr()) };
+	if raw.is_null() {
+		return None;
+	}
+
+	let mut n: u32 = 0;
+	let mut i = 0;
+	loop {
+		let c = unsafe { *raw.add(i) } as u8;
+		if c == 0 {
+			break;
+		}
+		if !c.is_ascii_digit() || i >= 4 {
+			return None;
+		}
+		n = n * 10 + (c - b'0') as u32;
+		i += 1;
+	}
+
+	(i > 0 && (n as usize) < NODEMASK_WORDS * 64).then_some(n)
+}
+
+/// The single non-slow node in the calling thread's `bind`/`preferred`
+/// memory policy, if there is exactly one.
+fn fast_node_from_mempolicy() -> Option<u32> {
+	const MPOL_MODE_MASK: c_int = 0xff; // strips MPOL_F_STATIC_NODES and friends
+	const MPOL_PREFERRED_MANY: c_int = 5;
+
+	let mut mode: c_int = -1;
+	let mut nodemask = [0 as c_ulong_alias; NODEMASK_WORDS];
+	let rc = unsafe {
+		libc::syscall(
+			libc::SYS_get_mempolicy,
+			&raw mut mode,
+			nodemask.as_mut_ptr(),
+			NODEMASK_BITS,
+			0usize,
+			0 as c_ulong_alias,
+		)
+	};
+	if rc != 0 {
+		return None;
+	}
+
+	match mode & MPOL_MODE_MASK {
+		libc::MPOL_BIND | libc::MPOL_PREFERRED | MPOL_PREFERRED_MANY => {}
+		_ => return None,
+	}
+
+	let slow = NODE_SLOW as usize;
+	nodemask[slow / 64] &= !(1 << (slow % 64));
+	single_bit(&nodemask)
+}
+
+/// The node holding every CPU this thread may run on, if one does.
+fn fast_node_from_affinity() -> Option<u32> {
+	let mut allowed = [0u64; NODEMASK_WORDS];
+	let rc = unsafe {
+		libc::syscall(
+			libc::SYS_sched_getaffinity,
+			0 as libc::pid_t,
+			size_of_val(&allowed),
+			allowed.as_mut_ptr(),
+		)
+	};
+	if rc <= 0 || allowed.iter().all(|w| *w == 0) {
+		return None;
+	}
+
+	// Node ids can be sparse, so probe a fixed range rather than stopping at
+	// the first gap; a missing node is one failed `open`.
+	const MAX_PROBED_NODES: u32 = 64;
+	let mut found = None;
+	for node in 0..MAX_PROBED_NODES {
+		let Some(cpus) = node_cpumap(node) else { continue };
+		let covers = allowed.iter().zip(cpus.iter()).all(|(a, c)| a & !c == 0);
+		if covers {
+			if found.is_some() {
+				return None;
+			}
+			found = Some(node);
+		}
+	}
+	found
+}
+
+/// `/sys/devices/system/node/node<n>/cpumap` as a CPU bitmask, read with raw
+/// syscalls into stack buffers. `None` when the node does not exist or has no
+/// CPUs (a CPU-less node never "covers" an affinity mask).
+fn node_cpumap(node: u32) -> Option<[u64; NODEMASK_WORDS]> {
+	const PREFIX: &[u8] = b"/sys/devices/system/node/node";
+	const SUFFIX: &[u8] = b"/cpumap\0";
+
+	let mut path = [0u8; 64];
+	path[..PREFIX.len()].copy_from_slice(PREFIX);
+	let mut at = PREFIX.len();
+	let mut digits = [0u8; 4];
+	let mut nd = 0;
+	let mut v = node;
+	loop {
+		digits[nd] = b'0' + (v % 10) as u8;
+		nd += 1;
+		v /= 10;
+		if v == 0 {
+			break;
+		}
+	}
+	for d in digits[..nd].iter().rev() {
+		path[at] = *d;
+		at += 1;
+	}
+	path[at..at + SUFFIX.len()].copy_from_slice(SUFFIX);
+
+	let mut buf = [0u8; 512];
+	let len = unsafe {
+		let fd = libc::open(path.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC);
+		if fd < 0 {
+			return None;
+		}
+		let len = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
+		libc::close(fd);
+		len
+	};
+	if len <= 0 {
+		return None;
+	}
+
+	// Comma-separated 32-bit hex groups, most significant first: walk from
+	// the right, four bits per digit.
+	let mut mask = [0u64; NODEMASK_WORDS];
+	let mut bit = 0usize;
+	for &c in buf[..len as usize].iter().rev() {
+		let nibble = match c {
+			b'0'..=b'9' => c - b'0',
+			b'a'..=b'f' => c - b'a' + 10,
+			b'A'..=b'F' => c - b'A' + 10,
+			_ => continue,
+		} as u64;
+		if bit < NODEMASK_WORDS * 64 {
+			mask[bit / 64] |= nibble << (bit % 64);
+		}
+		bit += 4;
+	}
+
+	mask.iter().any(|w| *w != 0).then_some(mask)
+}
+
+/// The index of the only set bit, if exactly one is set.
+fn single_bit(mask: &[c_ulong_alias; NODEMASK_WORDS]) -> Option<u32> {
+	let mut found = None;
+	for (w, word) in mask.iter().enumerate() {
+		if *word == 0 {
+			continue;
+		}
+		if found.is_some() || word.count_ones() != 1 {
+			return None;
+		}
+		found = Some((w * 64) as u32 + word.trailing_zeros());
+	}
+	found
 }
 
 struct NodeArenas {
@@ -1460,7 +1674,13 @@ pub fn bind_current_thread(node: u32) -> bool {
 
 /// Which node the cache's own threads bind themselves to.
 ///
-/// Node 0 by default. Measured at n=6 per configuration on cluster7 and
+/// The DRAM node, [`fast_node_physical`], by default: node 0 for an unpinned
+/// process, node 1 under `numactl --cpunodebind=1 --membind=1` or
+/// `PAPER_FAST_NODE=1`. (Before 2026-10-15 the default was hard-coded node 0,
+/// so a node-1 run also needed `PAPER_BIND_WORKERS=off`; it no longer does.)
+///
+/// The measurements below predate that and were all taken from node 0: there
+/// "node 0" is the DRAM node the threads run next to. Measured at n=6 per configuration on cluster7 and
 /// cluster23 (20M accesses, 15 GB / 1 GB, configurations interleaved within
 /// each rep, exact permutation test): binding to node 0 costs nothing at any
 /// percentile -- every effect is under 1% with sign counts at chance, at one
@@ -1479,12 +1699,14 @@ pub fn bind_current_thread(node: u32) -> bool {
 /// the test could emit and carried no evidence; the effect did not reproduce
 /// at n=6, and reversed sign between traces.
 ///
-/// Node 0 is the default because that is where these threads' own scratch and
-/// stack growth belong; migrations are unaffected either way (see below).
+/// The DRAM node is the default because that is where these threads' own
+/// scratch and stack growth belong; migrations are unaffected either way (see
+/// below).
 ///
-/// `PAPER_BIND_WORKERS=1` targets `NODE_SLOW`; any other value disables binding.
+/// `PAPER_BIND_WORKERS=0` (or unset) targets the DRAM node, `=1` targets
+/// `NODE_SLOW`; any other value (`off`) disables binding.
 ///
-/// Note this is `MPOL_BIND`, a hard constraint: if node 0 fills, an unpolicied
+/// Note this is `MPOL_BIND`, a hard constraint: if the DRAM node fills, an unpolicied
 /// allocation on a bound thread is OOM-killed rather than spilling
 /// (`CONSTRAINT_MEMORY_POLICY`). The exposure is small -- stacks and glibc
 /// only, since arena memory carries its own VMA policy -- but it is not zero.
@@ -1493,10 +1715,10 @@ pub fn worker_bind_node() -> Option<u32> {
 	*NODE.get_or_init(|| unsafe {
 		let raw = libc::getenv(c"PAPER_BIND_WORKERS".as_ptr());
 		if raw.is_null() {
-			return Some(NODE_FAST);
+			return Some(fast_node_physical());
 		}
 		match *raw as u8 {
-			b'0' => Some(NODE_FAST),
+			b'0' => Some(fast_node_physical()),
 			b'1' => Some(NODE_SLOW),
 			_ => None,
 		}
@@ -1620,23 +1842,25 @@ pub fn stats() -> String {
 	format!(
 		"NUMAALLOC fast[mapped={fm} unmapped={fu} live={} mbind_ok={fok} mbind_failed={ffail} declined={fdec}] \
 slow[mapped={sm} unmapped={su} live={} mbind_ok={sok} mbind_failed={sfail} declined={sdec}] \
-unbound_fallbacks={} tcaches={}",
+unbound_fallbacks={} tcaches={} fast_node={}",
 		fm.saturating_sub(fu),
 		sm.saturating_sub(su),
 		UNBOUND_FALLBACKS.load(Ordering::Relaxed),
 		TCACHES_CREATED.load(Ordering::Relaxed),
+		fast_node_physical(),
 	)
 }
 
 /// Ground-truth placement, read from the kernel rather than inferred.
 ///
 /// Walks `/proc/self/numa_maps` and totals the resident pages this process has
-/// on the fast and slow nodes, returned as `(fast, slow)`. Unlike the counters
+/// on the fast ([`fast_node_physical`]) and slow nodes, returned as
+/// `(fast, slow)`. Unlike the counters
 /// above -- which record what was *asked for* -- this reports where pages
 /// actually are, so the two disagreeing is itself the signal.
 pub fn resident_pages_per_node() -> Result<(u64, u64), std::io::Error> {
 	let maps = std::fs::read_to_string("/proc/self/numa_maps")?;
-	let fast_prefix = format!("N{NODE_FAST}=");
+	let fast_prefix = format!("N{}=", fast_node_physical());
 	let slow_prefix = format!("N{NODE_SLOW}=");
 	let mut fast = 0u64;
 	let mut slow = 0u64;
@@ -2622,6 +2846,45 @@ arena_large_mallocs={arena_mallocs} {}",
 				 can move their pages, so assert_numa_environment must fail on it again"
 			);
 		}
+	}
+
+	/// The DRAM pool lands where [`fast_node_physical`] says it does, whatever
+	/// that is: node 0 unpinned, node 1 under `numactl --cpunodebind=1
+	/// --membind=1` or `PAPER_FAST_NODE=1`. One fresh page, asked of the
+	/// kernel by address, so other tests' traffic cannot disturb it.
+	#[test]
+	#[cfg(not(feature = "stock_jemalloc"))]
+	fn the_fast_pool_lands_on_the_fast_physical_node() {
+		assert!(init_node(NODE_FAST), "fast arenas must build");
+		let node = fast_node_physical();
+		println!("FAST_NODE physical={node}");
+		if std::env::var_os("PAPER_FAST_NODE").is_none() {
+			assert_ne!(node, NODE_SLOW, "the DRAM pool must not default to the slow node");
+		}
+
+		let layout = Layout::from_size_align(1 << 20, 4096).unwrap();
+		let ptr = FastAlloc::default().allocate(layout).expect("fast allocation").as_ptr().cast::<u8>();
+		unsafe { std::ptr::write_volatile(ptr, 1u8) };
+		assert_eq!(node_of(ptr), node as i32, "a fast block must be on node {node}");
+		unsafe { FastAlloc::default().deallocate(std::ptr::NonNull::new(ptr).unwrap(), layout) };
+	}
+
+	/// The pieces `fast_node_physical` is built from. Node 0 exists and has
+	/// CPUs on any Linux box; a one-node mask has one bit, a two-node one none.
+	#[test]
+	fn fast_node_detection_helpers() {
+		let cpus = node_cpumap(0).expect("node 0 has a cpumap with CPUs");
+		assert!(cpus.iter().any(|w| *w != 0));
+		assert!(node_cpumap(1023).is_none(), "no such node");
+
+		let mut mask = [0 as c_ulong_alias; NODEMASK_WORDS];
+		assert_eq!(single_bit(&mask), None);
+		mask[0] = 1 << 1;
+		assert_eq!(single_bit(&mask), Some(1));
+		mask[1] = 1;
+		assert_eq!(single_bit(&mask), None);
+		mask[0] = 0;
+		assert_eq!(single_bit(&mask), Some(64));
 	}
 
 	/// Query which NUMA node a specific address's page is on.

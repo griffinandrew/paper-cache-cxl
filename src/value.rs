@@ -1504,7 +1504,7 @@ mod tests {
 		// the physical fast node -- so the expected node is `NODE_FAST` either
 		// way. See `numa_alloc::physical_node`.
 		assert_eq!(
-			fast_node, NODE_FAST as i32,
+			fast_node, numa_alloc::fast_node_physical() as i32,
 			"a fast value must be on node {NODE_FAST}, not node {fast_node}",
 		);
 		assert_eq!(
@@ -1561,7 +1561,7 @@ mod tests {
 		// -- and `thin_header` is the layout that trades part of it away: the
 		// length, the expiry and the key follow the bytes, the count does not.
 		assert_eq!(
-			header_node, NODE_FAST as i32,
+			header_node, numa_alloc::fast_node_physical() as i32,
 			"this layout pins the header to DRAM: expected node {NODE_FAST}, got {header_node}",
 		);
 		assert_ne!(
