@@ -346,6 +346,7 @@ mod hybrid_cache_tests {
     // ── the inherited signature mechanic: reprieve at DEMOTION time ────────
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn an_accessed_fast_boundary_key_is_reprieved_at_demotion_time_instead_of_the_newcomer() {
         ensure_pmem_allocator_warm();
 

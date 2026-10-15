@@ -106,6 +106,7 @@ mod hybrid_cache_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn fast_tier_pressure_demotes_the_lowest_frequency_key() {
         ensure_pmem_allocator_warm();
 
@@ -185,6 +186,7 @@ mod hybrid_cache_tests {
     // ── promotion ─────────────────────────────────────────────────────────
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn slow_tier_key_promotes_once_frequency_strictly_exceeds_fast_minimum() {
         ensure_pmem_allocator_warm();
 
@@ -390,6 +392,7 @@ mod hybrid_cache_tests {
     // ── eviction ──────────────────────────────────────────────────────────
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn terminal_eviction_falls_back_to_fast_tier_when_slow_tier_is_empty() {
         ensure_pmem_allocator_warm();
 

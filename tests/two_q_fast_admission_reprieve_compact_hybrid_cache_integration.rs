@@ -221,6 +221,7 @@ mod hybrid_cache_tests {
     // ── demotion ──────────────────────────────────────────────────────────
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn main_queue_pressure_demotes_the_lru_tail_with_real_data_movement() {
         ensure_pmem_allocator_warm();
 
@@ -262,6 +263,7 @@ mod hybrid_cache_tests {
     /// configured budget. This is the accounting difference from
     /// `two_q_compact_hybrid_cache`, where the FIFO queue costs no DRAM at all.
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn fast_tier_usage_stays_within_the_configured_budget() {
         ensure_pmem_allocator_warm();
 
@@ -299,6 +301,7 @@ mod hybrid_cache_tests {
     // ── promotion ─────────────────────────────────────────────────────────
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn re_accessing_a_demoted_key_promotes_it_back_to_fast() {
         ensure_pmem_allocator_warm();
 
@@ -346,6 +349,7 @@ mod hybrid_cache_tests {
     /// The defining behavior: FIFO-capacity pressure must produce
     /// *demotions*, not evictions, and must not lose any object.
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn fifo_capacity_pressure_reprieves_instead_of_evicting() {
         ensure_pmem_allocator_warm();
 
@@ -411,6 +415,7 @@ mod hybrid_cache_tests {
     /// A reprieved key is a full main-queue citizen: a later access promotes
     /// it back to DRAM like any other slow key.
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn a_reprieved_key_can_still_be_promoted_by_a_later_access() {
         ensure_pmem_allocator_warm();
 
@@ -465,6 +470,7 @@ mod hybrid_cache_tests {
     /// 15,360), which restores the premise without retuning the numbers to
     /// this policy's overhead -- any policy overflows here.
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn global_capacity_pressure_still_evicts_and_loses_nothing() {
         ensure_pmem_allocator_warm();
 
@@ -562,6 +568,7 @@ mod hybrid_cache_tests {
     // ── runtime reconfiguration ───────────────────────────────────────────
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn set_fast_tier_size_takes_effect_at_runtime() {
         ensure_pmem_allocator_warm();
 
@@ -594,6 +601,7 @@ mod hybrid_cache_tests {
     /// main queue's effective budget — the reason this stack re-settles on
     /// `resize` where `TwoQCompactHybridStack` need not.
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn resize_rescales_the_fifo_reservation_and_re_settles() {
         ensure_pmem_allocator_warm();
 
@@ -627,6 +635,7 @@ mod hybrid_cache_tests {
     // ── stats ─────────────────────────────────────────────────────────────
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn hybrid_stats_reports_tier_movement() {
         ensure_pmem_allocator_warm();
 

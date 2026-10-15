@@ -417,6 +417,7 @@ fn a_value_is_committed_only_once_it_is_written_whole() {
 /// twice, or an allocation that is not refunded exactly once
 /// (`leakreservation`, `norefund`, `doublerefund`), under contention too.
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn setters_that_abandon_at_random_leave_nothing_behind() {
 	alone("setters_that_abandon_at_random_leave_nothing_behind", || {
 		let _m = test_hooks::override_m(M0);
@@ -602,6 +603,7 @@ fn a_reserve_past_its_deadline_fails_while_the_tier_is_held_full() {
 /// asks the worker for nothing. Red with the deadline unread in `await_room`
 /// (`noroomdeadline`).
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn a_reserve_past_its_deadline_in_the_metadata_lane_fails_with_metadata_overflow() {
 	alone("a_reserve_past_its_deadline_in_the_metadata_lane_fails_with_metadata_overflow", || {
 		let _overheads = crate::object::overhead::test_overheads::set(64, 100);

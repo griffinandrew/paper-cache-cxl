@@ -97,6 +97,7 @@ mod hybrid_cache_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn reaccessing_a_one_access_key_promotes_it_eagerly_to_fast_tier() {
         ensure_pmem_allocator_warm();
 
@@ -353,6 +354,7 @@ mod hybrid_cache_tests {
     // ── eviction priority ─────────────────────────────────────────────────
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn terminal_eviction_prefers_one_access_queue_over_main_queue() {
         ensure_pmem_allocator_warm();
 

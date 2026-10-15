@@ -88,6 +88,7 @@ mod real_dram_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn demoted_bytes_actually_land_on_the_slow_numa_node() {
         // Pay the one-time allocator init before sampling, so its pages are
         // not counted in the delta. Deliberately tiny: a large warm-up would

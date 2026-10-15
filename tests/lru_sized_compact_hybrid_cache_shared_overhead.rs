@@ -149,6 +149,7 @@ mod shared_overhead_tests {
     /// must demote, never evict. The per-object model; every key under the
     /// ceiling (`budget`).
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn reservation_forces_demotion_values_alone_would_not() {
         // At the 0.95 drain target `budget` was sized against, in a child
         // given it: at the 0.85 default the values alone would sit AT the

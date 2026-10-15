@@ -156,6 +156,7 @@ pub(super) fn waiters(cache: &Cache) -> u64 {
 /// set that found P past N kicked the worker. Reds: the gate admitting
 /// everything (`nogate`: P runs to about 4 MiB); no near kick (`nonearkick`).
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn t1_a_burst_is_held_to_the_budget() {
 	alone("t1_a_burst_is_held_to_the_budget", || {
 		let _flush = test_hooks::no_flush();
@@ -309,6 +310,7 @@ fn t11_waiters_are_admitted_in_fifo_order() {
 /// (`oversizeasnormal`: `P + v <= B`, which a tier resting at S never meets):
 /// FastTierStalled.
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn the_oversize_path_waits_for_a_settled_tier() {
 	alone_at_fixture_ratio("the_oversize_path_waits_for_a_settled_tier", || {
 		let _flush = test_hooks::no_flush();
@@ -356,6 +358,7 @@ fn the_oversize_path_waits_for_a_settled_tier() {
 /// (`nowatchdog`: the set waits until the child is killed); the admit-over's
 /// reservation leaked (`admitoverleak`).
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn t12_unfreeable_pinned_bytes_honour_each_on_stall() {
 	alone("t12_unfreeable_pinned_bytes_honour_each_on_stall", || {
 		let _flush = test_hooks::no_flush();
@@ -420,6 +423,7 @@ fn t12_unfreeable_pinned_bytes_honour_each_on_stall() {
 /// `Set` reconciled as a normal one (`reconcilediverted`): both promoted at
 /// their Sets.
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn t13_a_diverted_key_is_healed_on_its_first_slow_hit_and_untouched_costs_nothing() {
 	alone("t13_a_diverted_key_is_healed_on_its_first_slow_hit_and_untouched_costs_nothing", || {
 		let _flush = test_hooks::no_flush();
@@ -590,6 +594,7 @@ fn a_late_worker_is_not_a_stall() {
 /// later burst waits -- and succeeds -- rather than erring after the short
 /// probe. Red with the worker never clearing it (`stickystall`).
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn a_stall_ends_at_the_first_byte_freed() {
 	alone("a_stall_ends_at_the_first_byte_freed", || {
 		let _flush = test_hooks::no_flush();
@@ -694,6 +699,7 @@ fn a_rise_of_the_close_level_does_not_end_a_stall() {
 /// placed slow, and succeeds. Red without the re-decision (`nowakeplace`): it
 /// waits for room that cannot come, and errs.
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn a_waiter_whose_value_no_longer_fits_leaves_structural() {
 	alone("a_waiter_whose_value_no_longer_fits_leaves_structural", || {
 		let _flush = test_hooks::no_flush();
@@ -749,6 +755,7 @@ fn a_waiter_whose_value_no_longer_fits_leaves_structural() {
 /// beat. Red without the pass end's resettle (`noresettle`): nothing demotes
 /// until a set is admitted, and none is.
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn a_table_step_is_absorbed_without_a_stall() {
 	alone("a_table_step_is_absorbed_without_a_stall", || {
 		let _flush = test_hooks::no_flush();
@@ -896,6 +903,7 @@ fn a_wipe_under_an_outstanding_reservation_wraps_nothing() {
 /// worker's next pass. Red without the epoch (`noepoch`): nothing disables it
 /// while the worker is held, and the waiter waits on.
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn the_gate_disables_itself_beside_another_cache() {
 	alone("the_gate_disables_itself_beside_another_cache", || {
 		let _flush = test_hooks::no_flush();
@@ -998,6 +1006,7 @@ fn designs_whose_settles_do_not_bound_their_dram_run_ungated() {
 /// which the gate does not hold, landed before their paired demotions
 /// (Delta_promo, allowed 16 values here).
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn concurrent_clients_finish_under_the_gate() {
 	// Each order in a child process of its own: P is process-global.
 	each_alone!("concurrent_clients_finish_under_the_gate", [
@@ -1086,6 +1095,7 @@ fn concurrent_clients_finish_under_the_gate() {
 /// every 1,024 events of a batch while a set waits, as B2's mid-batch gate
 /// step did (`midbatchpass`).
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn a_backlogged_worker_is_not_a_stall() {
 	alone_at_fixture_ratio("a_backlogged_worker_is_not_a_stall", || {
 		let _flush = test_hooks::no_flush();
@@ -1248,6 +1258,7 @@ fn shedding_under_a_backlog(n: usize, reads: usize) -> (bool, u64, bool, u64) {
 /// it no `Get` (counted), and once the backlog has drained it sends them
 /// again.
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn fast_gets_are_shed_while_the_worker_is_backlogged() {
 	super::test_support::alone_in_with_env(
 		module_path!(),
@@ -1273,6 +1284,7 @@ fn fast_gets_are_shed_while_the_worker_is_backlogged() {
 /// `PAPER_WORKER_SHED_SAMPLE`: while shedding, one fast-served get in k per
 /// thread is still sent -- 100 reads on one thread at k = 4 shed 75.
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn a_shed_sample_still_sends_one_get_in_k() {
 	super::test_support::alone_in_with_env(
 		module_path!(),
@@ -1333,6 +1345,7 @@ fn by_default_a_backlog_under_1m_sheds_nothing() {
 /// one: on at 1,000 and off under 1,000 (no hysteresis), shedding still turns
 /// on under a 2,000-event backlog and off once it has drained.
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn a_separate_off_threshold_ends_the_spell() {
 	super::test_support::alone_in_with_env(
 		module_path!(),
@@ -1641,6 +1654,7 @@ fn turning_the_gate_off_releases_its_waiters_at_once() {
 /// (`drain_reconciled`), so it lags until its first slow-served hit heals it.
 /// Red without the drop (`noretain`): the promotion lands at the Set.
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn a_diverted_overwrite_is_not_promoted_at_its_set() {
 	alone("a_diverted_overwrite_is_not_promoted_at_its_set", || {
 		let _flush = test_hooks::no_flush();
@@ -1725,6 +1739,7 @@ fn bytes_freed_by_deletes_keep_a_waiter_waiting() {
 /// the budget. Reds: no fold hook on a charge (`nohook`); no fast path
 /// (`nofastpath`).
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn a_large_tier_takes_the_fast_path_and_its_folds_set_near() {
 	alone("a_large_tier_takes_the_fast_path_and_its_folds_set_near", || {
 		let _flush = test_hooks::no_flush();
@@ -1777,6 +1792,7 @@ fn a_large_tier_takes_the_fast_path_and_its_folds_set_near() {
 /// waiter a newcomer waits and the head does not. Reds: no fast path
 /// (`nofastpath`); newcomers not held behind the lane (`nofifo`).
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn the_byte_decision_on_a_hand_set_gate() {
 	alone("the_byte_decision_on_a_hand_set_gate", || {
 		use crate::gate::{Bands, Bytes, Gate, Published, Waiter};

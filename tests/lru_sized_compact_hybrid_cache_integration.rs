@@ -130,6 +130,7 @@ mod hybrid_cache_tests {
     // ── demotion ──────────────────────────────────────────────────────────
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn small_segment_pressure_demotes_independently_of_large_segment() {
         ensure_pmem_allocator_warm();
 
@@ -159,6 +160,7 @@ mod hybrid_cache_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn large_segment_pressure_demotes_independently_of_small_segment() {
         ensure_pmem_allocator_warm();
 
@@ -190,6 +192,7 @@ mod hybrid_cache_tests {
     // ── promotion / reclassification ─────────────────────────────────────
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn slow_tier_hit_promotes_back_into_the_segment_matching_current_size() {
         ensure_pmem_allocator_warm();
 
@@ -318,6 +321,7 @@ mod hybrid_cache_tests {
     // ── eviction ──────────────────────────────────────────────────────────
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn terminal_eviction_only_removes_from_slow_tier_and_is_counted() {
         ensure_pmem_allocator_warm();
 
@@ -447,6 +451,7 @@ mod hybrid_cache_tests {
     // ── DRAM cap accounts for shared metadata (hashtable + eviction stacks) ──
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn small_segment_value_pressure_demotes_without_evicting() {
         ensure_pmem_allocator_warm();
 

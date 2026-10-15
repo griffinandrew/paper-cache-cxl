@@ -501,7 +501,10 @@ fn check(cache: &Cache, lens: &BTreeMap<u64, u32>, run: &Run, phase: &str, hits:
     assert_eq!(s.phys_fast_bytes, phys::fast_bytes(), "{label}: HybridStats exports P");
     assert_eq!(s.live_tiered_caches, 1, "{label}: exactly this cache is alive");
     assert_eq!(s.live_flat_fast_caches, 0, "{label}: and no flat cache with fast values");
-    assert_eq!(s.fast_hits + s.slow_hits, hits, "{label}: every hit is counted in one tier");
+    // The hit split is a stats-only counter (the `stats` feature).
+    if paper_cache::STATS_ENABLED {
+        assert_eq!(s.fast_hits + s.slow_hits, hits, "{label}: every hit is counted in one tier");
+    }
 
     // The stack reserves L * omega -- the map's live keys times the
     // reservation it made for its first key -- plus, in the designs that keep
@@ -837,13 +840,18 @@ fn phys_fast_equals_the_stacks_fast_used_at_quiescence_and_returns_to_zero() {
             // design demoted and evicted, and every design with a promotion
             // rule promoted, so P was charged and refunded on consumer
             // threads as well as client ones.
-            assert!(s.demotions > 0, "{name}: the workload never demoted");
-            assert!(s.evictions > 0, "{name}: the workload never evicted");
-            assert!(s.slow_hits > 0, "{name}: no hit was served from the slow tier");
-            assert!(s.fast_hits > 0, "{name}: no hit was served from the fast tier");
+            //
+            // Stats-only counters (the `stats` feature): the identity itself is
+            // checked in `run` either way.
+            if paper_cache::STATS_ENABLED {
+                assert!(s.demotions > 0, "{name}: the workload never demoted");
+                assert!(s.evictions > 0, "{name}: the workload never evicted");
+                assert!(s.slow_hits > 0, "{name}: no hit was served from the slow tier");
+                assert!(s.fast_hits > 0, "{name}: no hit was served from the fast tier");
 
-            if promotes {
-                assert!(s.promotions > 0, "{name}: the workload never promoted");
+                if promotes {
+                    assert!(s.promotions > 0, "{name}: the workload never promoted");
+                }
             }
         },
     );
@@ -857,6 +865,12 @@ fn phys_fast_equals_the_stacks_fast_used_at_quiescence_and_returns_to_zero() {
 fn other_design(design: Design) {
     let s = run(design, SMALL);
     let label = design.label();
+
+    // Stats-only counters (the `stats` feature): the identity itself is
+    // checked in `run` either way.
+    if !paper_cache::STATS_ENABLED {
+        return;
+    }
 
     assert!(s.demotions + s.promotions > 0, "{label}: the workload never migrated anything");
     assert!(s.evictions > 0, "{label}: the workload never evicted");
@@ -1064,14 +1078,17 @@ fn burst(design: Design, w: Workload, strict_d: bool) {
         after.reconcile_set_to_slow - before.reconcile_set_to_slow,
         after.reconcile_applied_to_slow - before.reconcile_applied_to_slow,
     );
-    assert!(
-        after.reconcile_applied_to_slow > before.reconcile_applied_to_slow,
-        "{label}: no corrective demotion landed -- the burst never outran the latch mirror",
-    );
-    assert!(
-        after.reconcile_set_to_slow > before.reconcile_set_to_slow,
-        "{label}: the reconcile queued no demotion -- the burst never outran the latch mirror",
-    );
+    // Stats-only counters (the `stats` feature).
+    if paper_cache::STATS_ENABLED {
+        assert!(
+            after.reconcile_applied_to_slow > before.reconcile_applied_to_slow,
+            "{label}: no corrective demotion landed -- the burst never outran the latch mirror",
+        );
+        assert!(
+            after.reconcile_set_to_slow > before.reconcile_set_to_slow,
+            "{label}: the reconcile queued no demotion -- the burst never outran the latch mirror",
+        );
+    }
 
     // B. Gets over every key, twice, back to back.
     for _ in 0..2 {
@@ -1137,7 +1154,9 @@ fn burst(design: Design, w: Workload, strict_d: bool) {
         stats.reconcile_set_to_fast, stats.reconcile_set_to_slow, stats.reconcile_get_to_fast,
         stats.reconcile_set_new_key, stats.reconcile_applied_to_fast, stats.reconcile_applied_to_slow,
     );
-    assert!(stats.evictions > 0, "{label}: the bursts never evicted");
+    if paper_cache::STATS_ENABLED {
+        assert!(stats.evictions > 0, "{label}: the bursts never evicted");
+    }
 
     drop(cache);
 
@@ -1303,7 +1322,9 @@ fn string_keys_hold_p_to_the_stacks_fast_used_and_return_it_to_zero() {
     }
 
     check(&live, "after the sets");
-    assert!(cache.hybrid_stats().demotions > 0, "the fast tier is a third of the data: keys demoted");
+    if paper_cache::STATS_ENABLED {
+        assert!(cache.hybrid_stats().demotions > 0, "the fast tier is a third of the data: keys demoted");
+    }
 
     // Hits on the keys that are slow promote them (through the settle's
     // demotions of others): the item moves, key and all, in both directions.

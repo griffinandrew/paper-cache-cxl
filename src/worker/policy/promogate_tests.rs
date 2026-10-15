@@ -127,6 +127,7 @@ fn apply(objects: &Objects, status: &StatusRef, key: HashedKey, tier: Tier) -> b
 /// (`nocheck`), `<` for `<=` (`strict`), the charge taken as 0 (`nocharge`),
 /// the check on every tier (`bothtiers`), a refusal not kept (`nokeep`).
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn t1_a_promotion_is_held_to_the_level_to_the_byte() {
 	alone("t1_a_promotion_is_held_to_the_level_to_the_byte", || {
 		let objects = objects();
@@ -264,6 +265,7 @@ fn t3_the_level_follows_frac_eff_and_s() {
 /// Reds: `Off` gating (`offgates`), `Observe` observing nothing (`noobserve`),
 /// `Off` observing (`offobserves`).
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn t4_off_changes_nothing_and_observe_only_counts() {
 	alone("t4_off_changes_nothing_and_observe_only_counts", || {
 		for (mode, observed) in [(PromotionGate::Off, false), (PromotionGate::Observe, true)] {
@@ -388,6 +390,7 @@ fn rig() -> (Worker, Objects, StatusRef, Arc<Mutex<Belief>>) {
 /// the placement not asked (`noplacement`: a demoted key promoted), the drain
 /// not asked (`nodrain`: the key queued twice), a refusal not kept (`nokeep`).
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn t5_a_declined_promotion_is_kept_retried_or_dropped_and_ends_consistent() {
 	alone("t5_a_declined_promotion_is_kept_retried_or_dropped_and_ends_consistent", || {
 		let (mut worker, objects, status, belief) = rig();
@@ -494,6 +497,7 @@ fn t5_a_declined_promotion_is_kept_retried_or_dropped_and_ends_consistent() {
 /// An overflow of the declined list is dropped and counted, never grown past
 /// its cap, and the worker's retry list is bounded the same way.
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn t6_the_declined_list_is_bounded() {
 	alone("t6_the_declined_list_is_bounded", || {
 		let gate = Gate::default();
@@ -529,6 +533,7 @@ fn t6_the_declined_list_is_bounded() {
 /// lagging and the worker's retry set is empty. Reds: no check (`nocheck`),
 /// a refusal not kept or not retried (`nokeep`, `noroom`).
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn t7_reads_do_not_overshoot_through_promotions_and_the_declined_land_when_room_appears() {
 	use super::s5_gate_tests::{cache, gated, value, M0};
 	use crate::gate::{OnStall, test_hooks};
@@ -631,6 +636,7 @@ fn t7_reads_do_not_overshoot_through_promotions_and_the_declined_land_when_room_
 /// -- and the next one after it does. Reds: no throttle (`nothrottle`), the
 /// idle early return removed (`noidle`: a flag left hot).
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn t8_the_retry_is_throttled() {
 	alone("t8_the_retry_is_throttled", || {
 		let (mut worker, objects, status, belief) = rig();

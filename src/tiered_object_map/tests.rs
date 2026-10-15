@@ -57,6 +57,7 @@ fn a_row_is_filed_by_its_values_tier() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn an_overwrite_in_the_other_tier_moves_the_row() {
 	let map = Map::new();
 	let k = key(7);
@@ -85,6 +86,7 @@ fn an_overwrite_in_the_other_tier_moves_the_row() {
 /// drops -- the tests' own `get_mut_ref(..).set_data(..)` and anything added
 /// later.
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn a_tier_change_through_get_mut_ref_is_refiled_at_the_drop() {
 	let map = Map::new();
 	let k = key(11);
@@ -138,6 +140,7 @@ fn swap_value_checks_identity_swaps_and_moves() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn removal_semantics() {
 	let map = Map::new();
 	let fallbacks = AtomicU64::new(0);

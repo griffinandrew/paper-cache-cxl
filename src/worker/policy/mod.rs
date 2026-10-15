@@ -1354,6 +1354,7 @@ pub mod migration_queue {
 		}
 
 		#[test]
+		#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 		fn a_send_inside_the_spin_window_is_a_spin_hit_not_a_block() {
 			let (sender, receiver) = unbounded::<u32>();
 			let slot = Arc::new(MqSlot::default());
@@ -1399,6 +1400,7 @@ pub mod migration_queue {
 		}
 
 		#[test]
+		#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 		fn an_expired_spin_or_no_spin_falls_back_to_the_blocking_recv() {
 			for spin in [Duration::ZERO, Duration::from_millis(1)] {
 				let (sender, receiver) = unbounded::<u32>();
@@ -5692,6 +5694,7 @@ mod migration_queue_tests {
 	/// tier alone distinguishes the orders, and the disposition counts say
 	/// which entry did the work.
 	#[test]
+	#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 	fn per_key_demote_then_promote_applies_in_order() {
 		let _serialised = migration_test_lock::lock();
 
@@ -5761,6 +5764,7 @@ mod migration_queue_tests {
 	/// declined entry must leave the ORIGINAL header in place, not an
 	/// identical-looking copy of it.
 	#[test]
+	#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 	fn flush_returns_only_after_every_disposition() {
 		let _serialised = migration_test_lock::lock();
 
@@ -5844,6 +5848,7 @@ mod migration_queue_tests {
 	/// blocking once the channel drains. Nothing is sent while it spins, so
 	/// there are no spin hits.
 	#[test]
+	#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 	fn a_consumer_spins_then_blocks_and_still_lands_what_it_is_handed() {
 		let _serialised = migration_test_lock::lock();
 
@@ -6012,6 +6017,7 @@ mod migration_queue_tests {
 	/// dropping the displaced handle is the whole retirement, and it frees
 	/// nothing while the parked consumer still holds a reference.
 	#[test]
+	#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 	fn a_superseded_migration_is_dropped_by_the_identity_guard() {
 		let _serialised = migration_test_lock::lock();
 
@@ -6114,6 +6120,7 @@ mod migration_queue_tests {
 	/// migration that copied the wrong object's bytes fails here rather than
 	/// passing on the tier alone.
 	#[test]
+	#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 	fn migrations_for_different_keys_all_complete_across_shards() {
 		let _serialised = migration_test_lock::lock();
 
@@ -6497,6 +6504,7 @@ mod migration_accounting_tests {
 	}
 
 	#[test]
+	#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 	fn completed_migrations_are_counted_once_in_the_right_direction() {
 		for queued in [true, false] {
 			let _serialised = migration_test_lock::lock();
@@ -6603,6 +6611,7 @@ mod migration_accounting_tests {
 	/// therefore leave the demotion counter alone, and the real count must
 	/// still arrive through `drain_demotions` without being double-counted.
 	#[test]
+	#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 	fn slow_moves_are_not_demotions_when_inline_accounting_is_off() {
 		for queued in [true, false] {
 			let _serialised = migration_test_lock::lock();
@@ -6698,11 +6707,13 @@ mod migration_accounting_tests {
 	}
 
 	#[test]
+	#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 	fn a_promotion_undone_in_one_drain_leaves_the_value_slow_and_uncopied_through_the_queue() {
 		promotion_undone_in_one_drain(true);
 	}
 
 	#[test]
+	#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 	fn a_promotion_undone_in_one_drain_leaves_the_value_slow_and_uncopied_when_applied_inline() {
 		promotion_undone_in_one_drain(false);
 	}
@@ -7526,6 +7537,7 @@ mod capacity_watermark_tests {
 	/// E1 on a FLAT stack, in this build's store: a cache holds 98% of
 	/// `max_size`, not `max_size`.
 	#[test]
+	#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 	fn a_flat_cache_is_held_at_98_percent_of_max_size() {
 		let (mut worker, objects, status, overhead_manager) = make_worker(200);
 		let per_object = per_object_size(&overhead_manager);
@@ -7546,6 +7558,7 @@ mod capacity_watermark_tests {
 	/// objects), in this build's store: the same contract at the same
 	/// operating point as the flat cache.
 	#[test]
+	#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 	fn a_tiered_cache_is_held_at_98_percent_of_max_size() {
 		use super::reconcile_tests::{FAST, LEN, fill as fill_tiered};
 		use super::test_support::tiered_worker;
@@ -7609,6 +7622,7 @@ mod capacity_watermark_tests {
 	/// object under it. This is what the two 1.0/1.0 default tests asserted
 	/// before E1, with the pair now pinned instead of defaulted.
 	#[test]
+	#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 	fn pinned_to_the_cap_the_loop_settles_at_exactly_max_size() {
 		let (mut worker, objects, status, overhead_manager) = make_worker(16);
 		let per_object = per_object_size(&overhead_manager);
@@ -7636,6 +7650,7 @@ mod capacity_watermark_tests {
 	}
 
 	#[test]
+	#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 	fn a_triggered_pass_drains_past_max_size_and_does_not_rearm_under_the_high_mark() {
 		let (mut worker, objects, status, overhead_manager) = make_worker(16);
 		let per_object = per_object_size(&overhead_manager);
@@ -7751,6 +7766,7 @@ mod capacity_watermark_tests {
 	/// S8: the capacity-pass counters are reset by a wipe with the other
 	/// counters (`clear`), like `evictions`, and start again from zero.
 	#[test]
+	#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 	fn a_wipe_resets_the_capacity_pass_counters() {
 		let (mut worker, objects, status, overhead_manager) = make_worker(16);
 
@@ -8657,6 +8673,7 @@ mod reconcile_tests {
 	/// `lagging_probe`; the rest observe nothing. The key's next `Set` puts a
 	/// value where the key is placed.
 	#[test]
+	#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 	fn corrections_off_a_lagging_value_is_probed_not_healed_and_its_next_set_fixes_it() {
 		let _serialised = migration_test_lock::lock();
 
@@ -9076,6 +9093,7 @@ mod reconcile_tests {
 	/// counted `lagging_probe`, not healed; the key's next `Set` replaces it
 	/// with a value built fast, where it is placed, and the cache is clean.
 	#[test]
+	#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 	fn corrections_off_race_b_a_stale_demotion_leaves_a_reset_key_lagging_until_its_next_set() {
 		race_b(false, "corrections_off_race_b_a_stale_demotion_leaves_a_reset_key_lagging_until_its_next_set");
 	}
@@ -9257,6 +9275,7 @@ mod reconcile_tests {
 	/// `reconcile_get_heal_skipped`, asserted as at least 40. Red with that
 	/// count off (`noskipcount`).
 	#[test]
+	#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 	fn m2_slow_hits_while_their_buckets_promotion_is_in_flight_queue_at_most_one_heal() {
 		let _serialised = migration_test_lock::lock();
 
@@ -9324,6 +9343,7 @@ mod reconcile_tests {
 	/// demotions: `inline_demotion_accounting`). Red with the tag dropped
 	/// (`notag`): the promotion and the demotion are counted.
 	#[test]
+	#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 	fn a_landed_corrective_is_counted_apart_from_promotions_and_demotions() {
 		let _serialised = migration_test_lock::lock();
 
@@ -9653,6 +9673,7 @@ mod tiered_map_migration_tests {
 	}
 
 	#[test]
+	#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 	fn migrations_racing_set_del_get_keep_every_row_in_its_table() {
 		let _serialised = super::migration_test_lock::lock();
 

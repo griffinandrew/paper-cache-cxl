@@ -103,6 +103,7 @@ mod hybrid_cache_tests {
     // ── promotion ─────────────────────────────────────────────────────────
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn reaccessing_a_fifo_key_promotes_it_to_fast_tier() {
         ensure_pmem_allocator_warm();
 
@@ -127,6 +128,7 @@ mod hybrid_cache_tests {
     // ── FIFO eviction ─────────────────────────────────────────────────────
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn fifo_key_aging_out_without_reaccess_is_evicted() {
         ensure_pmem_allocator_warm();
 
@@ -344,6 +346,7 @@ mod hybrid_cache_tests {
     // ── eviction priority ─────────────────────────────────────────────────
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn terminal_eviction_prefers_fifo_queue_over_main_queue() {
         ensure_pmem_allocator_warm();
 

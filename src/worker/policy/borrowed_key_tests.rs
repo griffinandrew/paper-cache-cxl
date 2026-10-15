@@ -667,6 +667,7 @@ fn run<K: Keyed>(by: By) -> Outcome {
 /// P taken from anything but the allocation (`nocharge`), and with the key
 /// size taken as the header's (`keysizeheader`).
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn a_borrowed_set_is_a_set() {
 	alone("a_borrowed_set_is_a_set", || {
 		let _m = test_hooks::override_m(M0);

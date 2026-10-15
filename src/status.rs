@@ -1543,6 +1543,7 @@ mod tests {
 
 	#[cfg(feature = "hybrid_cache_common")]
 	#[test]
+	#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 	fn it_clears_hybrid_counters() {
 		let status = AtomicStatus::new(
 			1000,
@@ -1569,6 +1570,7 @@ mod tests {
 
 	#[cfg(feature = "hybrid_cache_common")]
 	#[test]
+	#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 	fn served_hits_are_split_by_tier_and_cleared_with_the_hits() {
 		use crate::Tier;
 

@@ -779,6 +779,7 @@ fn a_band_refuses_above_its_arming_level() {
 /// omega 64 on a 4 KiB tier: the ceiling is 64 keys. Both orders the merged
 /// store shares with LRU's family and LFU's. Red with the cap off (`nocap`).
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn a_new_key_past_the_metadata_ceiling_errs_and_allocates_nothing() {
 	let _serialised = migration_test_lock::lock();
 	let _overheads = test_overheads::set(64, 100);
@@ -816,6 +817,7 @@ fn a_new_key_past_the_metadata_ceiling_errs_and_allocates_nothing() {
 /// policy's (`wrongvictim`) or the key admitted before its room is made
 /// (`capafterinsert`).
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn evict_to_fit_evicts_the_policys_victim_while_the_set_waits() {
 	let _serialised = migration_test_lock::lock();
 	let _overheads = test_overheads::set(64, 100);
@@ -900,6 +902,7 @@ fn the_ceiling_allows_reuse_after_a_table_step() {
 /// not after waiting out its stall window (2 s). Red with the head asking
 /// again after a request that evicted nothing (`waitonzero`).
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn evict_to_fit_with_nothing_to_evict_fails_at_once() {
 	let _serialised = migration_test_lock::lock();
 	let _overheads = test_overheads::set(64, 100);
@@ -924,6 +927,7 @@ fn evict_to_fit_with_nothing_to_evict_fails_at_once() {
 /// fails without waiting for it (the correctness review). Red with the
 /// MakeRoom sent anyway (`zerowindowroom`).
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn evict_to_fit_with_no_window_evicts_nothing() {
 	let _serialised = migration_test_lock::lock();
 	let _overheads = test_overheads::set(64, 100);
@@ -989,6 +993,7 @@ fn a_dead_worker_fails_evict_to_fit_with_internal() {
 /// demoted it), and per design with the stack's own check off (`noskip`)
 /// or the insert's structural decision off (`noflag`).
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn a_structural_value_is_built_and_placed_slow_in_every_design() {
 	let _serialised = migration_test_lock::lock();
 
@@ -1392,6 +1397,7 @@ fn models_and_the_env_var() {
 /// would take up to a second -- in both stores. One kick. Red with the
 /// set-path kick off (`nokick`).
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn a_set_after_an_idle_spell_wakes_the_worker() {
 	let _serialised = migration_test_lock::lock();
 	let _per_object = test_overheads::per_object();
@@ -1418,6 +1424,7 @@ fn a_set_after_an_idle_spell_wakes_the_worker() {
 /// spell does, and the rest find the idle bit clear (the worker polls short
 /// while sets arrive). Red with a kick on every set (`kickalways`).
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn one_kick_per_idle_spell() {
 	let _serialised = migration_test_lock::lock();
 	let _per_object = test_overheads::per_object();

@@ -419,6 +419,7 @@ fn u12_a_new_key_set_after_the_latch_is_built_slow_and_needs_no_corrective() {
 /// refusal was a client-side corrective, and red with the landings counted
 /// (`inline`) now that the refusal is the store's own entry.
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn u15_lfu_counts_settle_demotions_not_a_refused_admission() {
 	let _serialised = migration_test_lock::lock();
 
@@ -2917,6 +2918,8 @@ mod t14 {
 	macro_rules! t14x {
 		($($test:ident: $name:literal, $policy:expr, $seed:literal;)*) => {$(
 			#[test]
+			// The recorded hashes include the HybridStats counters.
+			#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 			fn $test() {
 				script_x($name, $policy, $seed);
 			}

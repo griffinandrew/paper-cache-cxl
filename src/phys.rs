@@ -1166,6 +1166,7 @@ mod tests {
 	/// the slow tier, while the newest key stays in the fast prefix. A miss and
 	/// a peek count in neither.
 	#[test]
+	#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 	fn a_hit_is_counted_by_the_tier_it_was_served_from() {
 		use crate::{CacheTierSize, PaperCache, Tier, TieredBuffer, policy::PaperPolicy};
 

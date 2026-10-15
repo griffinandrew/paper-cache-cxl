@@ -142,6 +142,7 @@ mod hybrid_cache_tests {
     // ── demotion ──────────────────────────────────────────────────────────
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn fast_tier_pressure_demotes_with_real_data_movement() {
         ensure_pmem_allocator_warm();
 
@@ -191,6 +192,7 @@ mod hybrid_cache_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn crossing_the_threshold_promotes_with_real_data_movement() {
         ensure_pmem_allocator_warm();
 
@@ -242,6 +244,7 @@ mod hybrid_cache_tests {
     // ── eviction ──────────────────────────────────────────────────────────
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn eviction_prefers_the_least_frequently_used_slow_object() {
         ensure_pmem_allocator_warm();
 

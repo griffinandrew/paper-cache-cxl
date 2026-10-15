@@ -108,6 +108,7 @@ mod hybrid_cache_tests {
     // ── demotion ──────────────────────────────────────────────────────────
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn fast_tier_pressure_demotes_lru_tail_with_real_data_movement() {
         ensure_pmem_allocator_warm();
 
@@ -144,6 +145,7 @@ mod hybrid_cache_tests {
     // ── promotion ─────────────────────────────────────────────────────────
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn slow_tier_hit_promotes_and_is_confirmed_gone_from_slow() {
         ensure_pmem_allocator_warm();
 
@@ -242,6 +244,7 @@ mod hybrid_cache_tests {
     // ── DRAM cap accounts for shared metadata (hashtable + eviction stacks) ──
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn fast_tier_value_pressure_demotes_without_evicting() {
         ensure_pmem_allocator_warm();
 

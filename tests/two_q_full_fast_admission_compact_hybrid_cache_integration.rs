@@ -312,6 +312,7 @@ mod hybrid_cache_tests {
     /// A hit on an `a1_out` object is 2Q's promotion signal, and here it is
     /// also a genuine PMEM→DRAM move.
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn re_accessing_an_a1_out_key_promotes_it_into_am_at_fast() {
         ensure_pmem_allocator_warm();
 
@@ -351,6 +352,7 @@ mod hybrid_cache_tests {
     // ── capacity eviction is driven by k_out ──────────────────────────────
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn a1_out_capacity_pressure_evicts_without_leaking_the_object() {
         ensure_pmem_allocator_warm();
 
@@ -389,6 +391,7 @@ mod hybrid_cache_tests {
     /// `evict_one` drains `a1_out` before `a1_in` and `am`, so the unproven
     /// objects already in PMEM are sacrificed ahead of a proven one in DRAM.
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn eviction_prefers_a1_out_over_the_main_queue() {
         ensure_pmem_allocator_warm();
 
@@ -475,6 +478,7 @@ mod hybrid_cache_tests {
     // ── am behaves like lru_compact_hybrid_cache ──────────────────────────────────
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn main_queue_pressure_demotes_the_lru_tail_with_real_data_movement() {
         ensure_pmem_allocator_warm();
 
@@ -566,6 +570,7 @@ mod hybrid_cache_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn fast_tier_usage_stays_within_the_configured_budget() {
         ensure_pmem_allocator_warm();
 
@@ -646,6 +651,7 @@ mod hybrid_cache_tests {
     // ── runtime reconfiguration ───────────────────────────────────────────
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn set_fast_tier_size_takes_effect_at_runtime() {
         ensure_pmem_allocator_warm();
 
@@ -732,6 +738,7 @@ mod hybrid_cache_tests {
     /// `a1_out`'s PMEM cap — and re-settles both immediately, which
     /// `TwoQCompactHybridStack::resize` need not do.
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn resize_rescales_both_budgets_and_re_settles() {
         ensure_pmem_allocator_warm();
 
@@ -830,6 +837,7 @@ mod hybrid_cache_tests {
     // ── stats ─────────────────────────────────────────────────────────────
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn hybrid_stats_reports_tier_movement() {
         ensure_pmem_allocator_warm();
 
@@ -995,6 +1003,7 @@ mod hybrid_cache_tests {
     /// -- so `fast_bytes_used` came to several times `fast_tier_size`.
     /// Clamped, `a1_in` demotes its tail into `a1_out` at the tier.
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn an_overfilled_a1_in_never_holds_more_than_the_fast_tier() {
         ensure_pmem_allocator_warm();
 

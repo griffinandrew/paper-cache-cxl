@@ -361,6 +361,7 @@ mod hybrid_cache_tests {
     // ── the inherited signature mechanic: reprieve at DEMOTION time ────────
 
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn an_accessed_fast_boundary_key_is_reprieved_at_demotion_time_instead_of_the_newcomer() {
         ensure_pmem_allocator_warm();
 
@@ -698,6 +699,7 @@ mod hybrid_cache_tests {
     /// since been replaced. Verified to fail when the `Arc::ptr_eq` check is
     /// removed from `apply_tier_migrations`.
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn concurrent_sets_are_never_clobbered_by_an_in_flight_migration() {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 

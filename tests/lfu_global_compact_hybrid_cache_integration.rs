@@ -238,6 +238,7 @@ mod lfu_global_tests {
     /// straight out of DRAM: it is evicted, not demoted, the slow keys all
     /// survive, and the one remaining fast key is untouched.
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn a_never_reused_fast_key_is_evicted_ahead_of_newer_slow_keys() {
         let (cache, per_object) = seat_the_cohort(PaperPolicy::LfuGlobalCompactHybrid);
 
@@ -267,6 +268,7 @@ mod lfu_global_tests {
     /// shields fast key 2 and evicts slow key 3 instead. Kept beside the test
     /// above so the difference is stated by the suite, not only by the docs.
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn the_slow_first_policy_shields_the_same_fast_key() {
         let (cache, _) = seat_the_cohort(PaperPolicy::LfuCompactHybrid);
 
@@ -290,6 +292,7 @@ mod lfu_global_tests {
     /// `a_fast_eviction_earns_credit_that_a_tie_spends_without_a_demotion`'s
     /// job, in the stack's own unit tests.
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn a_tie_refills_the_room_a_fast_eviction_freed() {
         let (cache, per_object) = seat_the_cohort(PaperPolicy::LfuGlobalCompactHybrid);
 
@@ -370,6 +373,7 @@ mod lfu_global_tests {
     /// `ERASE_FALLBACK` count (16 and 22). Fifty keys is about 22 KB, a
     /// seventh of the cache, so the race cannot open here.
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn accounting_and_tier_counters_stay_consistent_under_churn() {
         ensure_pmem_allocator_warm();
 

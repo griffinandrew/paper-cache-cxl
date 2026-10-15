@@ -113,6 +113,7 @@ mod tiered_map {
 
 	/// Capacity eviction too: the cache holds about a third of the keys.
 	#[test]
+	#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 	fn rows_follow_their_values_under_eviction() {
 		let cache = Arc::new(
 			PaperCache::<u64, TieredBuffer>::new(3 << 20, CacheTierSize::Bytes(1 << 20), PaperPolicy::LruCompactHybrid)

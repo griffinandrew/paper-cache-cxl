@@ -165,6 +165,7 @@ fn a_new_key_is_charged_its_size_class() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn every_way_out_refunds_the_charge() {
 	fn check<K: Keyed + 'static>() {
 		let n = K::name();
@@ -246,6 +247,7 @@ fn every_way_out_refunds_the_charge() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn migration_does_not_charge_the_copied_key() {
 	fn check<K: Keyed + 'static>() {
 		let n = K::name();

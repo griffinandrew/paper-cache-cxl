@@ -106,6 +106,7 @@ fn block(stats: &HybridStats) -> Vec<u64> {
 /// demotions or landed correctives. Red with the block shared by every cache
 /// (`sharedstats`).
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn each_cache_reports_only_its_own_migrations() {
 	let _serialised = migration_test_lock::lock();
 
@@ -160,6 +161,7 @@ fn each_cache_reports_only_its_own_migrations() {
 /// only: the merged store's index IS its eviction order and has no fallback.
 #[cfg(not(feature = "merged_object_store"))]
 #[test]
+#[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
 fn the_eviction_fallback_is_counted_per_cache() {
 	use crate::object::Object;
 	use super::test_support::tiered_worker;

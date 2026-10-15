@@ -326,6 +326,7 @@ macro_rules! hybrid_suite {
         $crate::common::ttl_survives_a_demotion!($ttl, $policy);
 
         #[test]
+        #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
         fn terminal_eviction_only_removes_from_slow_tier_and_is_counted() {
             ensure_pmem_allocator_warm();
 
@@ -528,6 +529,7 @@ macro_rules! ttl_survives_a_demotion {
 macro_rules! insertion_order_suite {
     ($policy:expr) => {
         #[test]
+        #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
         fn fast_tier_pressure_demotes_oldest_object_with_real_data_movement() {
             ensure_pmem_allocator_warm();
 

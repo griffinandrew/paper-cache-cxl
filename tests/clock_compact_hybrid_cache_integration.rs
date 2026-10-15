@@ -46,6 +46,7 @@ mod hybrid_cache_tests {
     /// oldest end: key 1 is referenced -- spared, its bit cleared -- so key 2,
     /// the next oldest, is the victim. FIFO would have evicted key 1.
     #[test]
+    #[cfg_attr(not(feature = "stats"), ignore = "asserts on stats-only counters: needs the `stats` feature")]
     fn a_referenced_key_gets_a_second_chance_at_eviction() {
         ensure_pmem_allocator_warm();
 
