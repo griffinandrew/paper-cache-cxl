@@ -238,7 +238,7 @@ pub struct TieredObjectMap<K, V> {
 	slow_bytes: Arc<AtomicI64>,
 
 	/// Rows moved between the tables (a tier-changing insert, swap or guard):
-	/// a diagnostic.
+	/// a diagnostic, counted only with `stats`.
 	moves: AtomicU64,
 }
 
@@ -372,7 +372,7 @@ impl<K, V> TieredObjectMap<K, V> {
 		let old = shard.remove_from(other, key).map(|row| row.1);
 
 		if old.is_some() {
-			self.moves.fetch_add(1, Ordering::Relaxed);
+			stat!(self.moves.fetch_add(1, Ordering::Relaxed););
 		}
 
 		shard.place((key, object));
@@ -463,7 +463,8 @@ impl<K, V> TieredObjectMap<K, V> {
 		audit
 	}
 
-	/// Rows moved between the tables so far.
+	/// Rows moved between the tables so far. Stats-only (`stats`): 0 without
+	/// it.
 	pub fn moves(&self) -> u64 {
 		self.moves.load(Ordering::Relaxed)
 	}
@@ -583,7 +584,7 @@ impl<K, V> Drop for TieredRefMut<'_, K, V> {
 
 		if tier != self.table {
 			self.guard.relocate(self.key, self.table);
-			self.moves.fetch_add(1, Ordering::Relaxed);
+			stat!(self.moves.fetch_add(1, Ordering::Relaxed););
 		}
 	}
 }
@@ -629,9 +630,11 @@ impl<K, V> crate::removal::Removal<K, V> for TieredObjectMap<K, V> {
 	}
 
 	/// The first key the map iterates, counted like DashMap's fallback.
-	fn fallback_victim(&self, fallbacks: &AtomicU64) -> Result<HashedKey, CacheError> {
-		crate::ERASE_FALLBACK.fetch_add(1, Ordering::Relaxed);
-		fallbacks.fetch_add(1, Ordering::Relaxed);
+	fn fallback_victim(&self, _fallbacks: &AtomicU64) -> Result<HashedKey, CacheError> {
+		stat! {
+			crate::ERASE_FALLBACK.fetch_add(1, Ordering::Relaxed);
+			_fallbacks.fetch_add(1, Ordering::Relaxed);
+		}
 
 		self.first_key().ok_or_else(|| {
 			log::error!("Object store is empty with non-zero used size");

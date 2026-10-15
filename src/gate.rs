@@ -768,6 +768,8 @@ impl Sharded {
 		Sharded([const { Padded(AtomicU64::new(0)) }; phys::SHARDS])
 	}
 
+	// Only `stat!` calls it: every `Sharded` counts a stats-only event.
+	#[cfg_attr(not(feature = "stats"), allow(dead_code))]
 	fn incr(&self) {
 		self.0[crate::numa_alloc::arena_slot() as usize % phys::SHARDS].0.fetch_add(1, Ordering::Relaxed);
 	}
@@ -1360,7 +1362,7 @@ impl Gate {
 
 	/// The policy worker's answer to `MakeRoom(request)`.
 	pub(crate) fn answer_make_room(&self, request: u64, evicted: u64) {
-		self.make_room_evictions.fetch_add(evicted, Ordering::Relaxed);
+		stat!(self.make_room_evictions.fetch_add(evicted, Ordering::Relaxed););
 		self.room_outcome.store((request << 8) | evicted.min(255), Ordering::Release);
 		self.meta_lane.wake_head();
 	}
@@ -1377,32 +1379,39 @@ impl Gate {
 		(outcome != u64::MAX && outcome >> 8 == request).then_some(outcome & 0xff)
 	}
 
+	#[inline]
 	pub(crate) fn count_overflow(&self) {
-		self.metadata_overflows.fetch_add(1, Ordering::Relaxed);
+		stat!(self.metadata_overflows.fetch_add(1, Ordering::Relaxed););
 	}
 
+	#[inline]
 	pub(crate) fn count_make_room_request(&self) {
-		self.make_room_requests.fetch_add(1, Ordering::Relaxed);
+		stat!(self.make_room_requests.fetch_add(1, Ordering::Relaxed););
 	}
 
+	#[inline]
 	pub(crate) fn count_make_room_failure(&self) {
-		self.make_room_failures.fetch_add(1, Ordering::Relaxed);
+		stat!(self.make_room_failures.fetch_add(1, Ordering::Relaxed););
 	}
 
+	#[inline]
 	pub(crate) fn count_structural_set(&self) {
-		self.structural_slow_sets.fetch_add(1, Ordering::Relaxed);
+		stat!(self.structural_slow_sets.fetch_add(1, Ordering::Relaxed););
 	}
 
+	#[inline]
 	pub(crate) fn count_structural_placement(&self) {
-		self.structural_placements.fetch_add(1, Ordering::Relaxed);
+		stat!(self.structural_placements.fetch_add(1, Ordering::Relaxed););
 	}
 
+	#[inline]
 	pub(crate) fn count_idle_kick(&self) {
-		self.idle_kicks.fetch_add(1, Ordering::Relaxed);
+		stat!(self.idle_kicks.fetch_add(1, Ordering::Relaxed););
 	}
 
+	#[inline]
 	pub(crate) fn count_divergence(&self) {
-		self.metadata_model_divergence.fetch_add(1, Ordering::Relaxed);
+		stat!(self.metadata_model_divergence.fetch_add(1, Ordering::Relaxed););
 	}
 
 	/// A wipe resets the event counters, with the status' others. Everything
@@ -2097,8 +2106,10 @@ impl<'g> Waiter<'g> {
 	pub(crate) fn enqueue(gate: &'g Gate) -> Self {
 		let place = gate.bytes_lane.enqueue_closing(&gate.shared.word, CLOSED);
 
-		gate.gate_waits.fetch_add(1, Ordering::Relaxed);
-		gate.max_waiters.fetch_max(gate.bytes_lane.len() as u64, Ordering::Relaxed);
+		stat! {
+			gate.gate_waits.fetch_add(1, Ordering::Relaxed);
+			gate.max_waiters.fetch_max(gate.bytes_lane.len() as u64, Ordering::Relaxed);
+		}
 
 		// The worker's counters before the progress readings (see `watch`).
 		let passes = gate.passes();
@@ -2279,18 +2290,22 @@ impl Gate {
 			return;
 		}
 
-		let now = self.obs_born.elapsed().as_nanos() as u64;
+		// Stats-only (`stats`): the spells and their time. `shed` itself is
+		// the decision the clients read.
+		stat! {
+			let now = self.obs_born.elapsed().as_nanos() as u64;
 
-		match on {
-			true => {
-				self.shed_spells.fetch_add(1, Ordering::Relaxed);
-				self.shed_on_at.store(now, Ordering::Relaxed);
-			},
+			match on {
+				true => {
+					self.shed_spells.fetch_add(1, Ordering::Relaxed);
+					self.shed_on_at.store(now, Ordering::Relaxed);
+				},
 
-			false => {
-				let since = self.shed_on_at.load(Ordering::Relaxed);
-				self.shed_active_ns.fetch_add(now.saturating_sub(since), Ordering::Relaxed);
-			},
+				false => {
+					let since = self.shed_on_at.load(Ordering::Relaxed);
+					self.shed_active_ns.fetch_add(now.saturating_sub(since), Ordering::Relaxed);
+				},
+			}
 		}
 
 		self.shed.store(on, Ordering::Relaxed);
@@ -2298,6 +2313,11 @@ impl Gate {
 
 	/// Nanoseconds spent shedding, the current spell included.
 	pub(crate) fn shed_active_ns(&self) -> u64 {
+		// Not timed without `stats` (`set_shedding`).
+		if !crate::STATS_ENABLED {
+			return 0;
+		}
+
 		let ended = self.shed_active_ns.load(Ordering::Relaxed);
 
 		match self.shedding() {
@@ -2307,8 +2327,9 @@ impl Gate {
 	}
 
 	/// A fast-served get that sent no `Get`.
+	#[inline]
 	pub(crate) fn count_shed(&self) {
-		self.shed_gets.incr();
+		stat!(self.shed_gets.incr(););
 	}
 
 	/// The worker's whole passes so far (`end_pass`).
@@ -2400,13 +2421,13 @@ impl Gate {
 
 		if !self.enabled() {
 			if self.state() != GateState::Off {
-				self.gate_disabled_sets.fetch_add(1, Ordering::Relaxed);
+				stat!(self.gate_disabled_sets.fetch_add(1, Ordering::Relaxed););
 			}
 
 			return Bytes::Admit(Reservation::none());
 		}
 
-		self.gate_slow_paths.incr();
+		stat!(self.gate_slow_paths.incr(););
 
 		if word & CLOSED != 0 && !head {
 			return Bytes::Wait;
@@ -2416,7 +2437,7 @@ impl Gate {
 		let bands = self.bands();
 
 		if p >= bands.n && self.near_kick_armed.swap(false, Ordering::Relaxed) {
-			self.near_kicks.fetch_add(1, Ordering::Relaxed);
+			stat!(self.near_kicks.fetch_add(1, Ordering::Relaxed););
 			kick();
 		}
 
@@ -2435,7 +2456,7 @@ impl Gate {
 
 				ByteVerdict::Oversize => match self.reserved.compare_exchange(0, v, Ordering::AcqRel, Ordering::Acquire) {
 					Ok(_) => {
-						self.oversize_admits.fetch_add(1, Ordering::Relaxed);
+						stat!(self.oversize_admits.fetch_add(1, Ordering::Relaxed););
 						return Bytes::Admit(Reservation::held(self, v));
 					},
 
@@ -2450,19 +2471,23 @@ impl Gate {
 	pub(crate) fn on_stall(&self, v: CacheSize, on_stall: OnStall) -> Result<(Tier, Placement, Reservation<'_>), CacheError> {
 		match on_stall {
 			OnStall::Error => {
-				self.gate_stall_errors.fetch_add(1, Ordering::Relaxed);
+				stat!(self.gate_stall_errors.fetch_add(1, Ordering::Relaxed););
 				Err(CacheError::FastTierStalled)
 			},
 
 			OnStall::Divert => {
-				self.divert_sets.fetch_add(1, Ordering::Relaxed);
-				self.divert_bytes.fetch_add(v, Ordering::Relaxed);
+				stat! {
+					self.divert_sets.fetch_add(1, Ordering::Relaxed);
+					self.divert_bytes.fetch_add(v, Ordering::Relaxed);
+				}
 				Ok((Tier::Slow, Placement::Diverted, Reservation::none()))
 			},
 
 			OnStall::AdmitOver => {
-				self.admit_over_sets.fetch_add(1, Ordering::Relaxed);
-				self.admit_over_bytes.fetch_add(v, Ordering::Relaxed);
+				stat! {
+					self.admit_over_sets.fetch_add(1, Ordering::Relaxed);
+					self.admit_over_bytes.fetch_add(v, Ordering::Relaxed);
+				}
 				self.reserved.fetch_add(v, Ordering::AcqRel);
 				Ok((Tier::Fast, Placement::Normal, Reservation::held(self, v)))
 			},
@@ -2523,8 +2548,10 @@ impl Gate {
 			return true;
 		}
 
-		self.promo_gated.fetch_add(1, Ordering::Relaxed);
-		self.promo_gated_bytes.fetch_add(v, Ordering::Relaxed);
+		stat! {
+			self.promo_gated.fetch_add(1, Ordering::Relaxed);
+			self.promo_gated_bytes.fetch_add(v, Ordering::Relaxed);
+		}
 
 		let mut declined = self.declined.lock();
 
@@ -2535,8 +2562,10 @@ impl Gate {
 			},
 
 			false => {
-				self.promo_dropped.fetch_add(1, Ordering::Relaxed);
-				self.promo_dropped_overflow.fetch_add(1, Ordering::Relaxed);
+				stat! {
+					self.promo_dropped.fetch_add(1, Ordering::Relaxed);
+					self.promo_dropped_overflow.fetch_add(1, Ordering::Relaxed);
+				}
 			},
 		}
 
@@ -2562,11 +2591,15 @@ impl Gate {
 
 	/// The worker's retry of declined promotions: `retried` queued again,
 	/// `dropped` abandoned, `pending` kept.
-	pub(crate) fn note_retry(&self, retried: u64, dropped: u64, pending: u64) {
-		self.promo_retried.fetch_add(retried, Ordering::Relaxed);
-		self.promo_dropped.fetch_add(dropped, Ordering::Relaxed);
-		self.promo_retry_pending.store(pending, Ordering::Relaxed);
-		self.promo_retry_pending_max.fetch_max(pending, Ordering::Relaxed);
+	/// Stats-only (`stats`).
+	#[inline]
+	pub(crate) fn note_retry(&self, _retried: u64, _dropped: u64, _pending: u64) {
+		stat! {
+			self.promo_retried.fetch_add(_retried, Ordering::Relaxed);
+			self.promo_dropped.fetch_add(_dropped, Ordering::Relaxed);
+			self.promo_retry_pending.store(_pending, Ordering::Relaxed);
+			self.promo_retry_pending_max.fetch_max(_pending, Ordering::Relaxed);
+		}
 	}
 
 	/// A migration consumer built a copy: P against B, observed. The peak of
@@ -2574,7 +2607,14 @@ impl Gate {
 	/// seen now for the gap since the last observation (right Riemann, a gap
 	/// capped at `OBS_MAX_GAP`). Nothing unless the promotion gate is
 	/// `Observe` or `On`.
+	///
+	/// Stats-only (`stats`): a no-op without it -- nothing decides on it.
+	#[inline]
 	pub(crate) fn observe_phys(&self) {
+		if !crate::STATS_ENABLED {
+			return;
+		}
+
 		if self.promo_mode.load(Ordering::Relaxed) == PROMO_OFF {
 			return;
 		}
@@ -2634,20 +2674,24 @@ impl Gate {
 
 		if !self.stalled.swap(true, Ordering::AcqRel) {
 			phys::watch_freed(true);
-			self.gate_stalls.fetch_add(1, Ordering::Relaxed);
+			stat!(self.gate_stalls.fetch_add(1, Ordering::Relaxed););
 			self.bytes_lane.wake_all();
 		}
 	}
 
 	/// A waiter left the bytes lane after `waited`.
-	fn record_wait(&self, waited: Duration) {
-		let ns = waited.as_nanos().min(u64::MAX as u128) as u64;
-		let us = (ns / 1_000).max(1);
-		let bucket = (u64::BITS - 1 - us.leading_zeros()) as usize;
+	/// Stats-only (`stats`).
+	#[inline]
+	fn record_wait(&self, _waited: Duration) {
+		stat! {
+			let ns = _waited.as_nanos().min(u64::MAX as u128) as u64;
+			let us = (ns / 1_000).max(1);
+			let bucket = (u64::BITS - 1 - us.leading_zeros()) as usize;
 
-		self.gate_wait_ns_total.fetch_add(ns, Ordering::Relaxed);
-		self.gate_wait_ns_max.fetch_max(ns, Ordering::Relaxed);
-		self.gate_wait_hist[bucket.min(WAIT_BUCKETS - 1)].fetch_add(1, Ordering::Relaxed);
+			self.gate_wait_ns_total.fetch_add(ns, Ordering::Relaxed);
+			self.gate_wait_ns_max.fetch_max(ns, Ordering::Relaxed);
+			self.gate_wait_hist[bucket.min(WAIT_BUCKETS - 1)].fetch_add(1, Ordering::Relaxed);
+		}
 	}
 
 	/// The policy worker's gate pass, at the end of every publication (design
@@ -2690,7 +2734,7 @@ impl Gate {
 		let waiting = self.bytes_lane.len();
 
 		if waiting > 0 {
-			self.max_waiters.fetch_max(waiting as u64, Ordering::Relaxed);
+			stat!(self.max_waiters.fetch_max(waiting as u64, Ordering::Relaxed););
 
 			#[cfg(test)]
 			let notify = !test_hooks::no_pass_notify();

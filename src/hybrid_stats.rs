@@ -446,6 +446,18 @@ pub struct HybridStats {
 	/// store only). That path removes the object from the map without telling
 	/// the stack. The DIVERGE line's `fallback`.
 	pub erase_fallbacks: u64,
+
+	/// Whether this build counts its stats-only counters (the `stats`
+	/// feature, `crate::STATS_ENABLED`). Without it the counters, peaks and
+	/// histograms above read 0 -- not counted, not "none happened": the hit
+	/// split (`fast_hits`, `slow_hits`), the tier-movement and capacity-pass
+	/// counters, the reconcile's, the migration queue's (`queue_depth_max`,
+	/// `burst_max`, `pending_*`, `mig_*`, `demo_*`/`promo_*`/`evict_*`,
+	/// `coalesced_tot`, `erase_fallbacks`) and the gate's event counters
+	/// (`metadata_overflows` .. `phys_obs`). The gauges (tier bytes and objects,
+	/// P and its peak, eff, M, the gate's state, levels, waiters and
+	/// reservations, the over-budget integral) are published either way.
+	pub stats_enabled: bool,
 }
 
 impl HybridStats {

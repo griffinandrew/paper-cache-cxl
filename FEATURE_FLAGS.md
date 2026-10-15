@@ -46,6 +46,43 @@ The implementation provides explicit feature flags to control:
 - **Use case**: Ensures eviction metadata is co-located with PMEM-stored objects for lower cross-tier access overhead
 - **Requirements**: Uses `Hybrid` (`numa_alloc::SlowObjects`, node-1-bound jemalloc arenas)
 
+### `stats`
+- **Purpose**: compile in the STATS-ONLY counters -- the ones only the reports read -- and nothing
+  else. **Off by default.** Without it every such update compiles to nothing (the `stat!` macro,
+  `src/lib.rs`), the getters still exist and read 0, `HybridStats::stats_enabled` is `false`
+  (`paper_cache::STATS_ENABLED`), and the shutdown dump prints one `MIGSTATS stats=off` line
+  instead of the MIGSTATS block (no periodic MIGSTATS or DIVERGE lines either).
+- **Why**: several of them were one shared cache line written by every client on every request --
+  `hybrid_fast_hits` on each fast-served GET hit, the gate's sharded slow-path and shed counters --
+  or several atomics per event, migration and eviction on the policy worker and the consumers.
+- **Gated (read 0 without it)**: the served-hit split (`fast_hits`, `slow_hits`); `promotions`,
+  `demotions`, `evictions`, the capacity-pass counters, `reconcile_applied_*`; the MIGSTATS block
+  (`queue_depth_max`, `burst_max`, the per-cache `pending_demote`/`pending_promote` gauges and
+  their `_max`/`pending_net_max` peaks, `mig_applied/gone/declined/superseded`, `mig_calls`,
+  `evict_calls`, the demo/promo/evict histograms and totals, `coalesced_tot`,
+  `reconcile_queued_*`, `reconcile_set_*`, `reconcile_get_*`, the lagging probe and `fast_div`, the
+  consumers' `mq_*` receive counters, `erase_fallbacks`); the gate's event counters
+  (`metadata_overflows`, `make_room_*`, `structural_*`, `idle_kicks`,
+  `metadata_model_divergence`, `gate_disabled_sets`, `gate_slow_paths`, `gate_waits`,
+  `gate_wait_ns_*`, `gate_wait_hist`, `gate_stalls`, `gate_stall_errors`, `divert_*`,
+  `admit_over_*`, `oversize_admits`, `near_kicks`, `max_waiters`, `shed_gets`, `shed_spells`,
+  `shed_active_ns`, `promo_gated*`, `promo_retried`, `promo_dropped*`, `promo_retry_pending*`,
+  `phys_over_b_*`, `phys_obs`); `TieredObjectMap::moves`; `crate::ERASE_FALLBACK`.
+- **Not gated -- a decision reads them**: `used_size`'s parts (`base_used_size`, `num_objects`,
+  `key_heap_bytes`), P (`phys` shards, `FREED`, the gate epoch), M (`dram_metadata*`), every
+  gate figure, word, lane, reservation, stall and progress mark, `shed` itself, the admission
+  latch, the migration queue's `enqueued`/`processed` (`flush`) and `InFlight` buckets, the
+  process-wide `PENDING_DEMOTE`/`PENDING_PROMOTE` (`phys::pending_migrations`, a quiescence check),
+  and the policy worker's event backlog (`worker_load` shedding).
+- **Not gated -- kept on purpose**: `total_hits`/`total_gets`/`total_sets`/`total_dels`
+  (`PaperCache::status()`: `miss_ratio`, the benchmark's miss ratio, paper-server's STATUS), and
+  the per-pass gauges the worker publishes once a pass (tier bytes/objects, the over-budget
+  integral, P's peak) -- a handful of stores per pass, not per request.
+- **Use**: diagnostic builds (`HYBRIDSTATS`, `MIGSTATS`, promotion and fast-hit figures) enable
+  it; latency comparisons build without it. The benchmark crate forwards it (`--features stats`).
+- **Tests**: a test that asserts on a gated counter is `#[cfg_attr(not(feature = "stats"),
+  ignore)]`d; run the suites with `stats` to cover them.
+
 ### `lru_compact_hybrid_cache`
 - **Purpose**: Single-instance, segmented-LRU hybrid cache — implements the paper design where the LRU
   eviction queue is segmented across a fast (DRAM) tier and a slow (PMEM) tier as two zones of *one*

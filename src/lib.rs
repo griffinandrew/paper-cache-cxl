@@ -13,6 +13,32 @@
 // is ever written (to CXL, for a slow value). Nightly, as the allocator API is.
 #![cfg_attr(feature = "hybrid_cache_common", feature(read_buf, core_io_borrowed_buf))]
 
+/// A STATS-ONLY update: the statements run in a `stats` build and compile to
+/// nothing otherwise (the `stats` feature, off by default; FEATURE_FLAGS.md).
+///
+/// For a counter, gauge, peak or histogram that only the reports read --
+/// `HybridStats`, the MIGSTATS and DIVERGE lines, the gate's and the
+/// reconcile's counters, the served-hit split -- never for anything a
+/// decision reads (the byte accounting, M, the gate's reservations, lanes,
+/// word and progress marks, the migration queue's in-flight, pending and
+/// flush counts, the event backlog). The field it writes stays, so every
+/// getter compiles either way and reads 0 when the feature is off.
+///
+/// Defined before every `mod`, so every module sees it.
+macro_rules! stat {
+	($($body:tt)*) => {
+		#[cfg(feature = "stats")]
+		{
+			$($body)*
+		}
+	};
+}
+
+/// Whether this build counts its stats-only counters (the `stats` feature).
+/// Without it every such counter reads 0: `HybridStats::stats_enabled` says
+/// which, so a report can print "not counted" rather than a zero.
+pub const STATS_ENABLED: bool = cfg!(feature = "stats");
+
 
 /// Node-0-bound jemalloc arenas as the process allocator.
 ///

@@ -89,7 +89,9 @@ pub mod migration_queue {
 	use crate::object_store::ObjectStore;
 	use crate::{HashedKey, ObjectMapRef, StatusRef};
 	use crate::worker::policy::migstats::{MqSlot, MQ_SLOTS, Stats as MigStats};
-	use crate::worker::policy::policy_stack::{MigrationEntry, MigrationOrigin, TaggedMigration, Tier};
+	use crate::worker::policy::policy_stack::{MigrationEntry, TaggedMigration, Tier};
+	#[cfg(feature = "stats")]
+	use crate::worker::policy::policy_stack::MigrationOrigin;
 
 	/// Default consumer count.
 	///
@@ -225,19 +227,24 @@ pub mod migration_queue {
 		/// `blocks` goes LAST, and `Release`: a reader that waits for a block
 		/// to appear (`Acquire`) then sees the spin and block times published
 		/// with it, never a block without them.
-		pub(crate) fn publish(&mut self, slot: &MqSlot) {
-			for (counter, value) in [
-				(&slot.spin_hits, self.spin_hits),
-				(&slot.spin_ns, self.spin_ns),
-				(&slot.block_ns, self.block_ns),
-			] {
-				if value != 0 {
-					counter.fetch_add(value, Ordering::Relaxed);
+		///
+		/// Stats-only (`stats`): without it nothing is published -- the counts
+		/// are only ever read by the `MIGSTATS mq_*` line.
+		pub(crate) fn publish(&mut self, _slot: &MqSlot) {
+			stat! {
+				for (counter, value) in [
+					(&_slot.spin_hits, self.spin_hits),
+					(&_slot.spin_ns, self.spin_ns),
+					(&_slot.block_ns, self.block_ns),
+				] {
+					if value != 0 {
+						counter.fetch_add(value, Ordering::Relaxed);
+					}
 				}
-			}
 
-			if self.blocks != 0 {
-				slot.blocks.fetch_add(self.blocks, Ordering::Release);
+				if self.blocks != 0 {
+					_slot.blocks.fetch_add(self.blocks, Ordering::Release);
+				}
 			}
 
 			*self = RecvCounts::default();
@@ -293,13 +300,15 @@ pub mod migration_queue {
 
 				match receiver.try_recv() {
 					Ok(item) => {
-						counts.spin_hits += 1;
-						counts.spin_ns += start.elapsed().as_nanos() as u64;
+						stat! {
+							counts.spin_hits += 1;
+							counts.spin_ns += start.elapsed().as_nanos() as u64;
+						}
 
 						return Some(item);
 					},
 					Err(TryRecvError::Disconnected) => {
-						counts.spin_ns += start.elapsed().as_nanos() as u64;
+						stat!(counts.spin_ns += start.elapsed().as_nanos() as u64;);
 
 						return None;
 					},
@@ -309,7 +318,7 @@ pub mod migration_queue {
 				let spun = start.elapsed();
 
 				if spun >= spin {
-					counts.spin_ns += spun.as_nanos() as u64;
+					stat!(counts.spin_ns += spun.as_nanos() as u64;);
 					break;
 				}
 			}
@@ -320,10 +329,12 @@ pub mod migration_queue {
 		counts.blocks += 1;
 		counts.publish(slot);
 
+		#[cfg(feature = "stats")]
 		let start = Instant::now();
+
 		let item = receiver.recv().ok();
 
-		counts.block_ns += start.elapsed().as_nanos() as u64;
+		stat!(counts.block_ns += start.elapsed().as_nanos() as u64;);
 
 		item
 	}
@@ -511,12 +522,14 @@ pub mod migration_queue {
 
 	impl Drop for PendingOnDrop<'_> {
 		fn drop(&mut self) {
-			let (counter, global) = match self.1 {
+			let (_counter, global) = match self.1 {
 				Tier::Fast => (&self.0.pending_promote, &PENDING_PROMOTE),
 				Tier::Slow => (&self.0.pending_demote, &PENDING_DEMOTE),
 			};
 
-			counter.fetch_sub(1, Ordering::Release);
+			// The cache's own gauge is stats-only (`HybridStats`, MEMTS); the
+			// process-wide sum is `phys::pending_migrations`, a quiescence check.
+			stat!(_counter.fetch_sub(1, Ordering::Release););
 			global.fetch_sub(1, Ordering::Release);
 		}
 	}
@@ -524,22 +537,34 @@ pub mod migration_queue {
 	/// Records one enqueued migration against its tier and updates that tier's
 	/// high-water mark, in the cache's own statistics and in the process-wide
 	/// sum.
-	fn record_pending(stats: &MigStats, tier: Tier) {
-		let (counter, peak, global) = match tier {
-			Tier::Fast => (&stats.pending_promote, &stats.pending_promote_max, &PENDING_PROMOTE),
-			Tier::Slow => (&stats.pending_demote, &stats.pending_demote_max, &PENDING_DEMOTE),
+	///
+	/// Only the process-wide sum is functional (`phys::pending_migrations`);
+	/// the cache's own gauge and the three peaks are stats-only (`stats`).
+	fn record_pending(_stats: &MigStats, tier: Tier) {
+		let global = match tier {
+			Tier::Fast => &PENDING_PROMOTE,
+			Tier::Slow => &PENDING_DEMOTE,
 		};
 
 		global.fetch_add(1, Ordering::Release);
-		peak.fetch_max(counter.fetch_add(1, Ordering::Release) + 1, Ordering::Relaxed);
 
-		// Both counters read at one point, so the difference is a real
-		// instantaneous net rather than a difference of two unrelated peaks.
-		let net = stats.pending_demote
-			.load(Ordering::Acquire)
-			.saturating_sub(stats.pending_promote.load(Ordering::Acquire));
+		stat! {
+			let stats = _stats;
+			let (counter, peak) = match tier {
+				Tier::Fast => (&stats.pending_promote, &stats.pending_promote_max),
+				Tier::Slow => (&stats.pending_demote, &stats.pending_demote_max),
+			};
 
-		stats.pending_net_max.fetch_max(net, Ordering::Relaxed);
+			peak.fetch_max(counter.fetch_add(1, Ordering::Release) + 1, Ordering::Relaxed);
+
+			// Both counters read at one point, so the difference is a real
+			// instantaneous net rather than a difference of two unrelated peaks.
+			let net = stats.pending_demote
+				.load(Ordering::Acquire)
+				.saturating_sub(stats.pending_promote.load(Ordering::Acquire));
+
+			stats.pending_net_max.fetch_max(net, Ordering::Relaxed);
+		}
 	}
 
 	struct CountOnDrop<'a>(&'a Arc<AtomicU64>);
@@ -646,7 +671,7 @@ pub mod migration_queue {
 		//     would not be: a `set` that wrote identical content is a
 		//     different value and must be rejected.
 		let Some(old_value) = objects.get_ref(&key).map(|object| object.snapshot()) else {
-			stats.mig_gone.fetch_add(1, Ordering::Relaxed);
+			stat!(stats.mig_gone.fetch_add(1, Ordering::Relaxed););
 			return false;
 		};
 
@@ -659,7 +684,7 @@ pub mod migration_queue {
 		// copy itself into another one, carrying its key and its current
 		// expiry, so the whole plumbing collapses to these four lines.
 		if old_value.tier() == tier {
-			stats.mig_declined.fetch_add(1, Ordering::Relaxed);
+			stat!(stats.mig_declined.fetch_add(1, Ordering::Relaxed););
 			return false;
 		}
 
@@ -738,7 +763,7 @@ pub mod migration_queue {
 		});
 
 		if let crate::removal::Swap::Swapped(()) = swapped {
-			stats.mig_applied.fetch_add(1, Ordering::Relaxed);
+			stat!(stats.mig_applied.fetch_add(1, Ordering::Relaxed););
 			return true;
 		}
 
@@ -747,7 +772,11 @@ pub mod migration_queue {
 		// dropping it here is its only decrement and frees it outright.
 		drop(new_value);
 
-		stats.mig_superseded.fetch_add(1, Ordering::Relaxed);
+		stat!(stats.mig_superseded.fetch_add(1, Ordering::Relaxed););
+
+		#[cfg(not(feature = "stats"))]
+		let _ = stats;
+
 		false
 	}
 
@@ -868,7 +897,12 @@ pub mod migration_queue {
 						// loop already pays one atomic per item for
 						// `CountOnDrop`; a second per-item `fetch_add` would
 						// double that, which is exactly what this avoids.
+						//
+						// Stats-only (`stats`): the tallies, their flush, and the
+						// `demotion_accounting` load that classifies a slow move.
+						#[cfg(feature = "stats")]
 						let mut completed_promotions: u64 = 0;
+						#[cfg(feature = "stats")]
 						let mut completed_demotions: u64 = 0;
 
 						// Completed CORRECTIVES (`MigrationOrigin::Reconcile`),
@@ -876,8 +910,13 @@ pub mod migration_queue {
 						// or demotions -- a corrective moves bytes to where
 						// the stack already placed the key and displaces
 						// nothing.
+						#[cfg(feature = "stats")]
 						let mut reconciled_to_fast: u64 = 0;
+						#[cfg(feature = "stats")]
 						let mut reconciled_to_slow: u64 = 0;
+
+						#[cfg(not(feature = "stats"))]
+						let _ = &demotion_accounting;
 
 						// Spin-before-park (`receive`), and this consumer's own
 						// pair of cache lines for its receive counters;
@@ -918,6 +957,10 @@ pub mod migration_queue {
 									status.gate().note_demotion();
 								}
 
+								#[cfg(not(feature = "stats"))]
+								let _ = origin;
+
+								#[cfg(feature = "stats")]
 								match (origin, tier) {
 									(MigrationOrigin::Stack, Tier::Fast) => completed_promotions += 1,
 
@@ -945,6 +988,7 @@ pub mod migration_queue {
 							// increment of `processed` publishes these counters
 							// too: a `flush()` that has observed `processed`
 							// (`Acquire`) is guaranteed to see them.
+							#[cfg(feature = "stats")]
 							if (completed_promotions | completed_demotions | reconciled_to_fast | reconciled_to_slow) != 0
 								&& receiver.is_empty()
 							{
@@ -973,9 +1017,13 @@ pub mod migration_queue {
 						}
 
 						// Channel closed: publish whatever the last burst left.
-						status.record_hybrid_promotions(completed_promotions);
-						status.record_hybrid_demotions(completed_demotions);
-						status.record_reconcile_applied(reconciled_to_fast, reconciled_to_slow);
+						#[cfg(feature = "stats")]
+						{
+							status.record_hybrid_promotions(completed_promotions);
+							status.record_hybrid_demotions(completed_demotions);
+							status.record_reconcile_applied(reconciled_to_fast, reconciled_to_slow);
+						}
+
 						recv_counts.publish(slot);
 					});
 
@@ -1073,10 +1121,15 @@ pub mod migration_queue {
 		}
 
 		/// Updates the cache's high-water mark from an enqueue count.
-		fn record_depth(&self, enqueued: u64) {
-			let depth = enqueued.saturating_sub(self.processed.load(Ordering::Acquire));
+		///
+		/// Stats-only (`stats`): the enqueue count is the caller's either way.
+		#[inline]
+		fn record_depth(&self, _enqueued: u64) {
+			stat! {
+				let depth = _enqueued.saturating_sub(self.processed.load(Ordering::Acquire));
 
-			self.status.migstats().queue_depth_max.fetch_max(depth, Ordering::Relaxed);
+				self.status.migstats().queue_depth_max.fetch_max(depth, Ordering::Relaxed);
+			}
 		}
 
 		/// Tells the consumers whether a completed `Tier::Slow` move counts as a
@@ -1419,6 +1472,10 @@ pub mod migration_queue {
 /// `t_ms` below (`mark_origin`), the physical fast-tier byte counter P and the
 /// allocators' state.
 pub mod migstats {
+	// Without `stats` the dump, its pacing and the helpers only it calls are
+	// never reached (`dump` prints one `stats=off` line).
+	#![cfg_attr(not(feature = "stats"), allow(dead_code))]
+
 	use std::sync::atomic::{AtomicU64, Ordering};
 	use std::sync::OnceLock;
 	use std::time::Instant;
@@ -1711,9 +1768,14 @@ pub mod migstats {
 		if b >= NB { NB - 1 } else { b }
 	}
 
-	pub fn rec(h: &[AtomicU64; NB], tot: &AtomicU64, n: usize) {
-		h[bucket(n)].fetch_add(1, Ordering::Relaxed);
-		tot.fetch_add(n as u64, Ordering::Relaxed);
+	/// Stats-only (`stats`), like every counter of this block but the
+	/// gauges named in `PendingOnDrop`.
+	#[inline]
+	pub fn rec(_h: &[AtomicU64; NB], _tot: &AtomicU64, _n: usize) {
+		stat! {
+			_h[bucket(_n)].fetch_add(1, Ordering::Relaxed);
+			_tot.fetch_add(_n as u64, Ordering::Relaxed);
+		}
 	}
 
 	/// A histogram read out.
@@ -1748,25 +1810,29 @@ pub mod migstats {
 
 		/// Counts reconcile-origin entries handed on after the split.
 		#[cfg(feature = "hybrid_cache_common")]
-		pub(crate) fn reconcile_queued(&self, to_fast: usize, to_slow: usize) {
-			if to_fast != 0 {
-				self.reconcile_queued_to_fast.fetch_add(to_fast as u64, Ordering::Relaxed);
-			}
+		pub(crate) fn reconcile_queued(&self, _to_fast: usize, _to_slow: usize) {
+			stat! {
+				if _to_fast != 0 {
+					self.reconcile_queued_to_fast.fetch_add(_to_fast as u64, Ordering::Relaxed);
+				}
 
-			if to_slow != 0 {
-				self.reconcile_queued_to_slow.fetch_add(to_slow as u64, Ordering::Relaxed);
+				if _to_slow != 0 {
+					self.reconcile_queued_to_slow.fetch_add(_to_slow as u64, Ordering::Relaxed);
+				}
 			}
 		}
 
 		/// Counts reconcile-origin entries that landed.
 		#[cfg(feature = "hybrid_cache_common")]
-		pub(crate) fn reconcile_applied(&self, to_fast: u64, to_slow: u64) {
-			if to_fast != 0 {
-				self.reconcile_applied_to_fast.fetch_add(to_fast, Ordering::Relaxed);
-			}
+		pub(crate) fn reconcile_applied(&self, _to_fast: u64, _to_slow: u64) {
+			stat! {
+				if _to_fast != 0 {
+					self.reconcile_applied_to_fast.fetch_add(_to_fast, Ordering::Relaxed);
+				}
 
-			if to_slow != 0 {
-				self.reconcile_applied_to_slow.fetch_add(to_slow, Ordering::Relaxed);
+				if _to_slow != 0 {
+					self.reconcile_applied_to_slow.fetch_add(_to_slow, Ordering::Relaxed);
+				}
 			}
 		}
 
@@ -1800,6 +1866,7 @@ pub mod migstats {
 			)
 		}
 
+		#[cfg(feature = "stats")]
 		fn maybe_dump(&self, counter_value: u64) {
 			if counter_value & CLOCK_CHECK_MASK != 0 {
 				return;
@@ -1838,20 +1905,35 @@ pub mod migstats {
 		}
 
 		/// One migration drain handed on (`mig_calls`); paces the periodic dump.
+		/// Stats-only (`stats`), the dump with it.
 		#[cfg(feature = "hybrid_cache_common")]
+		#[inline]
 		pub fn tick(&self) {
-			self.maybe_dump(self.calls.fetch_add(1, Ordering::Relaxed));
+			stat!(self.maybe_dump(self.calls.fetch_add(1, Ordering::Relaxed)););
 		}
 
+		/// One eviction pass ended (`evict_calls`), after every event of every
+		/// cache; paces the periodic dump. Stats-only (`stats`).
+		#[inline]
 		pub fn etick(&self) {
-			self.maybe_dump(self.ecalls.fetch_add(1, Ordering::Relaxed));
+			stat!(self.maybe_dump(self.ecalls.fetch_add(1, Ordering::Relaxed)););
 		}
 
 		/// This cache's `MIGSTATS` lines, to stderr. The format is what it
 		/// was when the counters were process-global; there is no cache
 		/// identifier, so the lines of several caches in one process are told
 		/// apart by their order and `t_ms` alone.
+		///
+		/// Without `stats` nothing was counted, so the one line
+		/// `MIGSTATS stats=off t_ms=..` says so instead of printing zeros.
 		pub fn dump(&self) {
+			#[cfg(not(feature = "stats"))]
+			{
+				eprintln!("MIGSTATS stats=off t_ms={}", t_ms());
+				return;
+			}
+
+			#[cfg(feature = "stats")]
 			for line in self.lines(t_ms()) {
 				eprintln!("{line}");
 			}
@@ -1961,6 +2043,8 @@ pub mod migstats {
 		/// The policy worker's per-pass sample of P minus the stack's fast
 		/// bytes (`fast_div`). Only the worker writes these, so plain stores.
 		#[cfg(feature = "hybrid_cache_common")]
+		/// Stats-only (`stats`): the caller skips it, and the stack call, without
+		/// it.
 		pub(crate) fn sample_fast_div(&self, div: i64) {
 			use std::sync::atomic::Ordering::Relaxed;
 
@@ -2708,17 +2792,21 @@ enum Reason {
 impl Reason {
 	/// Counts one corrective queued for this reason, toward `tier`, in the
 	/// cache's own statistics.
-	fn count(self, stats: &migstats::Stats, tier: Tier) {
-		use std::sync::atomic::Ordering::Relaxed;
+	/// Stats-only (`stats`).
+	#[inline]
+	fn count(self, _stats: &migstats::Stats, _tier: Tier) {
+		stat! {
+			use std::sync::atomic::Ordering::Relaxed;
 
-		let counter = match (self, tier) {
-			(Reason::Built, Tier::Fast) => &stats.reconcile_set_to_fast,
-			(Reason::Built, Tier::Slow) => &stats.reconcile_set_to_slow,
-			(Reason::NewKey, _) => &stats.reconcile_set_new_key,
-			(Reason::Heal, _) => &stats.reconcile_get_to_fast,
-		};
+			let counter = match (self, _tier) {
+				(Reason::Built, Tier::Fast) => &_stats.reconcile_set_to_fast,
+				(Reason::Built, Tier::Slow) => &_stats.reconcile_set_to_slow,
+				(Reason::NewKey, _) => &_stats.reconcile_set_new_key,
+				(Reason::Heal, _) => &_stats.reconcile_get_to_fast,
+			};
 
-		counter.fetch_add(1, Relaxed);
+			counter.fetch_add(1, Relaxed);
+		}
 	}
 }
 
@@ -3569,7 +3657,7 @@ where
 
 			// INSTRUMENTATION: the invariant the failing run violated. Sampled on
 			// the same cadence as MIGSTATS so the two can be correlated.
-			{
+			stat! {
 				use std::sync::atomic::Ordering;
 				let stats = self.status.migstats();
 				if stats.diverge_tick.fetch_add(1, Ordering::Relaxed) % 4_096 == 0 {
@@ -4312,7 +4400,7 @@ where
 			// placed: no probe. Counted as a skipped heal -- an upper bound,
 			// the placement not being read.
 			if let Observed::ServedSlow { quiet: false, .. } = observed {
-				self.status.migstats().reconcile_get_heal_skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+				stat!(self.status.migstats().reconcile_get_heal_skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed););
 				continue;
 			}
 
@@ -4321,19 +4409,23 @@ where
 			// that landed between the client's read and this event is not a
 			// lag -- the heal would have queued it, and it would have
 			// declined); never queued. A busy bucket says nothing.
-			if let Observed::Probe { quiet, .. } = observed {
-				use std::sync::atomic::Ordering::Relaxed;
+			//
+			// Stats-only (`stats`): without it the sample is dropped unprobed.
+			if let Observed::Probe { quiet: _quiet, .. } = observed {
+				stat! {
+					use std::sync::atomic::Ordering::Relaxed;
 
-				let stats = self.status.migstats();
-				stats.lagging_probe_samples.fetch_add(1, Relaxed);
+					let stats = self.status.migstats();
+					stats.lagging_probe_samples.fetch_add(1, Relaxed);
 
-				let key = observed.key();
+					let key = observed.key();
 
-				if quiet
-					&& corrective(&migrations, observed, stack.placement_of(key)).is_some()
-					&& self.objects.get_ref(&key).is_some_and(|object| object.snapshot().tier() == Tier::Slow)
-				{
-					stats.lagging_probe.fetch_add(1, Relaxed);
+					if _quiet
+						&& corrective(&migrations, observed, stack.placement_of(key)).is_some()
+						&& self.objects.get_ref(&key).is_some_and(|object| object.snapshot().tier() == Tier::Slow)
+					{
+						stats.lagging_probe.fetch_add(1, Relaxed);
+					}
 				}
 
 				continue;
@@ -4439,24 +4531,27 @@ where
 			return;
 		}
 
-		let (demotions, promotions, coalesced) = split_tier_migrations(migrations);
+		let (demotions, promotions, _coalesced) = split_tier_migrations(migrations);
 		let stats = self.status.migstats();
 
-		if coalesced > 0 {
-			stats.coalesced_tot.fetch_add(coalesced as u64, Relaxed);
+		// Stats-only (`stats`): the drain's shape, and the periodic dump.
+		stat! {
+			if _coalesced > 0 {
+				stats.coalesced_tot.fetch_add(_coalesced as u64, Relaxed);
+			}
+
+			stats.burst_max.fetch_max((demotions.len() + promotions.len()) as u64, Relaxed);
+
+			// The stacks' decisions and the correctives, counted apart.
+			let is_corrective = |entry: &&E| entry.origin() == MigrationOrigin::Reconcile;
+			let corrective_demotions = demotions.iter().filter(is_corrective).count();
+			let corrective_promotions = promotions.iter().filter(is_corrective).count();
+
+			migstats::rec(&stats.demo, &stats.demo_tot, demotions.len() - corrective_demotions);
+			migstats::rec(&stats.promo, &stats.promo_tot, promotions.len() - corrective_promotions);
+			stats.reconcile_queued(corrective_promotions, corrective_demotions);
+			stats.tick();
 		}
-
-		stats.burst_max.fetch_max((demotions.len() + promotions.len()) as u64, Relaxed);
-
-		// The stacks' decisions and the correctives, counted apart.
-		let is_corrective = |entry: &&E| entry.origin() == MigrationOrigin::Reconcile;
-		let corrective_demotions = demotions.iter().filter(is_corrective).count();
-		let corrective_promotions = promotions.iter().filter(is_corrective).count();
-
-		migstats::rec(&stats.demo, &stats.demo_tot, demotions.len() - corrective_demotions);
-		migstats::rec(&stats.promo, &stats.promo_tot, promotions.len() - corrective_promotions);
-		stats.reconcile_queued(corrective_promotions, corrective_demotions);
-		stats.tick();
 
 		let objects = &self.objects;
 		let status = &self.status;
@@ -4512,6 +4607,8 @@ where
 		// At most one atomic per direction per pass (and none at all when the
 		// count is zero, which with the queue on is every pass), where the old
 		// code paid one per entry regardless of outcome.
+		//
+		// Stats-only (`stats`): the record calls are no-ops without it.
 		if inline_demotion_accounting {
 			status.record_hybrid_demotions(completed_demotions);
 		}
@@ -4612,7 +4709,7 @@ where
 
 		// The stack-versus-physical fast-tier divergence, for the MIGSTATS
 		// corrections line: one stack call and a few worker-owned stores.
-		self.status.migstats().sample_fast_div(phys - self.policy_stack.fast_bytes_used() as i64);
+		stat!(self.status.migstats().sample_fast_div(phys - self.policy_stack.fast_bytes_used() as i64););
 
 		// S5: the integrand is `P + M_model - F`, M_model being the metadata
 		// figure eff takes off F (the measured M, or the per-object model's) --

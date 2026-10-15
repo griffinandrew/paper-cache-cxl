@@ -57,6 +57,15 @@ triomphe = { version = "0.1.16", default-features = false, features = ["std"] }
 # way Redis's `zmalloc` does. Reporting only -- nothing reads them to make a
 # decision. See `numa_alloc::measured`.
 measured_accounting = []
+# The stats-only counters: compiled in only when wanted. OFF by default -- a
+# build without it does not count hits by served tier, promotions, demotions,
+# evictions, the migration queue's dispositions, depths and peaks, the
+# reconcile's correctives, the gate's waits, stalls, sheds and declines, or the
+# MIGSTATS/DIVERGE lines; every such getter (and `HybridStats` field) reads 0
+# and `HybridStats::stats_enabled` is false. Nothing a decision reads is
+# behind it. Diagnostic builds turn it on; latency comparisons leave it off.
+# See FEATURE_FLAGS.md (`stats`) and the `stat!` macro in src/lib.rs.
+stats = []
 # A 16-byte DRAM header -- the refcount and a tagged pointer, nothing else --
 # in front of ONE tiered item holding the length, the expiry, the key and the
 # bytes. The metadata demotes with the value; the refcount a read bumps stays

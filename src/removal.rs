@@ -140,9 +140,13 @@ impl<K, V> Removal<K, V> for DashMap<HashedKey, Object<K, V>, NoHasher> {
 	/// map>stack divergence. Counted so the hypothesis is testable rather than
 	/// plausible: in the cache's own `fallbacks` and in the process-wide
 	/// `crate::ERASE_FALLBACK`.
-	fn fallback_victim(&self, fallbacks: &std::sync::atomic::AtomicU64) -> Result<HashedKey, CacheError> {
-		crate::ERASE_FALLBACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-		fallbacks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+	///
+	/// Both counts are stats-only (`stats`).
+	fn fallback_victim(&self, _fallbacks: &std::sync::atomic::AtomicU64) -> Result<HashedKey, CacheError> {
+		stat! {
+			crate::ERASE_FALLBACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+			_fallbacks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		}
 
 		// The stack has run out of keys to evict while the map has not (a stack
 		// behind its map), so this falls back to evicting a random object.

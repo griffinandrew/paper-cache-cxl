@@ -897,15 +897,19 @@ impl AtomicStatus {
 	}
 
 	/// Counts a hit served from `tier`, the tier of the value the hit copies.
-	/// Called beside `incr_hits`, never instead of it.
+	/// Called beside `incr_hits`, never instead of it. Stats-only (`stats`):
+	/// one shared line every client's hits wrote, so off by default.
 	#[cfg(feature = "hybrid_cache_common")]
-	pub fn incr_served_hit(&self, tier: crate::Tier) {
-		let counter = match tier {
-			crate::Tier::Fast => &self.hybrid_fast_hits,
-			crate::Tier::Slow => &self.hybrid_slow_hits,
-		};
+	#[inline]
+	pub fn incr_served_hit(&self, _tier: crate::Tier) {
+		stat! {
+			let counter = match _tier {
+				crate::Tier::Fast => &self.hybrid_fast_hits,
+				crate::Tier::Slow => &self.hybrid_slow_hits,
+			};
 
-		counter.fetch_add(1, Ordering::Relaxed);
+			counter.fetch_add(1, Ordering::Relaxed);
+		}
 	}
 
 	/// Publishes the policy worker's over-budget integral.
@@ -916,28 +920,30 @@ impl AtomicStatus {
 
 	#[cfg(feature = "hybrid_cache_common")]
 	pub fn record_hybrid_promotion(&self) {
-		self.hybrid_promotions.fetch_add(1, Ordering::Relaxed);
+		stat!(self.hybrid_promotions.fetch_add(1, Ordering::Relaxed););
 	}
 
 	#[cfg(feature = "hybrid_cache_common")]
 	pub fn record_hybrid_demotion(&self) {
-		self.hybrid_demotions.fetch_add(1, Ordering::Relaxed);
+		stat!(self.hybrid_demotions.fetch_add(1, Ordering::Relaxed););
 	}
 
 	#[cfg(feature = "hybrid_cache_common")]
 	pub fn record_hybrid_eviction(&self) {
-		self.hybrid_evictions.fetch_add(1, Ordering::Relaxed);
+		stat!(self.hybrid_evictions.fetch_add(1, Ordering::Relaxed););
 	}
 
 	/// Records one capacity pass -- an eviction pass the cache-wide threshold
 	/// armed -- and the `objects`, `bytes` (accounted) it evicted.
 	#[cfg(feature = "hybrid_cache_common")]
-	pub(crate) fn record_capacity_pass(&self, objects: u64, bytes: u64) {
-		self.hybrid_capacity_passes.fetch_add(1, Ordering::Relaxed);
+	pub(crate) fn record_capacity_pass(&self, _objects: u64, _bytes: u64) {
+		stat! {
+			self.hybrid_capacity_passes.fetch_add(1, Ordering::Relaxed);
 
-		if objects != 0 {
-			self.hybrid_capacity_evictions.fetch_add(objects, Ordering::Relaxed);
-			self.hybrid_capacity_bytes.fetch_add(bytes, Ordering::Relaxed);
+			if _objects != 0 {
+				self.hybrid_capacity_evictions.fetch_add(_objects, Ordering::Relaxed);
+				self.hybrid_capacity_bytes.fetch_add(_bytes, Ordering::Relaxed);
+			}
 		}
 	}
 
@@ -1109,6 +1115,7 @@ impl AtomicStatus {
 			reconcile_queued_to_fast: migstats.reconcile_queued_to_fast.load(Ordering::Relaxed),
 			reconcile_queued_to_slow: migstats.reconcile_queued_to_slow.load(Ordering::Relaxed),
 			erase_fallbacks: migstats.erase_fallbacks.load(Ordering::Relaxed),
+			stats_enabled: crate::STATS_ENABLED,
 		}
 	}
 
@@ -1118,16 +1125,18 @@ impl AtomicStatus {
 	/// `record_hybrid_promotions`, and never counted as promotions or
 	/// demotions.
 	#[cfg(feature = "hybrid_cache_common")]
-	pub(crate) fn record_reconcile_applied(&self, to_fast: u64, to_slow: u64) {
-		if to_fast != 0 {
-			self.hybrid_reconcile_applied_to_fast.fetch_add(to_fast, Ordering::Relaxed);
-		}
+	pub(crate) fn record_reconcile_applied(&self, _to_fast: u64, _to_slow: u64) {
+		stat! {
+			if _to_fast != 0 {
+				self.hybrid_reconcile_applied_to_fast.fetch_add(_to_fast, Ordering::Relaxed);
+			}
 
-		if to_slow != 0 {
-			self.hybrid_reconcile_applied_to_slow.fetch_add(to_slow, Ordering::Relaxed);
-		}
+			if _to_slow != 0 {
+				self.hybrid_reconcile_applied_to_slow.fetch_add(_to_slow, Ordering::Relaxed);
+			}
 
-		self.migstats.reconcile_applied(to_fast, to_slow);
+			self.migstats.reconcile_applied(_to_fast, _to_slow);
+		}
 	}
 
 	/// The migration pipeline's per-key-bucket counts
@@ -1167,9 +1176,11 @@ impl AtomicStatus {
 	/// corrections (see that method's doc comment for why the two aren't
 	/// the same thing).
 	#[cfg(feature = "hybrid_cache_common")]
-	pub fn record_hybrid_demotions(&self, count: u64) {
-		if count > 0 {
-			self.hybrid_demotions.fetch_add(count, Ordering::Relaxed);
+	pub fn record_hybrid_demotions(&self, _count: u64) {
+		stat! {
+			if _count > 0 {
+				self.hybrid_demotions.fetch_add(_count, Ordering::Relaxed);
+			}
 		}
 	}
 
@@ -1179,9 +1190,11 @@ impl AtomicStatus {
 	/// total with a single atomic when their channel drains, rather than
 	/// paying one atomic per migration.
 	#[cfg(feature = "hybrid_cache_common")]
-	pub fn record_hybrid_promotions(&self, count: u64) {
-		if count > 0 {
-			self.hybrid_promotions.fetch_add(count, Ordering::Relaxed);
+	pub fn record_hybrid_promotions(&self, _count: u64) {
+		stat! {
+			if _count > 0 {
+				self.hybrid_promotions.fetch_add(_count, Ordering::Relaxed);
+			}
 		}
 	}
 
