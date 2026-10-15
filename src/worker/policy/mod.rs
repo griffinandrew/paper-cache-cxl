@@ -2911,9 +2911,33 @@ const SET_RECENCY_DURATION: Duration = Duration::from_secs(5);
 const SHORT_POLLING_DURATION: Duration = Duration::from_millis(1);
 const LONG_POLLING_DURATION: Duration = Duration::from_secs(1);
 
-/// The policy worker's two defences against falling behind its channel --
-/// both off unless their variable is set (read once per process), both for a
-/// TIERED cache's worker only (a flat cache's is unchanged).
+/// The policy worker's two defences against falling behind its channel, for a
+/// TIERED cache's worker only (a flat cache's is unchanged), every policy
+/// alike. Their variables are read once per process.
+///
+/// DEFAULTS (no variable set):
+///
+///   * shedding is BACKLOG-TRIGGERED: on once the worker's backlog reaches
+///     `DEFAULT_SHED_EVENTS` = 1,000,000 events, off again when it falls under
+///     a quarter of that (250,000); while on, one fast-served get in
+///     `DEFAULT_SHED_SAMPLE` = 8 per client thread is still sent. A worker
+///     that keeps up never sheds -- its policy sees every access -- and only
+///     an overloaded one, whose events would otherwise queue for seconds,
+///     trades fast-hit recency updates for keeping its backlog bounded.
+///     (Measured backlogs with shedding off: Twitter cluster50 at most 284
+///     events, cluster53 at most 0.26-0.82M, the Meta kvcache_202401 replay
+///     up to 6.45M with 16% of its samples at or over 1M.)
+///   * the pass bound is off.
+///
+/// `PAPER_WORKER_SHED_EVENTS`: `0`, `off`, `false` or `no` turns shedding
+/// fully off (every get sends its `Get`, the behaviour before these knobs);
+/// `n` sheds while the backlog is at least `n` (until under `n / 4`); unset,
+/// empty or not a whole number is the default. `PAPER_WORKER_SHED_OFF_EVENTS`:
+/// `m` turns shedding off once the backlog falls under `m` instead of
+/// `n / 4` (at most `n`; unset, empty, 0 or not a whole number: `n / 4`), so
+/// the on and off thresholds can be set apart. `PAPER_WORKER_SHED_SAMPLE`:
+/// `k` sends one fast-served get in `k` while shedding (`1`: every one, `0`:
+/// none); unset, empty or not a whole number is the default, 8.
 ///
 /// Why: every read sends the worker a `Get` and every write a `Set`, over an
 /// unbounded channel, and one thread handles them all. When the clients send
@@ -2938,29 +2962,43 @@ const LONG_POLLING_DURATION: Duration = Duration::from_secs(1);
 /// tier sends no `Get` -- a recency update of a key already fast, the bulk of
 /// the traffic (~90% of the events at these hit ratios) -- so the worker
 /// catches up and the backlog stays near `n`. Slow-served hits (promotions),
-/// misses, sets and deletes are always sent. The policy sees fewer recency
-/// updates while the worker is behind (LRU on the Meta replay: the same miss
-/// ratio to 5 digits). With `PAPER_WORKER_SHED_SAMPLE=<k>` (k >= 2) one
-/// fast-served get in k per client thread is still sent while shedding, so
-/// the policy keeps a sample of the hits; unset, all are shed.
+/// misses, sets and deletes are always sent (`PaperCache::send_get` is the
+/// only place a `Get` is skipped). The policy sees fewer recency updates --
+/// and an access-counting policy (LFU, 2Q, S3-FIFO, CLOCK) fewer accesses --
+/// while the worker is behind (LRU on the Meta replay: the same miss ratio to
+/// 5 digits); none of them relies on every fast hit for its bookkeeping (a
+/// fast hit is `record_access` and nothing else), only for its decisions,
+/// which are already late by the backlog. With `PAPER_WORKER_SHED_SAMPLE=<k>`
+/// one fast-served get in k per client thread is still sent while shedding,
+/// so the policy keeps a sample of the hits (default 8; under an artificially
+/// slowed worker 1-in-8 removed the SET gate waits as well as shedding all).
 /// `HybridStats::shed_gets` / `shed_spells` / `shed_active_ns` count it.
 ///
-/// `PAPER_WORKER_PASS_EVENTS=<n>` bounds the symptom instead: a pass takes at
-/// most `n` events, so the copy, the evictions, the publication and the
-/// resettle all keep their cadence however deep the backlog, and no set waits
-/// for more than a pass of `n` events. It does not make the worker faster: a
-/// worker still behind holds P at B, and the sets then wait often and briefly
-/// instead of rarely and long (measured: max 0.5 s -> 14 ms, p99.9 35 us ->
-/// 1.1 ms at n = 16384). A pass that hit the bound does not park, and is not a
-/// WHOLE pass for the byte gate's watchdog (`Gate::end_pass`): it did not take
-/// the channel as it stood, so a worker behind its channel still never counts
-/// as caught up (`gate::STALL_PASSES`).
+/// `PAPER_WORKER_PASS_EVENTS=<n>` (off unless set) bounds the symptom instead:
+/// a pass takes at most `n` events, so the copy, the evictions, the
+/// publication and the resettle all keep their cadence however deep the
+/// backlog, and no set waits for more than a pass of `n` events. It does not
+/// make the worker faster: a worker still behind holds P at B, and the sets
+/// then wait often and briefly instead of rarely and long (measured: max 0.5 s
+/// -> 14 ms, p99.9 35 us -> 1.1 ms at n = 16384). A pass that hit the bound
+/// does not park, and is not a WHOLE pass for the byte gate's watchdog
+/// (`Gate::end_pass`): it did not take the channel as it stood, so a worker
+/// behind its channel still never counts as caught up (`gate::STALL_PASSES`).
 #[cfg_attr(not(feature = "hybrid_cache_common"), allow(dead_code))]
 pub(crate) mod worker_load {
 	use std::sync::OnceLock;
 
+	/// `PAPER_WORKER_SHED_EVENTS` unset: shed fast-served gets while the
+	/// worker's backlog is at least 1,000,000 events (off again under 250,000).
+	pub const DEFAULT_SHED_EVENTS: usize = 1_000_000;
+
+	/// `PAPER_WORKER_SHED_SAMPLE` unset: while shedding, one fast-served get in
+	/// 8 per client thread is still sent.
+	pub const DEFAULT_SHED_SAMPLE: usize = 8;
+
 	/// A threshold variable's value (`None`: unset): `usize::MAX` -- off --
-	/// when unset, empty, 0 or not a whole number.
+	/// when unset, empty, 0 or not a whole number. (`PAPER_WORKER_PASS_EVENTS`;
+	/// the shedding threshold is `shed_setting`.)
 	pub fn parse(value: Option<&str>) -> usize {
 		match value.map(str::trim).map(str::parse::<usize>) {
 			Some(Ok(events)) if events > 0 => events,
@@ -2976,37 +3014,79 @@ pub(crate) mod worker_load {
 	}
 
 	/// The backlog at which fast-served gets are shed
-	/// (`PAPER_WORKER_SHED_EVENTS`).
+	/// (`PAPER_WORKER_SHED_EVENTS`, `shed_setting`; `usize::MAX` is off).
+	/// Every policy alike.
 	pub fn shed_events() -> usize {
 		static EVENTS: OnceLock<usize> = OnceLock::new();
 
-		*EVENTS.get_or_init(|| parse(std::env::var("PAPER_WORKER_SHED_EVENTS").ok().as_deref()))
+		*EVENTS.get_or_init(|| shed_setting(std::env::var("PAPER_WORKER_SHED_EVENTS").ok().as_deref()))
+	}
+
+	/// `shed_events` for a value of the variable (`None`: unset):
+	/// `DEFAULT_SHED_EVENTS` (1,000,000) when unset, empty or not a whole
+	/// number; `usize::MAX` -- OFF -- for `0`, `off`, `false` or `no`; else
+	/// the value.
+	pub fn shed_setting(value: Option<&str>) -> usize {
+		let Some(value) = value.map(str::trim) else {
+			return DEFAULT_SHED_EVENTS;
+		};
+
+		if ["0", "off", "false", "no"].iter().any(|off| value.eq_ignore_ascii_case(off)) {
+			return usize::MAX;
+		}
+
+		match value.parse::<usize>() {
+			Ok(events) if events > 0 => events,
+			_ => DEFAULT_SHED_EVENTS,
+		}
 	}
 
 	/// While shedding, one fast-served get in this many is still sent
-	/// (`PAPER_WORKER_SHED_SAMPLE`, at least 2); `usize::MAX` -- none -- when
-	/// unset, 0, 1 or not a whole number.
+	/// (`PAPER_WORKER_SHED_SAMPLE`, `sample`); `usize::MAX` -- none.
 	pub fn shed_sample() -> usize {
 		static SAMPLE: OnceLock<usize> = OnceLock::new();
 
 		*SAMPLE.get_or_init(|| sample(std::env::var("PAPER_WORKER_SHED_SAMPLE").ok().as_deref()))
 	}
 
-	/// `shed_sample` for a value of the variable.
+	/// `shed_sample` for a value of the variable: `DEFAULT_SHED_SAMPLE` (8)
+	/// when unset, empty or not a whole number; `usize::MAX` -- none sent,
+	/// every fast-served get shed -- for `0`; else the value (`1`: every one
+	/// sent).
 	pub fn sample(value: Option<&str>) -> usize {
-		match parse(value) {
-			k if k >= 2 && k != usize::MAX => k,
-			_ => usize::MAX,
+		match value.map(str::trim).map(str::parse::<usize>) {
+			Some(Ok(0)) => usize::MAX,
+			Some(Ok(k)) => k,
+			_ => DEFAULT_SHED_SAMPLE,
+		}
+	}
+
+	/// The backlog under which shedding, once on, turns off
+	/// (`PAPER_WORKER_SHED_OFF_EVENTS`, `off_setting`), for `shed_events`.
+	pub fn shed_off_events() -> usize {
+		static EVENTS: OnceLock<usize> = OnceLock::new();
+
+		*EVENTS.get_or_init(|| off_setting(shed_events(), std::env::var("PAPER_WORKER_SHED_OFF_EVENTS").ok().as_deref()))
+	}
+
+	/// The off threshold for the on threshold `on_at` and a value of
+	/// `PAPER_WORKER_SHED_OFF_EVENTS` (`None`: unset): a quarter of `on_at` --
+	/// 250,000 for the default 1,000,000 -- when unset, empty, 0 or not a
+	/// whole number; else the value, at most `on_at` (equal: no hysteresis).
+	pub fn off_setting(on_at: usize, value: Option<&str>) -> usize {
+		match value.map(str::trim).map(str::parse::<usize>) {
+			Some(Ok(events)) if events > 0 => events.min(on_at),
+			_ => on_at / 4,
 		}
 	}
 
 	/// Whether shedding should be `on` after a pass that found `backlog`
-	/// events, under `threshold`: on at the threshold, off under a quarter of
-	/// it.
-	pub fn shed(on: bool, backlog: usize, threshold: usize) -> bool {
+	/// events: off, it turns on at `on_at`; on, it stays on until the backlog
+	/// falls under `off_under`.
+	pub fn shed(on: bool, backlog: usize, on_at: usize, off_under: usize) -> bool {
 		match on {
-			false => backlog >= threshold,
-			true => backlog >= threshold / 4,
+			false => backlog >= on_at,
+			true => backlog >= off_under,
 		}
 	}
 
@@ -3015,7 +3095,7 @@ pub(crate) mod worker_load {
 		use super::*;
 
 		#[test]
-		fn the_worker_load_thresholds_parse_and_default_off() {
+		fn the_pass_bound_parses_and_defaults_off() {
 			assert_eq!(parse(None), usize::MAX);
 			assert_eq!(parse(Some("")), usize::MAX);
 			assert_eq!(parse(Some(" ")), usize::MAX);
@@ -3028,22 +3108,80 @@ pub(crate) mod worker_load {
 
 		#[test]
 		fn shedding_turns_on_at_the_threshold_and_off_under_a_quarter() {
-			assert!(!shed(false, 999, 1_000));
-			assert!(shed(false, 1_000, 1_000));
-			assert!(shed(true, 1_000, 1_000));
-			assert!(shed(true, 250, 1_000));
-			assert!(!shed(true, 249, 1_000));
-			assert!(!shed(false, 0, usize::MAX), "off never turns on");
+			let off = off_setting(1_000, None);
+
+			assert_eq!(off, 250);
+			assert!(!shed(false, 999, 1_000, off));
+			assert!(shed(false, 1_000, 1_000, off));
+			assert!(shed(true, 1_000, 1_000, off));
+			assert!(shed(true, 250, 1_000, off));
+			assert!(!shed(true, 249, 1_000, off));
+			assert!(!shed(false, 0, usize::MAX, off_setting(usize::MAX, None)), "off never turns on");
+		}
+
+		/// `PAPER_WORKER_SHED_OFF_EVENTS` sets the off threshold on its own:
+		/// a quarter of the on threshold when unset, empty, 0 or not a whole
+		/// number; never above the on threshold.
+		#[test]
+		fn the_off_threshold_defaults_to_a_quarter_and_is_set_apart() {
+			assert_eq!(off_setting(1_000_000, None), 250_000);
+			assert_eq!(off_setting(1_000_000, Some("")), 250_000);
+			assert_eq!(off_setting(1_000_000, Some("x")), 250_000);
+			assert_eq!(off_setting(1_000_000, Some("0")), 250_000);
+			assert_eq!(off_setting(2_000_000, None), 500_000);
+			assert_eq!(off_setting(1_000_000, Some(" 900000 ")), 900_000);
+			assert_eq!(off_setting(250_000, Some("60000")), 60_000);
+			assert_eq!(off_setting(1_000, Some("5000")), 1_000, "capped at the on threshold");
+
+			// A narrow hysteresis: on at 1M, off under 900K.
+			assert!(!shed(false, 950_000, 1_000_000, 900_000));
+			assert!(shed(false, 1_000_000, 1_000_000, 900_000));
+			assert!(shed(true, 900_000, 1_000_000, 900_000));
+			assert!(!shed(true, 899_999, 1_000_000, 900_000));
 		}
 
 		#[test]
-		fn the_shed_sample_is_at_least_two_or_none() {
-			assert_eq!(sample(None), usize::MAX);
-			assert_eq!(sample(Some("0")), usize::MAX);
-			assert_eq!(sample(Some("1")), usize::MAX);
-			assert_eq!(sample(Some("x")), usize::MAX);
+		fn the_shed_threshold_defaults_to_1m_and_0_is_off() {
+			assert_eq!(shed_setting(None), 1_000_000, "unset: backlog-triggered at 1M");
+			assert_eq!(shed_setting(Some("")), DEFAULT_SHED_EVENTS);
+			assert_eq!(shed_setting(Some(" ")), DEFAULT_SHED_EVENTS);
+			assert_eq!(shed_setting(Some("x")), DEFAULT_SHED_EVENTS);
+			assert_eq!(shed_setting(Some("-3")), DEFAULT_SHED_EVENTS);
+			assert_eq!(shed_setting(Some("0")), usize::MAX, "0 is off");
+			assert_eq!(shed_setting(Some(" 0 ")), usize::MAX);
+			assert_eq!(shed_setting(Some("off")), usize::MAX);
+			assert_eq!(shed_setting(Some("OFF")), usize::MAX);
+			assert_eq!(shed_setting(Some("false")), usize::MAX);
+			assert_eq!(shed_setting(Some("no")), usize::MAX);
+			assert_eq!(shed_setting(Some("1")), 1);
+			assert_eq!(shed_setting(Some(" 1000 ")), 1_000);
+			assert_eq!(shed_setting(Some("250000")), 250_000);
+		}
+
+		/// The default turns on at a 1M backlog and off under 250K: a worker
+		/// that keeps up -- any backlog under 1M -- never sheds.
+		#[test]
+		fn the_default_threshold_sheds_only_a_backlog_of_1m() {
+			let (on_at, off) = (shed_setting(None), off_setting(shed_setting(None), None));
+
+			assert_eq!((on_at, off), (1_000_000, 250_000));
+			assert!(!shed(false, 0, on_at, off));
+			assert!(!shed(false, 999_999, on_at, off));
+			assert!(shed(false, 1_000_000, on_at, off));
+			assert!(shed(true, 250_000, on_at, off));
+			assert!(!shed(true, 249_999, on_at, off));
+		}
+
+		#[test]
+		fn the_shed_sample_defaults_to_8_and_0_sends_none() {
+			assert_eq!(sample(None), 8);
+			assert_eq!(sample(Some("")), 8);
+			assert_eq!(sample(Some("x")), 8);
+			assert_eq!(sample(Some("-1")), 8);
+			assert_eq!(sample(Some("0")), usize::MAX, "0: none sent");
+			assert_eq!(sample(Some("1")), 1, "1: every one sent");
 			assert_eq!(sample(Some("2")), 2);
-			assert_eq!(sample(Some("8")), 8);
+			assert_eq!(sample(Some(" 32 ")), 32);
 		}
 	}
 }
@@ -3295,13 +3433,19 @@ where
 
 			let backlogged = events.len() >= bound;
 
-			// Fast-served gets shed while the backlog is deep (off unless
-			// `PAPER_WORKER_SHED_EVENTS` is set).
+			// Fast-served gets shed while the backlog is deep: by default
+			// from 1M events until it falls under 250K, every policy
+			// (`worker_load`); `PAPER_WORKER_SHED_EVENTS=0` is off.
 			#[cfg(feature = "hybrid_cache_common")]
 			if self.tier_migration && worker_load::shed_events() != usize::MAX {
 				let gate = self.status.gate();
 				let backlog = events.len() + self.listener.len();
-				let on = worker_load::shed(gate.shedding(), backlog, worker_load::shed_events());
+				let on = worker_load::shed(
+					gate.shedding(),
+					backlog,
+					worker_load::shed_events(),
+					worker_load::shed_off_events(),
+				);
 
 				gate.set_shedding(on);
 			}

@@ -1095,9 +1095,14 @@ where
 	}
 
 	/// A read's `Get`: not sent for a hit served from the FAST tier while the
-	/// policy worker sheds them (`worker::policy::worker_load`, off unless
-	/// `PAPER_WORKER_SHED_EVENTS` is set) -- one relaxed load otherwise --
-	/// except one in `PAPER_WORKER_SHED_SAMPLE` per thread, if that is set.
+	/// policy worker sheds them (`worker::policy::worker_load`: by default
+	/// while its backlog is at least 1M events, until under 250K;
+	/// `PAPER_WORKER_SHED_EVENTS=0` is off) -- one relaxed load otherwise --
+	/// except one in `PAPER_WORKER_SHED_SAMPLE` (default 8) per client
+	/// thread. This is the only place a worker event is ever skipped:
+	/// slow-served hits and misses (`served` not `Some(Fast)`) always send
+	/// their `Get`, and sets, deletes and every other event are broadcast
+	/// elsewhere, unconditionally.
 	#[inline]
 	fn send_get(&self, hashed_key: HashedKey, served: Option<Tier>) -> Result<(), CacheError> {
 		#[cfg(feature = "hybrid_cache_common")]

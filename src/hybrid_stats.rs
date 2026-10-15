@@ -335,9 +335,10 @@ pub struct HybridStats {
 	/// The most sets seen waiting in the bytes lane at once.
 	pub max_waiters: u64,
 
-	/// `PAPER_WORKER_SHED_EVENTS` (off unless set): hits served from the fast
-	/// tier that sent the policy worker no `Get` because its backlog was deep,
-	/// and the spells of it.
+	/// `PAPER_WORKER_SHED_EVENTS` (default: while the worker's backlog is at
+	/// least 1M events, until under 250K; `0` is off): hits served from the
+	/// fast tier that sent the policy worker no `Get` because its backlog was
+	/// deep, the spells of it, and the time spent in them.
 	pub shed_gets: u64,
 	pub shed_spells: u64,
 	pub shed_active_ns: u64,

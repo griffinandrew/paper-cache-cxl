@@ -1252,9 +1252,12 @@ fn fast_gets_are_shed_while_the_worker_is_backlogged() {
 	super::test_support::alone_in_with_env(
 		module_path!(),
 		"fast_gets_are_shed_while_the_worker_is_backlogged",
-		&[("PAPER_WORKER_SHED_EVENTS", "1000")],
+		// SAMPLE 0: every fast-served get shed (the default sends 1 in 8).
+		&[("PAPER_WORKER_SHED_EVENTS", "1000"), ("PAPER_WORKER_SHED_SAMPLE", "0")],
 		|| {
 			assert_eq!(super::worker_load::shed_events(), 1_000);
+			assert_eq!(super::worker_load::shed_off_events(), 250, "a quarter by default");
+			assert_eq!(crate::worker::shed_sample(), usize::MAX, "SAMPLE 0 sends none");
 
 			let (during, shed, after, spells) = shedding_under_a_backlog(2_000, 100);
 
@@ -1287,17 +1290,70 @@ fn a_shed_sample_still_sends_one_get_in_k() {
 	);
 }
 
-/// No `PAPER_WORKER_SHED_EVENTS`: nothing is shed, however deep the backlog.
+/// `PAPER_WORKER_SHED_EVENTS=0`: shedding is fully off -- nothing is shed,
+/// however deep the backlog.
 #[test]
-fn without_a_shed_threshold_nothing_is_shed() {
-	alone("without_a_shed_threshold_nothing_is_shed", || {
-		assert_eq!(super::worker_load::shed_events(), usize::MAX, "PAPER_WORKER_SHED_EVENTS is unset in the tests");
+fn a_shed_threshold_of_0_turns_shedding_off() {
+	super::test_support::alone_in_with_env(
+		module_path!(),
+		"a_shed_threshold_of_0_turns_shedding_off",
+		&[("PAPER_WORKER_SHED_EVENTS", "0")],
+		|| {
+			assert_eq!(super::worker_load::shed_events(), usize::MAX, "0 is off");
+
+			let (during, shed, after, spells) = shedding_under_a_backlog(2_000, 100);
+
+			assert!(!during && !after, "the gate shed with shedding off");
+			assert_eq!((shed, spells), (0, 0));
+		},
+	);
+}
+
+/// No variable set: shedding is backlog-triggered at 1M events (off under
+/// 250K, 1 in 8 sent), so a worker 2,000 events behind -- far more than any
+/// test builds -- sheds nothing and every fast-served get reaches the policy.
+#[test]
+fn by_default_a_backlog_under_1m_sheds_nothing() {
+	alone("by_default_a_backlog_under_1m_sheds_nothing", || {
+		assert_eq!(std::env::var_os("PAPER_WORKER_SHED_EVENTS"), None, "the tests run with the default");
+		assert_eq!(std::env::var_os("PAPER_WORKER_SHED_OFF_EVENTS"), None, "the tests run with the default");
+		assert_eq!(std::env::var_os("PAPER_WORKER_SHED_SAMPLE"), None, "the tests run with the default");
+		assert_eq!(super::worker_load::shed_events(), 1_000_000);
+		assert_eq!(super::worker_load::shed_off_events(), 250_000);
+		assert_eq!(crate::worker::shed_sample(), 8);
 
 		let (during, shed, after, spells) = shedding_under_a_backlog(2_000, 100);
 
-		assert!(!during && !after, "the gate shed with no threshold");
+		assert!(!during && !after, "the default shed a 2,000-event backlog");
 		assert_eq!((shed, spells), (0, 0));
 	});
+}
+
+/// `PAPER_WORKER_SHED_OFF_EVENTS` sets the off threshold apart from the on
+/// one: on at 1,000 and off under 1,000 (no hysteresis), shedding still turns
+/// on under a 2,000-event backlog and off once it has drained.
+#[test]
+fn a_separate_off_threshold_ends_the_spell() {
+	super::test_support::alone_in_with_env(
+		module_path!(),
+		"a_separate_off_threshold_ends_the_spell",
+		&[
+			("PAPER_WORKER_SHED_EVENTS", "1000"),
+			("PAPER_WORKER_SHED_OFF_EVENTS", "1000"),
+			("PAPER_WORKER_SHED_SAMPLE", "0"),
+		],
+		|| {
+			assert_eq!(super::worker_load::shed_events(), 1_000);
+			assert_eq!(super::worker_load::shed_off_events(), 1_000);
+
+			let (during, shed, after, spells) = shedding_under_a_backlog(2_000, 100);
+
+			eprintln!("off 1000: during {during}, {shed} shed, after {after}, {spells} spells");
+			assert!(during, "a 2,000-event backlog over a 1,000 threshold did not shed");
+			assert!(!after, "the gate still sheds after the backlog drained");
+			assert!(spells >= 1);
+		},
+	);
 }
 
 /// A HUNG worker is a stall (the correctness review): with nothing freed and
