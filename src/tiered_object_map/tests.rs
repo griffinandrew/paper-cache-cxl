@@ -276,7 +276,10 @@ fn the_map_counts_its_own_tables_per_tier() {
 	assert_eq!(map.tier_lens(), (0, 20_000));
 	assert_eq!(map.table_bytes(), map.table_bytes_by_layout());
 	assert!(map.table_bytes().1 > slow);
-	assert!(map.table_bytes().0 < fast / 8, "the emptied fast tables shrank: {:?} from {fast}", map.table_bytes());
+	// The fast TABLES: the counter less the shard's own tags and access bits
+	// (`SPLIT_TAGS` keeps a tag per slow row in DRAM).
+	let own = map.split_stats().tag_bytes + map.split_stats().touched_bytes;
+	assert!(map.table_bytes().0 - own < fast / 8, "the emptied fast tables shrank: {:?} (tags/bits {own}) from {fast}", map.table_bytes());
 	assert_placed(&map);
 
 	// The structure's NodeBytes: shard array + fast tables in DRAM, slow apart.
@@ -511,4 +514,317 @@ fn string_keyed_values_keep_their_rows_and_read_back_whole() {
 		let audit = map.audit();
 		assert_eq!((audit.misplaced_in_fast, audit.misplaced_in_slow), (0, 0), "{audit:?}");
 	}
+}
+
+// ---------------------------------------------------------------------
+// Warm rows and tags (`SplitConfig`).
+// ---------------------------------------------------------------------
+
+fn split(tags: bool, warm_rows: u64, rewarm: bool) -> SplitConfig {
+	SplitConfig { tags, warm_rows, rewarm }
+}
+
+fn retier(map: &Map, k: HashedKey, tier: Tier) {
+	let mut handle = map.get_mut_ref(&k).expect("present");
+	let copy = handle.value().migrated_to(tier);
+	drop(handle.set_data(copy));
+}
+
+/// Every audit field that must be zero, is.
+fn assert_consistent(map: &Map) -> MapAudit {
+	let audit = map.audit();
+
+	assert_eq!(
+		(audit.misplaced_in_fast, audit.misplaced_in_slow, audit.untagged_slow, audit.tag_count_mismatch),
+		(0, 0, 0, 0),
+		"{audit:?}"
+	);
+
+	audit
+}
+
+/// `count` keys that all land in shard `index` of `map`.
+fn keys_in_shard(map: &Map, index: usize, count: usize) -> Vec<HashedKey> {
+	(0..).map(key).filter(|k| map.shard_index(*k) == index).take(count).collect()
+}
+
+#[test]
+fn the_original_config_is_what_unset_variables_give() {
+	assert_eq!(Map::with_config(4, SplitConfig::ORIGINAL).config(), SplitConfig::ORIGINAL);
+	assert_eq!(Map::with_config(4, SplitConfig::ORIGINAL).warm_budget(), 0);
+}
+
+#[test]
+fn tags_answer_for_every_slow_row_and_skip_absent_keys() {
+	let map = Map::with_config(8, split(true, 0, false));
+
+	for i in 0..20_000 {
+		let tier = if i % 2 == 0 { Tier::Slow } else { Tier::Fast };
+		assert!(map.insert(key(i), object(key(i), tier)).is_none());
+	}
+
+	let audit = assert_consistent(&map);
+	assert_eq!((audit.fast_rows, audit.slow_rows, audit.warm_rows), (10_000, 10_000, 0));
+
+	for i in 0..20_000 {
+		let want = if i % 2 == 0 { Tier::Slow } else { Tier::Fast };
+		let object = map.get_ref(&key(i)).expect("present");
+
+		assert_eq!(object.value().tier(), want);
+		assert_eq!(object.bytes()[0], key(i) as u8);
+	}
+
+	for i in 20_000..120_000 {
+		assert!(map.get_ref(&key(i)).is_none());
+	}
+
+	let stats = map.split_stats();
+	assert_eq!(stats.cold_hits, 10_000);
+	assert_eq!(stats.warm_hits, 0);
+	assert_eq!(stats.tag_skips + stats.tag_false_positives, 100_000);
+	assert!(stats.tag_false_positives < 200, "{stats:?}");
+	assert!(stats.tag_rebuilds > 0, "the filters grew: {stats:?}");
+	assert!(stats.tag_bytes > 0);
+
+	// Removals and moves keep the tags exact.
+	for i in (0..20_000).step_by(4) {
+		assert!(map.take_evict(&key(i)).is_some());
+	}
+
+	for i in (2..20_000).step_by(4) {
+		retier(&map, key(i), Tier::Fast);
+	}
+
+	let audit = assert_consistent(&map);
+	assert_eq!((audit.fast_rows, audit.slow_rows), (15_000, 0));
+
+	for i in (0..20_000).step_by(4) {
+		assert!(map.get_ref(&key(i)).is_none());
+	}
+
+	// An overwrite into the slow tier tags the row again.
+	map.insert(key(2), object(key(2), Tier::Slow));
+	assert_eq!(map.table_of(&key(2)), Some(Tier::Slow));
+	assert_consistent(&map);
+}
+
+#[test]
+fn warm_rows_stay_in_dram_up_to_the_budget_and_the_rest_spill_tagged() {
+	// 100 a shard: each spills to 94 when it passes 100.
+	let map = Map::with_config(8, split(true, 800, false));
+
+	for i in 0..4_000 {
+		map.insert(key(i), object(key(i), Tier::Fast));
+	}
+
+	for i in 0..4_000 {
+		retier(&map, key(i), Tier::Slow);
+	}
+
+	let audit = assert_consistent(&map);
+	assert_eq!(audit.fast_rows, audit.warm_rows);
+	assert!((8 * 94..=800).contains(&audit.warm_rows), "{audit:?}");
+	assert_eq!(audit.warm_rows + audit.slow_rows, 4_000);
+
+	for i in 0..4_000 {
+		let object = map.get_ref(&key(i)).expect("present");
+
+		assert_eq!(object.value().tier(), Tier::Slow);
+		assert_eq!(object.bytes()[0], key(i) as u8);
+	}
+
+	let stats = map.split_stats();
+	assert_eq!(stats.warm_hits, audit.warm_rows);
+	assert_eq!(stats.cold_hits, audit.slow_rows);
+	assert_eq!(stats.spills, audit.slow_rows);
+	assert_eq!(stats.rewarms, 0);
+
+	// A promotion takes a warm row out of the count; a cold one back to DRAM.
+	let (warm, cold): (Vec<_>, Vec<_>) = (0..4_000).map(key).partition(|k| map.table_of(k) == Some(Tier::Fast));
+
+	retier(&map, warm[0], Tier::Fast);
+	retier(&map, cold[0], Tier::Fast);
+
+	let after = assert_consistent(&map);
+	assert_eq!(after.warm_rows, audit.warm_rows - 1);
+	assert_eq!(after.slow_rows, audit.slow_rows - 1);
+	assert_eq!(map.table_of(&cold[0]), Some(Tier::Fast));
+}
+
+#[test]
+fn a_new_slow_value_starts_warm_and_a_zero_budget_files_it_slow() {
+	let warm = Map::with_config(4, split(true, 400, false));
+	let original = Map::with_config(4, split(true, 0, false));
+
+	for map in [&warm, &original] {
+		map.insert(key(1), object(key(1), Tier::Slow));
+	}
+
+	assert_eq!(warm.table_of(&key(1)), Some(Tier::Fast));
+	assert_eq!(original.table_of(&key(1)), Some(Tier::Slow));
+	assert_eq!(assert_consistent(&warm).warm_rows, 1);
+	assert_eq!(assert_consistent(&original).warm_rows, 0);
+
+	// Slow -> fast -> slow overwrites keep the warm count right.
+	warm.insert(key(1), object(key(1), Tier::Fast));
+	assert_eq!(assert_consistent(&warm).warm_rows, 0);
+	warm.insert(key(1), object(key(1), Tier::Slow));
+	assert_eq!(assert_consistent(&warm).warm_rows, 1);
+	assert!(warm.take_evict(&key(1)).is_some());
+	assert_eq!(assert_consistent(&warm).warm_rows, 0);
+}
+
+#[test]
+fn a_warm_row_read_since_the_last_sweep_keeps_its_place() {
+	// 16 a shard; passing it spills to 15.
+	let map = Map::with_config(2, split(true, 32, false));
+	let keys = keys_in_shard(&map, 0, 17);
+
+	// All seventeen fast first, so the fast table does not grow (and drop
+	// the access bits) between the reads and the sweep.
+	for &k in &keys {
+		map.insert(k, object(k, Tier::Fast));
+	}
+
+	for &k in &keys[..16] {
+		retier(&map, k, Tier::Slow);
+	}
+
+	assert_eq!(assert_consistent(&map).warm_rows, 16);
+
+	for &k in &keys[..8] {
+		map.get_ref(&k).expect("present");
+	}
+
+	// The seventeenth demotion puts the shard over: two unread rows spill.
+	retier(&map, keys[16], Tier::Slow);
+
+	let audit = assert_consistent(&map);
+	assert_eq!((audit.warm_rows, audit.slow_rows), (15, 2));
+
+	for &k in &keys[..8] {
+		assert_eq!(map.table_of(&k), Some(Tier::Fast), "a read row keeps its place");
+	}
+}
+
+#[test]
+fn a_cold_read_brings_its_row_back_as_a_warm_row() {
+	let map = Map::with_config(2, split(true, 32, true));
+	let keys = keys_in_shard(&map, 0, 40);
+
+	for &k in &keys {
+		map.insert(k, object(k, Tier::Fast));
+	}
+
+	for &k in &keys {
+		retier(&map, k, Tier::Slow);
+	}
+
+	let cold: Vec<_> = keys.iter().copied().filter(|k| map.table_of(k) == Some(Tier::Slow)).collect();
+	assert!(!cold.is_empty());
+
+	let got = map.get_ref(&cold[0]).expect("present");
+	assert_eq!(got.value().tier(), Tier::Slow);
+	assert_eq!(got.bytes()[0], cold[0] as u8);
+	drop(got);
+
+	assert_eq!(map.table_of(&cold[0]), Some(Tier::Fast), "the read moved the row back");
+	assert_eq!(map.split_stats().rewarms, 1);
+	assert_consistent(&map);
+
+	// Without `rewarm` a cold read leaves the row where it is.
+	let still = Map::with_config(2, split(true, 32, false));
+
+	for &k in &keys {
+		still.insert(k, object(k, Tier::Fast));
+		retier(&still, k, Tier::Slow);
+	}
+
+	let cold: Vec<_> = keys.iter().copied().filter(|k| still.table_of(k) == Some(Tier::Slow)).collect();
+	still.get_ref(&cold[0]).expect("present");
+	assert_eq!(still.table_of(&cold[0]), Some(Tier::Slow));
+	assert_eq!(still.split_stats().rewarms, 0);
+}
+
+#[test]
+fn an_unlimited_budget_never_tiers_the_index_and_a_lowered_one_spills() {
+	let map = Map::with_config(4, split(true, u64::MAX, true));
+
+	for i in 0..2_000 {
+		map.insert(key(i), object(key(i), Tier::Fast));
+		retier(&map, key(i), Tier::Slow);
+	}
+
+	let audit = assert_consistent(&map);
+	assert_eq!((audit.warm_rows, audit.slow_rows), (2_000, 0));
+
+	// The dial at run time: each shard spills as its next writes come.
+	map.set_warm_budget(0);
+
+	for i in 2_000..6_000 {
+		map.insert(key(i), object(key(i), Tier::Fast));
+	}
+
+	let audit = assert_consistent(&map);
+	assert_eq!((audit.warm_rows, audit.slow_rows), (0, 2_000));
+
+	// A zero budget takes nothing back on a cold read.
+	for i in 0..2_000 {
+		assert_eq!(map.get_ref(&key(i)).expect("present").value().tier(), Tier::Slow);
+	}
+
+	assert_eq!(assert_consistent(&map).warm_rows, 0);
+	assert_eq!(map.split_stats().rewarms, 0);
+
+	// And raised again: cold reads bring rows back.
+	map.set_warm_budget(u64::MAX);
+
+	for i in 0..2_000 {
+		map.get_ref(&key(i)).expect("present");
+	}
+
+	let audit = assert_consistent(&map);
+	assert_eq!((audit.warm_rows, audit.slow_rows), (2_000, 0));
+}
+
+#[test]
+fn warm_rows_and_tags_stay_consistent_under_concurrent_reads_moves_and_removals() {
+	let map = Map::with_config(4, split(true, 400, true));
+
+	std::thread::scope(|scope| {
+		for t in 0..4u64 {
+			let map = &map;
+
+			scope.spawn(move || {
+				for round in 0..40_000u64 {
+					let k = key((round * 7 + t * 13) % 3_000);
+
+					match (round + t) % 6 {
+						0 => {
+							map.insert(k, object(k, if round % 3 == 0 { Tier::Slow } else { Tier::Fast }));
+						},
+						1 | 2 => {
+							if let Some(mut handle) = map.get_mut_ref(&k) {
+								let tier = if round % 2 == 0 { Tier::Slow } else { Tier::Fast };
+								let copy = handle.value().migrated_to(tier);
+								drop(handle.set_data(copy));
+							}
+						},
+						3 => {
+							map.take_evict(&k);
+						},
+						_ => {
+							if let Some(object) = map.get_ref(&k) {
+								assert_eq!(object.bytes()[0], k as u8);
+							}
+						},
+					}
+				}
+			});
+		}
+	});
+
+	let audit = assert_consistent(&map);
+	assert!(audit.warm_rows <= 400 + 4 * (100 / 8 + 16), "{audit:?}");
+	assert_eq!(map.len() as u64, audit.fast_rows + audit.slow_rows);
 }

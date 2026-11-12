@@ -58,12 +58,38 @@
 //! tier exactly, with no shard re-reading (`crate::meta::map_bytes` under this
 //! feature): the fast tables and the shard array are DRAM metadata (in M), the
 //! slow tables are reported apart, on the slow node (`DramMetadata::slow`).
+//!
+//! # Warm rows and tags (`SPLIT_*`, off by default)
+//!
+//! [`SplitConfig`] relaxes the one-table-per-tier rule, both parts off unless
+//! the environment asks:
+//!
+//!   * WARM ROWS: a slow value's row may stay in the FAST table -- a row is ~16
+//!     bytes against a value's hundreds, so DRAM holds many rows for the price
+//!     of one value, and a slow hit on a warm row reads the slow tier once
+//!     (the value), not twice (row, then value). A budget bounds them
+//!     ([`TieredObjectMap::set_warm_budget`], all shards together): a shard
+//!     over its share spills rows to the slow table by a CLOCK hand over its
+//!     fast table, a warm row read since the hand last passed keeping its
+//!     place once; a read that finds a cold row moves it back. A fast value's
+//!     row is always in the fast table. Budget `0` is the original rule,
+//!     `u64::MAX` never tiers the index.
+//!   * TAGS: a per-shard cuckoo filter in DRAM ([`TagFilter`]) answers for
+//!     every slow-table row, so a lookup that misses the fast table reads the
+//!     slow table only when the key's tag is there: a miss, or a new key's
+//!     insert, costs no slow-tier read (false positives ~8 / 2^16).
+//!
+//! Both are charged as DRAM metadata (warm rows in the fast tables, tags and
+//! the CLOCK's access bits through the fast tables' counter), so the budget
+//! trades value room in the fast tier for rows. [`TieredObjectMap::split_stats`]
+//! counts warm hits, cold hits, tag skips and false positives, spills and
+//! rewarms (`SPLITSTATS` in the benchmark's report).
 
 use std::{
 	ops::{Deref, DerefMut},
 	ptr::NonNull,
 	sync::{
-		Arc,
+		Arc, OnceLock,
 		atomic::{AtomicI64, AtomicU64, Ordering},
 	},
 };
@@ -108,11 +134,292 @@ unsafe impl<A: Allocator> Allocator for Counted<A> {
 type FastTable<K, V> = HashTable<Row<K, V>, Counted<Global>>;
 type SlowTable<K, V> = HashTable<Row<K, V>, Counted<crate::Hybrid>>;
 
-/// One shard: the lock (the `RwLock` around this) and the two tables.
+type DramVec<T> = allocator_api2::vec::Vec<T, Counted<Global>>;
+
+/// The per-tier map's placement rules beyond its original one, read once from
+/// the environment by [`SplitConfig::from_env`] (`TieredObjectMap::new`).
+/// With [`SplitConfig::ORIGINAL`] (every variable unset) the map files every
+/// row by its value's tier, exactly as before these existed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SplitConfig {
+	/// `SPLIT_TAGS=1`: keep a 16-bit DRAM tag for every slow-table row (a
+	/// cuckoo filter per shard, [`TagFilter`]) and read the slow table only
+	/// when the key's tag is there -- a miss, or a new key's insert, then
+	/// costs no slow-tier read.
+	pub tags: bool,
+	/// The warm-row budget at construction: how many rows of SLOW values the
+	/// fast tables may keep, all shards together (`SPLIT_WARM_ROWS`, or
+	/// `SPLIT_WARM_MB` at [`SplitConfig::ROW_DRAM_BYTES`] a row; `inf` for no
+	/// limit). `0` files a slow value's row in the slow table, the original
+	/// rule; `u64::MAX` never moves a row to the slow table (the index does
+	/// not tier). Changeable at run time: [`TieredObjectMap::set_warm_budget`].
+	pub warm_rows: u64,
+	/// `SPLIT_REWARM` (default on when `warm_rows > 0`): a read that finds its
+	/// row in the slow table moves it back to the fast table, if the shard's
+	/// write lock is free.
+	pub rewarm: bool,
+}
+
+impl SplitConfig {
+	/// Every variable unset: the original placement.
+	pub const ORIGINAL: SplitConfig = SplitConfig { tags: false, warm_rows: 0, rewarm: false };
+
+	/// The DRAM one warm row costs, for `SPLIT_WARM_MB`: the 16-byte row and
+	/// its control byte at hashbrown's 7/8 load.
+	pub const ROW_DRAM_BYTES: f64 = 17.0 * 8.0 / 7.0;
+
+	/// From `SPLIT_TAGS`, `SPLIT_WARM_ROWS` / `SPLIT_WARM_MB` and
+	/// `SPLIT_REWARM`, read once per process. Prints `SPLITCONFIG` to stderr
+	/// when it is not the original.
+	pub fn from_env() -> SplitConfig {
+		static CONFIG: OnceLock<SplitConfig> = OnceLock::new();
+
+		*CONFIG.get_or_init(|| {
+			let var = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty());
+			let unlimited = |v: &str| v == "inf" || v == "max";
+
+			let tags = var("SPLIT_TAGS").is_some_and(|v| v == "1" || v == "on");
+
+			let warm_rows = match (var("SPLIT_WARM_ROWS"), var("SPLIT_WARM_MB")) {
+				(Some(v), _) if unlimited(&v) => u64::MAX,
+				(Some(v), _) => v.parse().expect("SPLIT_WARM_ROWS: a row count or inf"),
+				(None, Some(v)) if unlimited(&v) => u64::MAX,
+				(None, Some(v)) => (v.parse::<f64>().expect("SPLIT_WARM_MB: megabytes or inf") * 1_048_576.0 / Self::ROW_DRAM_BYTES) as u64,
+				(None, None) => 0,
+			};
+
+			let rewarm = var("SPLIT_REWARM").map_or(warm_rows > 0, |v| v == "1" || v == "on");
+			let config = SplitConfig { tags, warm_rows, rewarm };
+
+			if config != Self::ORIGINAL {
+				eprintln!("SPLITCONFIG {config:?}");
+			}
+
+			config
+		})
+	}
+}
+
+/// A cuckoo filter (Fan et al., CoNEXT 2014) over one shard's slow-table keys,
+/// in DRAM: 4-way buckets of 16-bit fingerprints (the hash's bits 32-47), a
+/// key's two buckets its home (the low bits) and the home XOR a hash of the
+/// fingerprint.
+///
+/// No false negatives. Deleting a key that was inserted never changes another
+/// key's answer: two keys with one fingerprint that share a bucket share BOTH
+/// buckets (the alternate is a function of the bucket and the fingerprint
+/// alone), so the filter is a multiset over (bucket pair, fingerprint) and
+/// either copy answers for both. An absent key matches with probability about
+/// 8 / 2^16. A kick chain that gives up leaves one fingerprint homeless; the
+/// shard then rebuilds the filter, larger, from the slow table, which already
+/// holds the row.
+pub(crate) struct TagFilter {
+	slots: DramVec<u16>,
+	/// Buckets - 1 (a power of two).
+	mask: usize,
+	len: usize,
+}
+
+const WAYS: usize = 4;
+const MAX_KICKS: usize = 500;
+const TAG_FLOOR_BUCKETS: usize = 16;
+
+/// The bytes `vec`'s allocation holds (none for an unallocated one).
+fn vec_bytes<T>(vec: &DramVec<T>) -> u64 {
+	match vec.capacity() {
+		0 => 0,
+		capacity => crate::meta::usable(capacity * core::mem::size_of::<T>(), core::mem::align_of::<T>()),
+	}
+}
+
+impl TagFilter {
+	/// No buckets and nothing allocated: what a shard holds until its first
+	/// slow row (the first `tag` finds it crowded and rebuilds).
+	fn empty(alloc: Counted<Global>) -> TagFilter {
+		TagFilter { slots: DramVec::new_in(alloc), mask: 0, len: 0 }
+	}
+
+	fn new(alloc: Counted<Global>, buckets: usize) -> TagFilter {
+		let buckets = buckets.max(TAG_FLOOR_BUCKETS).next_power_of_two();
+		let mut slots = DramVec::with_capacity_in(buckets * WAYS, alloc);
+		slots.resize(buckets * WAYS, 0);
+
+		TagFilter { slots, mask: buckets - 1, len: 0 }
+	}
+
+	#[inline]
+	fn fingerprint(key: HashedKey) -> u16 {
+		match (key >> 32) as u16 {
+			0 => 1,
+			fp => fp,
+		}
+	}
+
+	#[inline]
+	fn home(&self, key: HashedKey) -> usize {
+		key as usize & self.mask
+	}
+
+	#[inline]
+	fn alternate(&self, bucket: usize, fp: u16) -> usize {
+		(bucket ^ (fp as usize).wrapping_mul(0x5bd1_e995)) & self.mask
+	}
+
+	#[inline]
+	fn bucket(&self, bucket: usize) -> &[u16] {
+		&self.slots[bucket * WAYS..bucket * WAYS + WAYS]
+	}
+
+	#[inline]
+	fn contains(&self, key: HashedKey) -> bool {
+		if self.slots.is_empty() {
+			return false;
+		}
+
+		let fp = Self::fingerprint(key);
+		let home = self.home(key);
+
+		self.bucket(home).contains(&fp) || self.bucket(self.alternate(home, fp)).contains(&fp)
+	}
+
+	#[inline]
+	fn put(&mut self, bucket: usize, fp: u16) -> bool {
+		match self.slots[bucket * WAYS..bucket * WAYS + WAYS].iter_mut().find(|slot| **slot == 0) {
+			Some(slot) => {
+				*slot = fp;
+				true
+			},
+			None => false,
+		}
+	}
+
+	/// `Err` when the kick chain gave up: one fingerprint is then homeless and
+	/// the filter must be rebuilt.
+	fn insert(&mut self, key: HashedKey) -> Result<(), ()> {
+		let mut fp = Self::fingerprint(key);
+		let home = self.home(key);
+		let alternate = self.alternate(home, fp);
+
+		if self.put(home, fp) || self.put(alternate, fp) {
+			self.len += 1;
+			return Ok(());
+		}
+
+		let mut bucket = if fp & 1 == 0 { home } else { alternate };
+
+		for kick in 0..MAX_KICKS {
+			std::mem::swap(&mut fp, &mut self.slots[bucket * WAYS + kick % WAYS]);
+			bucket = self.alternate(bucket, fp);
+
+			if self.put(bucket, fp) {
+				self.len += 1;
+				return Ok(());
+			}
+		}
+
+		Err(())
+	}
+
+	/// Removes one copy of `key`'s fingerprint; whether there was one.
+	fn remove(&mut self, key: HashedKey) -> bool {
+		let fp = Self::fingerprint(key);
+		let home = self.home(key);
+		let alternate = self.alternate(home, fp);
+
+		for bucket in [home, alternate] {
+			if let Some(slot) = self.slots[bucket * WAYS..bucket * WAYS + WAYS].iter_mut().find(|slot| **slot == fp) {
+				*slot = 0;
+				self.len -= 1;
+				return true;
+			}
+		}
+
+		false
+	}
+
+	/// Over 90% full: rebuild larger before the next insert.
+	#[inline]
+	fn crowded(&self) -> bool {
+		(self.len + 1) * 10 > self.slots.len() * 9
+	}
+
+	/// Under 1/8 full and above the floor: rebuild smaller.
+	#[inline]
+	fn sparse(&self) -> bool {
+		self.mask + 1 > TAG_FLOOR_BUCKETS && self.len * 8 < self.slots.len()
+	}
+
+	fn bytes(&self) -> u64 {
+		vec_bytes(&self.slots)
+	}
+}
+
+/// One shard's read and placement counters (relaxed; summed by
+/// [`TieredObjectMap::split_stats`]). Only the slow paths count: a fast hit
+/// counts nothing.
+#[derive(Default)]
+struct ShardCounters {
+	warm_hits: AtomicU64,
+	cold_hits: AtomicU64,
+	tag_skips: AtomicU64,
+	tag_false_positives: AtomicU64,
+	spills: AtomicU64,
+	rewarms: AtomicU64,
+	tag_rebuilds: AtomicU64,
+	sweep_visits: AtomicU64,
+}
+
+#[inline]
+fn bump(counter: &AtomicU64) {
+	counter.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Where a read found its key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Found {
+	/// A fast value's row, in the fast table.
+	Fast,
+	/// A slow value's row kept in the fast table (a warm row).
+	Warm,
+	/// A slow value's row in the slow table (a cold row).
+	Cold,
+}
+
+impl Found {
+	/// The table the row is in.
+	#[inline]
+	fn table(self) -> Tier {
+		match self {
+			Found::Fast | Found::Warm => Tier::Fast,
+			Found::Cold => Tier::Slow,
+		}
+	}
+}
+
+/// One shard: the lock (the `RwLock` around this), the two tables, and the
+/// warm-row and tag state.
 pub struct Shard<K, V> {
 	fast: FastTable<K, V>,
 	slow: SlowTable<K, V>,
+	/// Tags of the slow table's rows (`SplitConfig::tags`).
+	tags: Option<TagFilter>,
+	/// Rows in the fast table whose value is slow (warm rows).
+	warm: u64,
+	/// One access bit per fast-table bucket for the warm rows' CLOCK sweep:
+	/// set by a read that finds a warm row, cleared by the hand. Sized to the
+	/// table lazily (a rehash moves rows, so the bits then mean nothing and
+	/// are dropped); empty unless the budget is finite and non-zero.
+	touched: DramVec<AtomicU64>,
+	/// The sweep's next bucket.
+	hand: usize,
+	/// The shard's own DRAM allocations (tags, bits), charged with the fast
+	/// tables to the fast tier's metadata.
+	dram: Counted<Global>,
+	counters: ShardCounters,
 }
+
+/// The most buckets one sweep visits beyond four per row it must spill.
+const SWEEP_VISITS: usize = 256;
 
 #[inline]
 fn eq<K, V>(key: HashedKey) -> impl Fn(&Row<K, V>) -> bool {
@@ -152,14 +459,78 @@ fn shrink_if_sparse<K, V, A: Allocator>(table: &mut HashTable<Row<K, V>, A>) {
 }
 
 impl<K, V> Shard<K, V> {
+	fn new(fast_bytes: &Arc<AtomicI64>, slow_bytes: &Arc<AtomicI64>, config: SplitConfig) -> Self {
+		let dram = Counted { inner: Global, bytes: fast_bytes.clone() };
+
+		Shard {
+			fast: HashTable::new_in(dram.clone()),
+			slow: HashTable::new_in(Counted { inner: crate::Hybrid::default(), bytes: slow_bytes.clone() }),
+			tags: config.tags.then(|| TagFilter::empty(dram.clone())),
+			warm: 0,
+			touched: DramVec::new_in(dram.clone()),
+			hand: 0,
+			dram,
+			counters: ShardCounters::default(),
+		}
+	}
+
+	/// Where `key`'s row is, and the row. `count`: a read's own lookup, which
+	/// counts what it found and sets a warm row's access bit.
+	#[inline]
+	fn lookup(&self, key: HashedKey, count: bool) -> Option<(Found, &Row<K, V>)> {
+		if let Some(index) = self.fast.find_bucket_index(key, eq(key)) {
+			let row = self.fast.get_bucket(index)?;
+
+			if self.warm != 0 && row.1.value().tier() == Tier::Slow {
+				if count {
+					self.touch(index);
+					bump(&self.counters.warm_hits);
+				}
+
+				return Some((Found::Warm, row));
+			}
+
+			return Some((Found::Fast, row));
+		}
+
+		if let Some(tags) = &self.tags {
+			if !tags.contains(key) {
+				if count {
+					bump(&self.counters.tag_skips);
+				}
+
+				return None;
+			}
+		}
+
+		match self.slow.find(key, eq(key)) {
+			Some(row) => {
+				if count {
+					bump(&self.counters.cold_hits);
+				}
+
+				Some((Found::Cold, row))
+			},
+			None => {
+				if count && self.tags.is_some() {
+					bump(&self.counters.tag_false_positives);
+				}
+
+				None
+			},
+		}
+	}
+
 	/// The table `key` is in, and its row.
 	#[inline]
 	fn find(&self, key: HashedKey) -> Option<(Tier, &Row<K, V>)> {
-		if let Some(row) = self.fast.find(key, eq(key)) {
-			return Some((Tier::Fast, row));
-		}
+		self.lookup(key, false).map(|(found, row)| (found.table(), row))
+	}
 
-		self.slow.find(key, eq(key)).map(|row| (Tier::Slow, row))
+	/// Whether `key` may have a row in the slow table: always, without tags.
+	#[inline]
+	fn maybe_slow(&self, key: HashedKey) -> bool {
+		self.tags.as_ref().is_none_or(|tags| tags.contains(key))
 	}
 
 	/// The table `key` is in, and a pointer to its object, valid while the
@@ -170,11 +541,16 @@ impl<K, V> Shard<K, V> {
 			return Some((Tier::Fast, NonNull::from(&mut row.1)));
 		}
 
+		if !self.maybe_slow(key) {
+			return None;
+		}
+
 		self.slow.find_mut(key, eq(key)).map(|row| (Tier::Slow, NonNull::from(&mut row.1)))
 	}
 
-	/// Removes `key`'s row from the `tier` table, and shrinks that table if
-	/// the removal left it under a quarter full (see [`shrink_if_sparse`]).
+	/// Removes `key`'s row from the `tier` table (a slow row's tag with it),
+	/// and shrinks that table if the removal left it sparse (see
+	/// [`shrink_if_sparse`]). The warm count is the caller's to keep.
 	#[inline]
 	fn remove_from(&mut self, tier: Tier, key: HashedKey) -> Option<Row<K, V>> {
 		match tier {
@@ -184,43 +560,244 @@ impl<K, V> Shard<K, V> {
 				row
 			},
 			Tier::Slow => {
+				if !self.maybe_slow(key) {
+					return None;
+				}
+
 				let row = self.slow.find_entry(key, eq(key)).ok().map(|entry| entry.remove().0);
 				shrink_if_sparse(&mut self.slow);
+
+				if row.is_some() {
+					self.untag(key);
+				}
+
 				row
 			},
 		}
 	}
 
-	/// Files a row the shard does not hold in the table of its value's tier.
+	/// Files a row the shard does not hold: a fast value's in the fast table;
+	/// a slow value's in the fast table as a warm row while the budget allows
+	/// any (`share > 0`), else in the slow table with its tag.
 	#[inline]
-	fn place(&mut self, row: Row<K, V>) {
+	fn place(&mut self, row: Row<K, V>, share: u64) {
 		match row.1.value().tier() {
 			Tier::Fast => {
 				self.fast.insert_unique(row.0, row, rehash);
 			},
-			Tier::Slow => {
-				self.slow.insert_unique(row.0, row, rehash);
+			Tier::Slow if share > 0 => {
+				self.fast.insert_unique(row.0, row, rehash);
+				self.warm += 1;
 			},
+			Tier::Slow => self.put_slow(row),
 		}
 	}
 
-	/// Moves `key`'s row out of the `from` table into its value's table.
-	fn relocate(&mut self, key: HashedKey, from: Tier) {
-		let row = self.remove_from(from, key).expect("the row the guard names is in the table it was found in");
+	/// Files `row` in the slow table and tags it.
+	#[inline]
+	fn put_slow(&mut self, row: Row<K, V>) {
+		let key = row.0;
 
-		self.place(row);
+		self.slow.insert_unique(key, row, rehash);
+		self.tag(key);
+	}
+
+	/// Tags `key`, whose row the slow table now holds.
+	fn tag(&mut self, key: HashedKey) {
+		let Some(tags) = self.tags.as_mut() else { return };
+
+		if tags.crowded() || tags.insert(key).is_err() {
+			self.rebuild_tags();
+		}
+	}
+
+	/// Takes `key`'s tag off: its row has left the slow table.
+	fn untag(&mut self, key: HashedKey) {
+		let Some(tags) = self.tags.as_mut() else { return };
+
+		let removed = tags.remove(key);
+		debug_assert!(removed, "a slow-table row without a tag");
+
+		if tags.sparse() {
+			self.rebuild_tags();
+		}
+	}
+
+	/// The filter, rebuilt from the slow table at about half full.
+	fn rebuild_tags(&mut self) {
+		let Some(tags) = self.tags.as_mut() else { return };
+
+		bump(&self.counters.tag_rebuilds);
+
+		if self.slow.is_empty() {
+			*tags = TagFilter::empty(self.dram.clone());
+			return;
+		}
+
+		let mut buckets = (self.slow.len() * 2 / WAYS + 1).next_power_of_two();
+
+		*tags = loop {
+			let mut fresh = TagFilter::new(self.dram.clone(), buckets);
+
+			if self.slow.iter().all(|row| fresh.insert(row.0).is_ok()) {
+				break fresh;
+			}
+
+			buckets *= 2;
+		};
+	}
+
+	/// Re-files `key`'s row after its value went from tier `old` to `new`
+	/// while the row sat in the `table` table; whether the row changed tables.
+	fn refile(&mut self, key: HashedKey, table: Tier, old: Tier, new: Tier, share: u64) -> bool {
+		match (table, old, new) {
+			(_, before, after) if before == after => false,
+			(Tier::Fast, Tier::Fast, Tier::Slow) if share > 0 => {
+				self.warm += 1;
+				false
+			},
+			(Tier::Fast, Tier::Fast, Tier::Slow) => {
+				let row = self.remove_from(Tier::Fast, key).expect("the row the guard names is in the table it was found in");
+				self.put_slow(row);
+				true
+			},
+			(Tier::Fast, Tier::Slow, Tier::Fast) => {
+				self.warm -= 1;
+				false
+			},
+			(Tier::Slow, Tier::Slow, Tier::Fast) => {
+				let row = self.remove_from(Tier::Slow, key).expect("the row the guard names is in the table it was found in");
+				self.fast.insert_unique(key, row, rehash);
+				true
+			},
+			_ => unreachable!("a fast value's row is never in the slow table"),
+		}
+	}
+
+	/// Sets bucket `index`'s access bit (a read, under the shared lock), if
+	/// the bits cover it.
+	#[inline]
+	fn touch(&self, index: usize) {
+		if let Some(word) = self.touched.get(index / 64) {
+			let bit = 1u64 << (index % 64);
+
+			if word.load(Ordering::Relaxed) & bit == 0 {
+				word.fetch_or(bit, Ordering::Relaxed);
+			}
+		}
+	}
+
+	/// Clears bucket `index`'s access bit; whether it was set.
+	#[inline]
+	fn clear_touch(&mut self, index: usize) -> bool {
+		let Some(word) = self.touched.get(index / 64) else { return false };
+		let bit = 1u64 << (index % 64);
+		let was = word.load(Ordering::Relaxed) & bit != 0;
+
+		if was {
+			word.fetch_and(!bit, Ordering::Relaxed);
+		}
+
+		was
+	}
+
+	/// Sizes the access bits to the fast table, zeroed, if they no longer
+	/// match it.
+	fn fit_touched(&mut self) {
+		let words = self.fast.num_buckets().div_ceil(64);
+
+		if self.touched.len() != words {
+			let mut touched = DramVec::with_capacity_in(words, self.dram.clone());
+			touched.resize_with(words, || AtomicU64::new(0));
+			self.touched = touched;
+		}
+	}
+
+	/// Spills warm rows to the slow table while the shard holds more than
+	/// `share` of them (down to 15/16 of it): a CLOCK hand over the fast
+	/// table's buckets, where a warm row whose access bit is set keeps its
+	/// place once. Bounded work per call; the caller holds the write lock.
+	fn maintain(&mut self, share: u64) {
+		if share != 0 && share != u64::MAX {
+			self.fit_touched();
+		}
+
+		if self.warm <= share {
+			return;
+		}
+
+		let target = share - share / 16;
+		let buckets = self.fast.num_buckets();
+		let limit = buckets.min(SWEEP_VISITS.max(4 * (self.warm - target) as usize));
+		let mut visits = 0;
+
+		while self.warm > target && visits < limit {
+			let index = self.hand % buckets;
+			self.hand = index + 1;
+			visits += 1;
+
+			if !matches!(self.fast.get_bucket(index), Some(row) if row.1.value().tier() == Tier::Slow) {
+				continue;
+			}
+
+			if self.clear_touch(index) {
+				continue;
+			}
+
+			let Ok(entry) = self.fast.get_bucket_entry(index) else { continue };
+			let (row, _) = entry.remove();
+
+			self.warm -= 1;
+			self.put_slow(row);
+			bump(&self.counters.spills);
+		}
+
+		self.counters.sweep_visits.fetch_add(visits as u64, Ordering::Relaxed);
+		shrink_if_sparse(&mut self.fast);
+	}
+
+	/// A read found `key`'s row in the slow table: back to the fast table as
+	/// a warm row with its access bit set, and a sweep if that put the shard
+	/// well over its share. Under the write lock.
+	fn rewarm(&mut self, key: HashedKey, share: u64) {
+		let Some(row) = self.remove_from(Tier::Slow, key) else { return };
+
+		debug_assert_eq!(row.1.value().tier(), Tier::Slow);
+
+		self.fast.insert_unique(key, row, rehash);
+		self.warm += 1;
+		bump(&self.counters.rewarms);
+
+		if share != u64::MAX {
+			self.fit_touched();
+
+			if let Some(index) = self.fast.find_bucket_index(key, eq(key)) {
+				self.touch(index);
+			}
+
+			if self.warm > share + share / 8 + 16 {
+				self.maintain(share);
+			}
+		}
 	}
 
 	/// The row's own removal, from whichever table holds it, if `pred` holds
 	/// of it: the check and the removal under the caller's write lock.
 	fn take_if(&mut self, key: HashedKey, pred: impl FnOnce(&Object<K, V>) -> bool) -> Option<Object<K, V>> {
-		let (tier, row) = self.find(key)?;
+		let (table, row) = self.find(key)?;
 
 		if !pred(&row.1) {
 			return None;
 		}
 
-		self.remove_from(tier, key).map(|row| row.1)
+		let warm = table == Tier::Fast && row.1.value().tier() == Tier::Slow;
+		let row = self.remove_from(table, key)?;
+
+		if warm {
+			self.warm -= 1;
+		}
+
+		Some(row.1)
 	}
 }
 
@@ -240,19 +817,59 @@ pub struct TieredObjectMap<K, V> {
 	/// Rows moved between the tables (a tier-changing insert, swap or guard):
 	/// a diagnostic, counted only with `stats`.
 	moves: AtomicU64,
+
+	config: SplitConfig,
+	/// Warm rows allowed, all shards together ([`SplitConfig::warm_rows`] at
+	/// construction, [`TieredObjectMap::set_warm_budget`] after).
+	warm_budget: AtomicU64,
 }
 
-/// What [`TieredObjectMap::audit`] found: rows per table, and the rows filed in
-/// the table of the OTHER tier (`misplaced_*`: a slow value in the fast table,
-/// a fast value in the slow table). Both zero always: every change re-files
-/// under the shard's write lock, so this holds at every instant, not only at
-/// quiescence.
+/// What [`TieredObjectMap::audit`] found: rows per table, and the rows filed
+/// wrongly -- `misplaced_in_fast`: the fast tables' slow-value rows that the
+/// shards' warm counts do not account for (either way); `misplaced_in_slow`: a
+/// fast value in the slow table; `untagged_slow`: a slow row the shard's tags
+/// do not answer for; `tag_count_mismatch`: tags held minus slow rows (either
+/// way). All four zero always: every change re-files under the shard's write
+/// lock, so this holds at every instant, not only at quiescence.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MapAudit {
 	pub fast_rows: u64,
 	pub slow_rows: u64,
 	pub misplaced_in_fast: u64,
 	pub misplaced_in_slow: u64,
+	/// Rows of slow values in the fast tables.
+	pub warm_rows: u64,
+	pub untagged_slow: u64,
+	pub tag_count_mismatch: u64,
+}
+
+/// The map's warm-row and tag counters (`SPLITSTATS`), summed over the shards.
+/// `dram_map_bytes` is every fast table, tag filter and access-bit array (all
+/// in M); `slow_map_bytes` the slow tables.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SplitStats {
+	pub tags: bool,
+	pub rewarm: bool,
+	pub warm_budget: u64,
+	pub fast_rows: u64,
+	pub warm_rows: u64,
+	pub slow_rows: u64,
+	/// Reads that found a warm row (a slow value, its row in DRAM).
+	pub warm_hits: u64,
+	/// Reads that found a cold row (in the slow table).
+	pub cold_hits: u64,
+	/// Reads the tags answered "absent" with no slow-table read.
+	pub tag_skips: u64,
+	/// Reads whose tag matched but whose key the slow table did not hold.
+	pub tag_false_positives: u64,
+	pub spills: u64,
+	pub rewarms: u64,
+	pub tag_rebuilds: u64,
+	pub sweep_visits: u64,
+	pub tag_bytes: u64,
+	pub touched_bytes: u64,
+	pub dram_map_bytes: u64,
+	pub slow_map_bytes: u64,
 }
 
 /// DashMap's default shard count: four per CPU, rounded up to a power of two
@@ -274,20 +891,21 @@ impl<K, V> TieredObjectMap<K, V> {
 		Self::with_shard_amount(default_shard_amount())
 	}
 
-	/// `amount` shards: a power of two, at least 2.
+	/// `amount` shards: a power of two, at least 2. The placement rules from
+	/// the environment ([`SplitConfig::from_env`]).
 	pub fn with_shard_amount(amount: usize) -> Self {
+		Self::with_config(amount, SplitConfig::from_env())
+	}
+
+	/// `amount` shards (a power of two, at least 2) under `config`.
+	pub fn with_config(amount: usize, config: SplitConfig) -> Self {
 		assert!(amount >= 2 && amount.is_power_of_two(), "shard amount must be a power of two >= 2");
 
 		let fast_bytes = Arc::new(AtomicI64::new(0));
 		let slow_bytes = Arc::new(AtomicI64::new(0));
 
 		let shards = (0..amount)
-			.map(|_| {
-				Padded(RwLock::new(Shard {
-					fast: HashTable::new_in(Counted { inner: Global, bytes: fast_bytes.clone() }),
-					slow: HashTable::new_in(Counted { inner: crate::Hybrid::default(), bytes: slow_bytes.clone() }),
-				}))
-			})
+			.map(|_| Padded(RwLock::new(Shard::new(&fast_bytes, &slow_bytes, config))))
 			.collect::<Vec<_>>()
 			.into_boxed_slice();
 
@@ -297,6 +915,34 @@ impl<K, V> TieredObjectMap<K, V> {
 			fast_bytes,
 			slow_bytes,
 			moves: AtomicU64::new(0),
+			config,
+			warm_budget: AtomicU64::new(config.warm_rows),
+		}
+	}
+
+	pub fn config(&self) -> SplitConfig {
+		self.config
+	}
+
+	/// The warm-row budget: rows of slow values the fast tables may keep, all
+	/// shards together (`u64::MAX`: no limit).
+	pub fn warm_budget(&self) -> u64 {
+		self.warm_budget.load(Ordering::Relaxed)
+	}
+
+	/// Sets the warm-row budget. Each shard spills down to its share at its
+	/// next write, and (under `SplitConfig::rewarm`) takes rows back on cold
+	/// reads while it is under it: a run-time dial, `0` to `u64::MAX`.
+	pub fn set_warm_budget(&self, rows: u64) {
+		self.warm_budget.store(rows, Ordering::Relaxed);
+	}
+
+	/// One shard's share of the warm-row budget.
+	#[inline]
+	fn warm_share(&self) -> u64 {
+		match self.warm_budget.load(Ordering::Relaxed) {
+			u64::MAX => u64::MAX,
+			budget => budget.div_ceil(self.shards.len() as u64),
 		}
 	}
 
@@ -316,12 +962,44 @@ impl<K, V> TieredObjectMap<K, V> {
 		self.shards.len()
 	}
 
-	/// A read-only handle to `key`'s object, under the shard's read lock.
+	/// A read-only handle to `key`'s object, under the shard's read lock. A
+	/// read that finds a cold row moves it back to the fast table first
+	/// (`SplitConfig::rewarm`, a non-zero budget, the write lock free).
 	#[inline]
 	pub fn get_ref(&self, key: &HashedKey) -> Option<MappedRwLockReadGuard<'_, Object<K, V>>> {
 		let key = *key;
+		let lock = self.shard(key);
+		let mut cold = false;
 
-		RwLockReadGuard::try_map(self.shard(key).read(), |shard| shard.find(key).map(|(_, row)| &row.1)).ok()
+		let found = RwLockReadGuard::try_map(lock.read(), |shard| {
+			shard.lookup(key, true).map(|(found, row)| {
+				cold = found == Found::Cold;
+				&row.1
+			})
+		})
+		.ok()?;
+
+		if !cold || !self.config.rewarm {
+			return Some(found);
+		}
+
+		let share = self.warm_share();
+
+		if share == 0 {
+			return Some(found);
+		}
+
+		drop(found);
+
+		let guard = match lock.try_write() {
+			Some(mut shard) => {
+				shard.rewarm(key, share);
+				RwLockWriteGuard::downgrade(shard)
+			},
+			None => lock.read(),
+		};
+
+		RwLockReadGuard::try_map(guard, |shard| shard.find(key).map(|(_, row)| &row.1)).ok()
 	}
 
 	/// A mutable handle to `key`'s object, under the shard's write lock. The
@@ -331,8 +1009,10 @@ impl<K, V> TieredObjectMap<K, V> {
 		let key = *key;
 		let mut guard = self.shard(key).write();
 		let (table, object) = guard.find_ptr(key)?;
+		// SAFETY: see `TieredRefMut::object`.
+		let old = unsafe { object.as_ref() }.value().tier();
 
-		Some(TieredRefMut { guard, key, table, object, moves: &self.moves })
+		Some(TieredRefMut { guard, key, table, old, object, share: self.warm_share(), moves: &self.moves })
 	}
 
 	pub fn contains_key(&self, key: &HashedKey) -> bool {
@@ -344,40 +1024,51 @@ impl<K, V> TieredObjectMap<K, V> {
 		self.shard(*key).read().find(*key).map(|(tier, _)| tier)
 	}
 
-	/// Inserts `object` at `key` in the table of its value's tier, returning
-	/// the object it replaced; a replaced object in the OTHER table is removed
-	/// from it. One write lock.
+	/// Inserts `object` at `key`, returning the object it replaced, and files
+	/// the row by the placement rules: a fast value's row in the fast table; a
+	/// slow value's row where it already was if it was a row, else warm while
+	/// the budget allows any, else in the slow table. One write lock.
 	pub fn insert(&self, key: HashedKey, object: Object<K, V>) -> Option<Object<K, V>> {
-		let tier = object.value().tier();
+		let new = object.value().tier();
+		let share = self.warm_share();
 		let mut shard = self.shard(key).write();
 
-		match tier {
-			Tier::Fast => {
-				if let Some(row) = shard.fast.find_mut(key, eq(key)) {
-					return Some(std::mem::replace(&mut row.1, object));
-				}
-			},
-			Tier::Slow => {
-				if let Some(row) = shard.slow.find_mut(key, eq(key)) {
-					return Some(std::mem::replace(&mut row.1, object));
-				}
-			},
+		if let Some(row) = shard.fast.find_mut(key, eq(key)) {
+			let old = std::mem::replace(&mut row.1, object);
+
+			match (old.value().tier(), new) {
+				(Tier::Slow, Tier::Fast) => shard.warm -= 1,
+				(Tier::Fast, Tier::Slow) if share > 0 => shard.warm += 1,
+				(Tier::Fast, Tier::Slow) => {
+					let row = shard.remove_from(Tier::Fast, key).expect("the row just replaced");
+					shard.put_slow(row);
+					stat!(self.moves.fetch_add(1, Ordering::Relaxed););
+				},
+				_ => {},
+			}
+
+			shard.maintain(share);
+			return Some(old);
 		}
 
-		let other = match tier {
-			Tier::Fast => Tier::Slow,
-			Tier::Slow => Tier::Fast,
-		};
+		if shard.maybe_slow(key) {
+			if let Some(row) = shard.slow.find_mut(key, eq(key)) {
+				let old = std::mem::replace(&mut row.1, object);
 
-		let old = shard.remove_from(other, key).map(|row| row.1);
+				if new == Tier::Fast {
+					let row = shard.remove_from(Tier::Slow, key).expect("the row just replaced");
+					shard.fast.insert_unique(key, row, rehash);
+					stat!(self.moves.fetch_add(1, Ordering::Relaxed););
+				}
 
-		if old.is_some() {
-			stat!(self.moves.fetch_add(1, Ordering::Relaxed););
+				return Some(old);
+			}
 		}
 
-		shard.place((key, object));
+		shard.place((key, object), share);
+		shard.maintain(share);
 
-		old
+		None
 	}
 
 	/// The migration's check-and-act (`crate::removal::SwapValue`): under the
@@ -453,14 +1144,59 @@ impl<K, V> TieredObjectMap<K, V> {
 
 		for shard in self.shards.iter() {
 			let shard = shard.0.read();
+			let slow_in_fast = shard.fast.iter().filter(|row| row.1.value().tier() != Tier::Fast).count() as u64;
 
 			audit.fast_rows += shard.fast.len() as u64;
 			audit.slow_rows += shard.slow.len() as u64;
-			audit.misplaced_in_fast += shard.fast.iter().filter(|row| row.1.value().tier() != Tier::Fast).count() as u64;
+			audit.warm_rows += shard.warm;
+			audit.misplaced_in_fast += slow_in_fast.abs_diff(shard.warm);
 			audit.misplaced_in_slow += shard.slow.iter().filter(|row| row.1.value().tier() != Tier::Slow).count() as u64;
+
+			if let Some(tags) = &shard.tags {
+				audit.untagged_slow += shard.slow.iter().filter(|row| !tags.contains(row.0)).count() as u64;
+				audit.tag_count_mismatch += (tags.len as u64).abs_diff(shard.slow.len() as u64);
+			}
 		}
 
 		audit
+	}
+
+	/// The warm-row and tag counters, read-locking each shard in turn.
+	pub fn split_stats(&self) -> SplitStats {
+		let (dram_map_bytes, slow_map_bytes) = self.table_bytes();
+
+		let mut stats = SplitStats {
+			tags: self.config.tags,
+			rewarm: self.config.rewarm,
+			warm_budget: self.warm_budget(),
+			dram_map_bytes,
+			slow_map_bytes,
+			..SplitStats::default()
+		};
+
+		let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+
+		for shard in self.shards.iter() {
+			let shard = shard.0.read();
+			let counters = &shard.counters;
+
+			stats.fast_rows += shard.fast.len() as u64;
+			stats.warm_rows += shard.warm;
+			stats.slow_rows += shard.slow.len() as u64;
+			stats.warm_hits += get(&counters.warm_hits);
+			stats.cold_hits += get(&counters.cold_hits);
+			stats.tag_skips += get(&counters.tag_skips);
+			stats.tag_false_positives += get(&counters.tag_false_positives);
+			stats.spills += get(&counters.spills);
+			stats.rewarms += get(&counters.rewarms);
+			stats.tag_rebuilds += get(&counters.tag_rebuilds);
+			stats.sweep_visits += get(&counters.sweep_visits);
+			stats.tag_bytes += shard.tags.as_ref().map_or(0, TagFilter::bytes);
+
+			stats.touched_bytes += vec_bytes(&shard.touched);
+		}
+
+		stats
 	}
 
 	/// Rows moved between the tables so far. Stats-only (`stats`): 0 without
@@ -489,6 +1225,16 @@ impl<K, V> TieredObjectMap<K, V> {
 
 			shard.fast.retain(&mut count);
 			shard.slow.retain(&mut count);
+
+			// Like the tables, the tags and bits keep their allocations.
+			shard.warm = 0;
+			shard.hand = 0;
+			shard.touched.iter().for_each(|word| word.store(0, Ordering::Relaxed));
+
+			if let Some(tags) = shard.tags.as_mut() {
+				tags.slots.iter_mut().for_each(|slot| *slot = 0);
+				tags.len = 0;
+			}
 		}
 
 		cleared
@@ -538,8 +1284,12 @@ impl<K, V> TieredObjectMap<K, V> {
 
 		self.shards.iter().fold((0, 0), |(fast, slow), shard| {
 			let shard = shard.0.read();
+			// The fast side's counter also carries the shard's tags and access
+			// bits (DRAM metadata like the fast table).
+			let own = shard.tags.as_ref().map_or(0, TagFilter::bytes) + vec_bytes(&shard.touched);
+
 			(
-				fast + crate::meta::usable(shard.fast.allocation_size(), align),
+				fast + crate::meta::usable(shard.fast.allocation_size(), align) + own,
 				slow + crate::meta::usable(shard.slow.allocation_size(), align),
 			)
 		})
@@ -553,9 +1303,13 @@ pub struct TieredRefMut<'a, K, V> {
 	key: HashedKey,
 	/// The table the row was found in.
 	table: Tier,
+	/// The value's tier when the handle was taken.
+	old: Tier,
 	/// The row's object: valid while `guard` is held and neither table
 	/// changes, which nothing but this handle's own drop can do.
 	object: NonNull<Object<K, V>>,
+	/// The shard's warm-row share when the handle was taken.
+	share: u64,
 	moves: &'a AtomicU64,
 }
 
@@ -580,12 +1334,13 @@ impl<K, V> DerefMut for TieredRefMut<'_, K, V> {
 impl<K, V> Drop for TieredRefMut<'_, K, V> {
 	fn drop(&mut self) {
 		// SAFETY: see the field's doc; the pointer is not used after this.
-		let tier = unsafe { self.object.as_ref() }.value().tier();
+		let new = unsafe { self.object.as_ref() }.value().tier();
 
-		if tier != self.table {
-			self.guard.relocate(self.key, self.table);
+		if self.guard.refile(self.key, self.table, self.old, new, self.share) {
 			stat!(self.moves.fetch_add(1, Ordering::Relaxed););
 		}
+
+		self.guard.maintain(self.share);
 	}
 }
 

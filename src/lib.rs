@@ -2620,6 +2620,20 @@ where
 		self.objects.structure_bytes()
 	}
 
+	/// DIAGNOSTIC (`tiered_object_map`): the map's warm-row and tag counters
+	/// (`SPLITSTATS`) -- see `tiered_object_map::SplitStats`.
+	#[cfg(feature = "tiered_object_map")]
+	pub fn object_map_split_stats(&self) -> crate::tiered_object_map::SplitStats {
+		self.objects.split_stats()
+	}
+
+	/// `tiered_object_map`: sets the warm-row budget -- rows of slow values the
+	/// map's DRAM tables may keep, all shards together (`u64::MAX`: no limit).
+	#[cfg(feature = "tiered_object_map")]
+	pub fn set_object_map_warm_budget(&self, rows: u64) {
+		self.objects.set_warm_budget(rows)
+	}
+
 	pub fn placement_audit(&self) -> Option<phys::PlacementAudit> {
 		let (reply, answer) = crossbeam_channel::bounded(1);
 
