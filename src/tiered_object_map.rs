@@ -163,11 +163,46 @@ pub struct SplitConfig {
 	/// swaps the value in place and moves no row. Forces `warm_rows = 0` and
 	/// `rewarm = false`; tags (if on) cover every row.
 	pub all_cxl: bool,
+	/// `SPLIT_INDEX_DRAM_PCT=<0..100>`: WHOLE-SHARD placement. That share of
+	/// the shards (the first ones) keep every row in DRAM, the rest every row
+	/// on CXL, whatever the values' tiers: the index tiers by shard, apart
+	/// from the objects, and a migration moves no row. Moved at run time
+	/// with [`TieredObjectMap::set_dram_shards`]. Forces `warm_rows = 0` and
+	/// `rewarm = false`; tags (if on) cover the CXL shards' rows.
+	pub index_dram_pct: Option<u8>,
+}
+
+/// Where a shard files its rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowHome {
+	/// By the value's tier (the split map; warm rows if budgeted).
+	Object,
+	/// Every row in the fast table (DRAM).
+	Dram,
+	/// Every row in the slow table (CXL).
+	Cxl,
 }
 
 impl SplitConfig {
 	/// Every variable unset: the original placement.
-	pub const ORIGINAL: SplitConfig = SplitConfig { tags: false, warm_rows: 0, rewarm: false, all_cxl: false };
+	pub const ORIGINAL: SplitConfig =
+		SplitConfig { tags: false, warm_rows: 0, rewarm: false, all_cxl: false, index_dram_pct: None };
+
+	/// Whether shards keep all their rows in one tier (`all_cxl`,
+	/// `index_dram_pct`) instead of filing rows by their values' tiers.
+	pub fn whole_shards(&self) -> bool {
+		self.all_cxl || self.index_dram_pct.is_some()
+	}
+
+	/// The home of shard `index` of `amount`.
+	fn home(&self, index: usize, amount: usize) -> RowHome {
+		match (self.all_cxl, self.index_dram_pct) {
+			(true, _) => RowHome::Cxl,
+			(false, Some(pct)) if index < dram_shard_count(pct, amount) => RowHome::Dram,
+			(false, Some(_)) => RowHome::Cxl,
+			(false, None) => RowHome::Object,
+		}
+	}
 
 	/// The DRAM one warm row costs, for `SPLIT_WARM_MB`: the 16-byte row and
 	/// its control byte at hashbrown's 7/8 load.
@@ -195,11 +230,17 @@ impl SplitConfig {
 
 			let rewarm = var("SPLIT_REWARM").map_or(warm_rows > 0, |v| v == "1" || v == "on");
 			let all_cxl = var("SPLIT_ALL_CXL").is_some_and(|v| v == "1" || v == "on");
-			let config = if all_cxl {
-				SplitConfig { tags, warm_rows: 0, rewarm: false, all_cxl }
-			} else {
-				SplitConfig { tags, warm_rows, rewarm, all_cxl }
-			};
+			let index_dram_pct = var("SPLIT_INDEX_DRAM_PCT").map(|v| {
+				let pct: u8 = v.parse().expect("SPLIT_INDEX_DRAM_PCT: a percentage, 0 to 100");
+				assert!(pct <= 100, "SPLIT_INDEX_DRAM_PCT: a percentage, 0 to 100");
+				pct
+			});
+			let mut config = SplitConfig { tags, warm_rows, rewarm, all_cxl, index_dram_pct };
+
+			if config.whole_shards() {
+				config.warm_rows = 0;
+				config.rewarm = false;
+			}
 
 			if config != Self::ORIGINAL {
 				eprintln!("SPLITCONFIG {config:?}");
@@ -208,6 +249,11 @@ impl SplitConfig {
 			config
 		})
 	}
+}
+
+/// How many of `amount` shards `pct` percent is, rounded to nearest.
+fn dram_shard_count(pct: u8, amount: usize) -> usize {
+	(amount * pct as usize + 50) / 100
 }
 
 /// A cuckoo filter (Fan et al., CoNEXT 2014) over one shard's slow-table keys,
@@ -377,6 +423,8 @@ struct ShardCounters {
 	rewarms: AtomicU64,
 	tag_rebuilds: AtomicU64,
 	sweep_visits: AtomicU64,
+	/// Whole-shard moves (`Shard::rehome`).
+	shard_moves: AtomicU64,
 }
 
 #[inline]
@@ -426,8 +474,8 @@ pub struct Shard<K, V> {
 	/// tables to the fast tier's metadata.
 	dram: Counted<Global>,
 	counters: ShardCounters,
-	/// `SplitConfig::all_cxl`: every row in the slow table.
-	all_cxl: bool,
+	/// Where this shard files its rows (`SplitConfig::whole_shards`).
+	home: RowHome,
 }
 
 /// The most buckets one sweep visits beyond four per row it must spill.
@@ -471,7 +519,7 @@ fn shrink_if_sparse<K, V, A: Allocator>(table: &mut HashTable<Row<K, V>, A>) {
 }
 
 impl<K, V> Shard<K, V> {
-	fn new(fast_bytes: &Arc<AtomicI64>, slow_bytes: &Arc<AtomicI64>, config: SplitConfig) -> Self {
+	fn new(fast_bytes: &Arc<AtomicI64>, slow_bytes: &Arc<AtomicI64>, config: SplitConfig, home: RowHome) -> Self {
 		let dram = Counted { inner: Global, bytes: fast_bytes.clone() };
 
 		Shard {
@@ -483,7 +531,7 @@ impl<K, V> Shard<K, V> {
 			hand: 0,
 			dram,
 			counters: ShardCounters::default(),
-			all_cxl: config.all_cxl,
+			home,
 		}
 	}
 
@@ -594,8 +642,13 @@ impl<K, V> Shard<K, V> {
 	/// any (`share > 0`), else in the slow table with its tag.
 	#[inline]
 	fn place(&mut self, row: Row<K, V>, share: u64) {
-		if self.all_cxl {
-			return self.put_slow(row);
+		match self.home {
+			RowHome::Cxl => return self.put_slow(row),
+			RowHome::Dram => {
+				self.fast.insert_unique(row.0, row, rehash);
+				return;
+			},
+			RowHome::Object => {},
 		}
 
 		match row.1.value().tier() {
@@ -667,8 +720,8 @@ impl<K, V> Shard<K, V> {
 	/// Re-files `key`'s row after its value went from tier `old` to `new`
 	/// while the row sat in the `table` table; whether the row changed tables.
 	fn refile(&mut self, key: HashedKey, table: Tier, old: Tier, new: Tier, share: u64) -> bool {
-		if self.all_cxl {
-			// The row stays in the slow table: only its value moved.
+		if self.home != RowHome::Object {
+			// The row stays in its shard's table: only its value moved.
 			return false;
 		}
 
@@ -740,6 +793,10 @@ impl<K, V> Shard<K, V> {
 	/// table's buckets, where a warm row whose access bit is set keeps its
 	/// place once. Bounded work per call; the caller holds the write lock.
 	fn maintain(&mut self, share: u64) {
+		if self.home != RowHome::Object {
+			return;
+		}
+
 		if share != 0 && share != u64::MAX {
 			self.fit_touched();
 		}
@@ -812,7 +869,7 @@ impl<K, V> Shard<K, V> {
 			return None;
 		}
 
-		let warm = table == Tier::Fast && row.1.value().tier() == Tier::Slow;
+		let warm = self.home == RowHome::Object && table == Tier::Fast && row.1.value().tier() == Tier::Slow;
 		let row = self.remove_from(table, key)?;
 
 		if warm {
@@ -820,6 +877,45 @@ impl<K, V> Shard<K, V> {
 		}
 
 		Some(row.1)
+	}
+
+	/// Moves every row to `home`'s table (a whole-shard move: one table
+	/// drained into the other under the caller's write lock), the emptied
+	/// table freed and the tags rebuilt. Whether anything moved.
+	fn rehome(&mut self, home: RowHome) -> bool {
+		debug_assert!(home != RowHome::Object && self.home != RowHome::Object);
+
+		if self.home == home {
+			return false;
+		}
+
+		match home {
+			RowHome::Dram => {
+				self.fast.reserve(self.slow.len(), rehash);
+
+				for row in self.slow.drain() {
+					self.fast.insert_unique(row.0, row, rehash);
+				}
+
+				self.slow.shrink_to(0, rehash);
+			},
+			RowHome::Cxl => {
+				self.slow.reserve(self.fast.len(), rehash);
+
+				for row in self.fast.drain() {
+					self.slow.insert_unique(row.0, row, rehash);
+				}
+
+				self.fast.shrink_to(0, rehash);
+			},
+			RowHome::Object => unreachable!("whole-shard moves only"),
+		}
+
+		self.home = home;
+		self.rebuild_tags();
+		bump(&self.counters.shard_moves);
+
+		true
 	}
 }
 
@@ -873,6 +969,10 @@ pub struct SplitStats {
 	pub tags: bool,
 	pub rewarm: bool,
 	pub warm_budget: u64,
+	/// Whole-shard placement: shards whose rows are all in DRAM, and shard
+	/// moves so far.
+	pub dram_shards: u64,
+	pub shard_moves: u64,
 	pub fast_rows: u64,
 	pub warm_rows: u64,
 	pub slow_rows: u64,
@@ -927,7 +1027,7 @@ impl<K, V> TieredObjectMap<K, V> {
 		let slow_bytes = Arc::new(AtomicI64::new(0));
 
 		let shards = (0..amount)
-			.map(|_| Padded(RwLock::new(Shard::new(&fast_bytes, &slow_bytes, config))))
+			.map(|index| Padded(RwLock::new(Shard::new(&fast_bytes, &slow_bytes, config, config.home(index, amount)))))
 			.collect::<Vec<_>>()
 			.into_boxed_slice();
 
@@ -959,10 +1059,38 @@ impl<K, V> TieredObjectMap<K, V> {
 		self.warm_budget.store(rows, Ordering::Relaxed);
 	}
 
+	/// Shards that keep every row in DRAM (whole-shard placement; 0 for the
+	/// split map).
+	pub fn dram_shards(&self) -> usize {
+		self.shards.iter().filter(|shard| shard.0.read().home == RowHome::Dram).count()
+	}
+
+	/// Whole-shard placement: the first `n` shards keep their rows in DRAM,
+	/// the rest on CXL, each shard that changes moved as a unit under its
+	/// write lock. Shards moved; 0, and nothing done, for the split map.
+	pub fn set_dram_shards(&self, n: usize) -> usize {
+		if !self.config.whole_shards() {
+			return 0;
+		}
+
+		let mut moved = 0;
+
+		for (index, shard) in self.shards.iter().enumerate() {
+			let home = if index < n { RowHome::Dram } else { RowHome::Cxl };
+			let mut shard = shard.0.write();
+
+			if shard.rehome(home) {
+				moved += 1;
+			}
+		}
+
+		moved
+	}
+
 	/// One shard's share of the warm-row budget.
 	#[inline]
 	fn warm_share(&self) -> u64 {
-		if self.config.all_cxl {
+		if self.config.whole_shards() {
 			return 0;
 		}
 
@@ -1062,7 +1190,11 @@ impl<K, V> TieredObjectMap<K, V> {
 		if let Some(row) = shard.fast.find_mut(key, eq(key)) {
 			let old = std::mem::replace(&mut row.1, object);
 
-			match (old.value().tier(), new) {
+			// A whole-shard home keeps the row where it is: `(new, new)` files
+			// nothing.
+			let change = if shard.home == RowHome::Object { (old.value().tier(), new) } else { (new, new) };
+
+			match change {
 				(Tier::Slow, Tier::Fast) => shard.warm -= 1,
 				(Tier::Fast, Tier::Slow) if share > 0 => shard.warm += 1,
 				(Tier::Fast, Tier::Slow) => {
@@ -1081,7 +1213,7 @@ impl<K, V> TieredObjectMap<K, V> {
 			if let Some(row) = shard.slow.find_mut(key, eq(key)) {
 				let old = std::mem::replace(&mut row.1, object);
 
-				if new == Tier::Fast && !shard.all_cxl {
+				if new == Tier::Fast && shard.home == RowHome::Object {
 					let row = shard.remove_from(Tier::Slow, key).expect("the row just replaced");
 					shard.fast.insert_unique(key, row, rehash);
 					stat!(self.moves.fetch_add(1, Ordering::Relaxed););
@@ -1175,12 +1307,14 @@ impl<K, V> TieredObjectMap<K, V> {
 			audit.fast_rows += shard.fast.len() as u64;
 			audit.slow_rows += shard.slow.len() as u64;
 			audit.warm_rows += shard.warm;
-			if shard.all_cxl {
-				// Every row belongs in the slow table, whatever its value's tier.
-				audit.misplaced_in_fast += shard.fast.len() as u64;
-			} else {
-				audit.misplaced_in_fast += slow_in_fast.abs_diff(shard.warm);
-				audit.misplaced_in_slow += shard.slow.iter().filter(|row| row.1.value().tier() != Tier::Slow).count() as u64;
+			match shard.home {
+				// Every row belongs in the shard's one table, whatever its value's tier.
+				RowHome::Cxl => audit.misplaced_in_fast += shard.fast.len() as u64,
+				RowHome::Dram => audit.misplaced_in_slow += shard.slow.len() as u64,
+				RowHome::Object => {
+					audit.misplaced_in_fast += slow_in_fast.abs_diff(shard.warm);
+					audit.misplaced_in_slow += shard.slow.iter().filter(|row| row.1.value().tier() != Tier::Slow).count() as u64;
+				},
 			}
 
 			if let Some(tags) = &shard.tags {
@@ -1222,6 +1356,8 @@ impl<K, V> TieredObjectMap<K, V> {
 			stats.rewarms += get(&counters.rewarms);
 			stats.tag_rebuilds += get(&counters.tag_rebuilds);
 			stats.sweep_visits += get(&counters.sweep_visits);
+			stats.shard_moves += get(&counters.shard_moves);
+			stats.dram_shards += u64::from(shard.home == RowHome::Dram);
 			stats.tag_bytes += shard.tags.as_ref().map_or(0, TagFilter::bytes);
 
 			stats.touched_bytes += vec_bytes(&shard.touched);

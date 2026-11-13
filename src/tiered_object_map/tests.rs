@@ -521,7 +521,7 @@ fn string_keyed_values_keep_their_rows_and_read_back_whole() {
 // ---------------------------------------------------------------------
 
 fn split(tags: bool, warm_rows: u64, rewarm: bool) -> SplitConfig {
-	SplitConfig { tags, warm_rows, rewarm, all_cxl: false }
+	SplitConfig { tags, warm_rows, rewarm, ..SplitConfig::ORIGINAL }
 }
 
 fn retier(map: &Map, k: HashedKey, tier: Tier) {
@@ -889,4 +889,90 @@ fn all_cxl_files_every_row_in_the_slow_table_and_moves_none() {
 		let stats = map.split_stats();
 		assert_eq!(stats.spills + stats.rewarms + stats.warm_hits, 0, "{stats:?}");
 	}
+}
+
+#[test]
+fn whole_shards_hold_their_rows_in_one_tier_and_move_as_a_unit() {
+	for tags in [false, true] {
+		let map = Map::with_config(8, SplitConfig { tags, index_dram_pct: Some(50), ..SplitConfig::ORIGINAL });
+		assert_eq!(map.dram_shards(), 4);
+
+		for i in 0..20_000 {
+			let tier = if i % 2 == 0 { Tier::Slow } else { Tier::Fast };
+			assert!(map.insert(key(i), object(key(i), tier)).is_none());
+		}
+
+		// A row's table is its shard's, whatever its value's tier.
+		let home = |map: &Map, k: HashedKey| if map.shard_index(k) < map.dram_shards() { Tier::Fast } else { Tier::Slow };
+
+		for i in 0..20_000 {
+			assert_eq!(map.table_of(&key(i)), Some(home(&map, key(i))));
+		}
+
+		let audit = assert_consistent(&map);
+		assert_eq!(audit.fast_rows + audit.slow_rows, 20_000);
+		assert!(audit.fast_rows > 0 && audit.slow_rows > 0, "{audit:?}");
+
+		// A migration swaps the value in place: no row moves.
+		for i in 0..20_000 {
+			let to = if i % 2 == 0 { Tier::Fast } else { Tier::Slow };
+			retier(&map, key(i), to);
+			assert_eq!(map.table_of(&key(i)), Some(home(&map, key(i))));
+		}
+
+		assert_consistent(&map);
+
+		// Whole shards move: all to DRAM, all to CXL, then half back.
+		for (n, moved, fast_rows) in [(8, 4, 20_000), (0, 8, 0)] {
+			assert_eq!(map.set_dram_shards(n), moved);
+
+			let audit = assert_consistent(&map);
+			assert_eq!((audit.fast_rows, audit.slow_rows), (fast_rows, 20_000 - fast_rows));
+
+			for i in 0..20_000 {
+				let want = if i % 2 == 0 { Tier::Fast } else { Tier::Slow };
+				let got = map.get_ref(&key(i)).expect("present");
+
+				assert_eq!(got.value().tier(), want);
+				assert_eq!(got.bytes()[0], key(i) as u8);
+			}
+		}
+
+		assert_eq!(map.set_dram_shards(4), 4);
+		assert_eq!(map.dram_shards(), 4);
+
+		// Overwrites, removals and new keys after the moves keep every row home.
+		for i in (0..20_000).step_by(3) {
+			assert!(map.insert(key(i), object(key(i), Tier::Slow)).is_some());
+		}
+
+		for i in (1..20_000).step_by(5) {
+			assert!(map.take_evict(&key(i)).is_some());
+		}
+
+		for i in 40_000..41_000 {
+			assert!(map.insert(key(i), object(key(i), Tier::Fast)).is_none());
+		}
+
+		for i in 20_000..30_000 {
+			assert!(map.get_ref(&key(i)).is_none());
+		}
+
+		for i in (0..20_000).filter(|i| i % 5 != 1).chain(40_000..41_000) {
+			assert_eq!(map.table_of(&key(i)), Some(home(&map, key(i))));
+		}
+
+		let audit = assert_consistent(&map);
+		assert_eq!(audit.fast_rows + audit.slow_rows, 20_000 - 4_000 + 1_000);
+		assert_eq!(audit.warm_rows, 0);
+
+		let stats = map.split_stats();
+		assert_eq!(stats.spills + stats.rewarms + stats.warm_hits + stats.warm_rows, 0, "{stats:?}");
+		assert_eq!((stats.dram_shards, stats.shard_moves), (4, 16));
+		assert_eq!(stats.tag_bytes > 0, tags);
+	}
+
+	// The split map has no whole-shard dial.
+	let map = Map::with_config(8, SplitConfig::ORIGINAL);
+	assert_eq!((map.set_dram_shards(4), map.dram_shards()), (0, 0));
 }
