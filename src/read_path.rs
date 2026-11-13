@@ -79,6 +79,11 @@ static WORD: AtomicU32 = AtomicU32::new(0);
 pub(crate) struct ReadKnobs(u32);
 
 impl ReadKnobs {
+	/// Every line of the value, in either tier, up to the cap: what a
+	/// migration consumer's lookahead fetches (`PAPER_MIG_PREFETCH`), apart
+	/// from the read path's own knobs.
+	pub(crate) const EVERYTHING: ReadKnobs = ReadKnobs(INIT | AUTO | FAST | MAX_LINES);
+
 	/// Lines to prefetch (`auto`: the cap), 0 for none.
 	#[inline]
 	pub(crate) fn lines(self) -> u32 {

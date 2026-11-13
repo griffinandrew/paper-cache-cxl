@@ -90,7 +90,7 @@ use std::{
 	ptr::NonNull,
 	sync::{
 		Arc, OnceLock, Weak,
-		atomic::{AtomicI64, AtomicU64, Ordering},
+		atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering},
 	},
 	time::Duration,
 };
@@ -132,8 +132,86 @@ unsafe impl<A: Allocator> Allocator for Counted<A> {
 	}
 }
 
-type FastTable<K, V> = HashTable<Row<K, V>, Counted<Global>>;
-type SlowTable<K, V> = HashTable<Row<K, V>, Counted<crate::Hybrid>>;
+/// Where one table's single allocation is: its base and length, written by
+/// the table's allocator ([`Hinted`]) at every (re)allocation and read with no
+/// lock by [`TieredObjectMap::prefetch_rows`]. Both 0 while the table has no
+/// allocation. A reader may see a torn or stale pair (a resize in flight); it
+/// only ever prefetches from it, and a prefetch never faults, so the worst is
+/// a wasted fetch.
+#[derive(Debug, Default)]
+pub struct TableHint {
+	base: AtomicUsize,
+	len: AtomicUsize,
+}
+
+/// hashbrown's control-group width: 16 bytes with SSE2 on x86, else 8 (the
+/// NEON and generic groups). Checked against real tables by the tests.
+const GROUP_WIDTH: usize = if cfg!(all(target_feature = "sse2", any(target_arch = "x86", target_arch = "x86_64"))) { 16 } else { 8 };
+
+impl TableHint {
+	/// The table's control bytes and bucket count, from its block as
+	/// hashbrown lays it out (0.16, `RawTableInner::new_uninitialized`):
+	/// `buckets` rows of `T`, then the control bytes at the next multiple of
+	/// `max(align T, GROUP_WIDTH)`, then `buckets + GROUP_WIDTH` control
+	/// bytes. An oversized block holds the most buckets that fit, which is
+	/// what `(len - GROUP_WIDTH) / (size T + 1)` rounded down to a power of two
+	/// gives -- and gives the exact count too, for rows of 15 bytes or more.
+	/// `None` without an allocation.
+	fn geometry<T>(&self) -> Option<(usize, usize)> {
+		let (base, len) = (self.base.load(Ordering::Relaxed), self.len.load(Ordering::Relaxed));
+		let row = core::mem::size_of::<T>();
+
+		if base == 0 || len <= GROUP_WIDTH || row == 0 {
+			return None;
+		}
+
+		let fit = (len - GROUP_WIDTH) / (row + 1);
+
+		if fit == 0 {
+			return None;
+		}
+
+		let buckets = 1usize << (usize::BITS - 1 - fit.leading_zeros());
+		let ctrl_align = core::mem::align_of::<T>().max(GROUP_WIDTH);
+
+		Some((base + (row * buckets).next_multiple_of(ctrl_align), buckets))
+	}
+}
+
+/// A table's allocator that records the table's one block in a [`TableHint`].
+#[derive(Clone)]
+pub struct Hinted<A> {
+	inner: A,
+	hint: Arc<TableHint>,
+}
+
+// SAFETY: every block comes from `inner` and goes back to it as given; the
+// hint only records addresses.
+unsafe impl<A: Allocator> Allocator for Hinted<A> {
+	fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+		let block = self.inner.allocate(layout)?;
+
+		self.hint.len.store(block.len(), Ordering::Relaxed);
+		self.hint.base.store(block.as_ptr() as *mut u8 as usize, Ordering::Relaxed);
+
+		Ok(block)
+	}
+
+	unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+		// A resize allocates the new block before it frees the old one: forget
+		// only the block being freed.
+		if self.hint.base.load(Ordering::Relaxed) == ptr.as_ptr() as usize {
+			self.hint.base.store(0, Ordering::Relaxed);
+			self.hint.len.store(0, Ordering::Relaxed);
+		}
+
+		// SAFETY: forwarded as the caller gave it.
+		unsafe { self.inner.deallocate(ptr, layout) }
+	}
+}
+
+type FastTable<K, V> = HashTable<Row<K, V>, Hinted<Counted<Global>>>;
+type SlowTable<K, V> = HashTable<Row<K, V>, Hinted<Counted<crate::Hybrid>>>;
 
 type DramVec<T> = allocator_api2::vec::Vec<T, Counted<Global>>;
 
@@ -542,12 +620,19 @@ fn shrink_if_sparse<K, V, A: Allocator>(table: &mut HashTable<Row<K, V>, A>) {
 }
 
 impl<K, V> Shard<K, V> {
-	fn new(fast_bytes: &Arc<AtomicI64>, slow_bytes: &Arc<AtomicI64>, config: SplitConfig, home: RowHome) -> Self {
+	fn new(
+		fast_bytes: &Arc<AtomicI64>,
+		slow_bytes: &Arc<AtomicI64>,
+		config: SplitConfig,
+		home: RowHome,
+		hints: &[Arc<TableHint>; 2],
+	) -> Self {
 		let dram = Counted { inner: Global, bytes: fast_bytes.clone() };
+		let slow = Counted { inner: crate::Hybrid::default(), bytes: slow_bytes.clone() };
 
 		Shard {
-			fast: HashTable::new_in(dram.clone()),
-			slow: HashTable::new_in(Counted { inner: crate::Hybrid::default(), bytes: slow_bytes.clone() }),
+			fast: HashTable::new_in(Hinted { inner: dram.clone(), hint: hints[0].clone() }),
+			slow: HashTable::new_in(Hinted { inner: slow, hint: hints[1].clone() }),
 			tags: config.tags.then(|| TagFilter::empty(dram.clone())),
 			warm: 0,
 			touched: DramVec::new_in(dram.clone()),
@@ -954,6 +1039,10 @@ struct Slot<K, V> {
 	/// only; 0 otherwise).
 	heat: AtomicU64,
 	lock: RwLock<Shard<K, V>>,
+	/// Where the fast and the slow table are ([`TableHint`]), for
+	/// [`TieredObjectMap::prefetch_rows`]: after the shard, off the lock's
+	/// line, which every access writes.
+	hints: [Arc<TableHint>; 2],
 }
 
 /// The heat thread's state (`SplitConfig::heat_ms`): its scores, which shards
@@ -1095,7 +1184,10 @@ impl<K, V> TieredObjectMap<K, V> {
 		let shards = (0..amount)
 			.map(|index| {
 				let home = config.home(index, amount);
-				Padded(Slot { heat: AtomicU64::new(0), lock: RwLock::new(Shard::new(&fast_bytes, &slow_bytes, config, home)) })
+				let hints = [Arc::new(TableHint::default()), Arc::new(TableHint::default())];
+				let shard = Shard::new(&fast_bytes, &slow_bytes, config, home, &hints);
+
+				Padded(Slot { heat: AtomicU64::new(0), lock: RwLock::new(shard), hints })
 			})
 			.collect::<Vec<_>>()
 			.into_boxed_slice();
@@ -1313,6 +1405,45 @@ impl<K, V> TieredObjectMap<K, V> {
 
 	pub fn shard_amount(&self) -> usize {
 		self.shards.len()
+	}
+
+	/// Prefetches where a lookup of `key` starts in each of its shard's two
+	/// tables: the control group it probes first, and the rows of that
+	/// group's first four buckets (a row sits in the first free bucket from
+	/// its probe start, so almost always among those). A hint for a lookup
+	/// soon to come -- the first stage of the migration consumers' lookahead
+	/// (`PAPER_MIG_PREFETCH`): a migration finds the row in one table and, in
+	/// the split map, files it in the other. Takes no lock and reads nothing
+	/// but the tables' addresses; a stale address wastes the fetch, no more.
+	pub fn prefetch_rows(&self, key: HashedKey) {
+		let slot = &self.shards[self.shard_index(key)].0;
+
+		for hint in &slot.hints {
+			let Some((ctrl, buckets)) = hint.geometry::<Row<K, V>>() else { continue };
+			let pos = key as usize & (buckets - 1);
+			let group = ctrl + pos;
+			let row = core::mem::size_of::<Row<K, V>>();
+
+			crate::read_path::prefetch_lines(group, 1 + u32::from(group % 64 + GROUP_WIDTH > 64));
+
+			// Bucket i's row is at ctrl - (i + 1) * row: rows run downward.
+			let high = ctrl - pos * row;
+			let low = high.saturating_sub(4 * row);
+
+			crate::read_path::prefetch_lines(low, ((high - 1) / 64 - low / 64 + 1) as u32);
+		}
+	}
+
+	/// Prefetches every line of `key`'s value, from its row: the second stage
+	/// of the lookahead, after [`Self::prefetch_rows`] has brought the row
+	/// near. Under the shard's read lock if it is free at once, else not at
+	/// all; counts nothing.
+	pub fn prefetch_value(&self, key: HashedKey) {
+		let Some(shard) = self.shards[self.shard_index(key)].0.lock.try_read() else { return };
+
+		if let Some((_, row)) = shard.find(key) {
+			row.1.value().prefetch(crate::read_path::ReadKnobs::EVERYTHING);
+		}
 	}
 
 	/// A read-only handle to `key`'s object, under the shard's read lock. A

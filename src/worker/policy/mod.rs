@@ -79,6 +79,7 @@
 /// still spinning when the next item arrives costs the `send` nothing.
 #[cfg(feature = "hybrid_cache_common")]
 pub mod migration_queue {
+	use std::collections::VecDeque;
 	use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 	use std::sync::{Arc, OnceLock};
 	use std::thread::JoinHandle;
@@ -92,6 +93,113 @@ pub mod migration_queue {
 	use crate::worker::policy::policy_stack::{MigrationEntry, TaggedMigration, Tier};
 	#[cfg(feature = "stats")]
 	use crate::worker::policy::policy_stack::MigrationOrigin;
+
+	/// The consumers' lookahead (`PAPER_MIG_PREFETCH=D`, 0 to 256; unset or 0
+	/// is OFF, every consumer exactly as before). Each consumer holds up to D
+	/// received migrations ahead of the one it applies, in order: as one
+	/// comes in it prefetches where the key's rows are in both tables
+	/// (`TieredObjectMap::prefetch_rows`), and when it is D/2 from its turn,
+	/// the value's lines (`prefetch_value`) -- so a migration's chain of
+	/// misses (row, item, the other table's bucket) has started before its
+	/// turn. Order is untouched: a consumer still applies its own channel's
+	/// items FIFO, and parks only with nothing held. Read once.
+	pub fn prefetch_distance() -> usize {
+		static D: OnceLock<usize> = OnceLock::new();
+
+		*D.get_or_init(|| {
+			let d = std::env::var("PAPER_MIG_PREFETCH").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0).min(256);
+
+			if d > 0 {
+				eprintln!("MIGPREFETCH distance={d}");
+			}
+
+			d
+		})
+	}
+
+	/// One consumer's lookahead window (`prefetch_distance`).
+	pub(crate) struct Lookahead {
+		distance: usize,
+		/// Received, not yet applied, oldest first; with whether the value's
+		/// prefetch has been issued.
+		ring: VecDeque<(TaggedMigration, bool)>,
+	}
+
+	impl Lookahead {
+		pub(crate) fn new(distance: usize) -> Self {
+			Lookahead { distance, ring: VecDeque::with_capacity(distance) }
+		}
+
+		/// The next migration to apply, in channel order: `receive` itself
+		/// when the lookahead is off; else the oldest held one, after topping
+		/// the window up with whatever is already queued (never waiting for
+		/// more) and prefetching ahead -- and `receive` only when nothing is
+		/// held. `None` once the channel is closed and nothing is held.
+		pub(crate) fn next<K, V>(
+			&mut self,
+			receiver: &Receiver<TaggedMigration>,
+			spin: Duration,
+			counts: &mut RecvCounts,
+			slot: &MqSlot,
+			objects: &ObjectMapRef<K, V>,
+		) -> Option<TaggedMigration> {
+			if self.distance == 0 {
+				return receive(receiver, spin, counts, slot);
+			}
+
+			while self.ring.len() < self.distance {
+				match receiver.try_recv() {
+					Ok(item) => {
+						prefetch_rows(objects, item.0);
+						self.ring.push_back((item, false));
+					},
+					Err(_) => break,
+				}
+			}
+
+			let item = match self.ring.pop_front() {
+				Some((item, _)) => item,
+				None => return receive(receiver, spin, counts, slot),
+			};
+
+			let at = (self.distance / 2).min(self.ring.len().saturating_sub(1));
+
+			if let Some((ahead, issued)) = self.ring.get_mut(at) {
+				if !*issued {
+					prefetch_value(objects, ahead.0);
+					*issued = true;
+				}
+			}
+
+			Some(item)
+		}
+
+		/// Migrations held, not yet applied.
+		pub(crate) fn held(&self) -> usize {
+			self.ring.len()
+		}
+	}
+
+	#[cfg(feature = "tiered_object_map")]
+	#[inline]
+	fn prefetch_rows<K, V>(objects: &ObjectMapRef<K, V>, key: HashedKey) {
+		objects.prefetch_rows(key);
+	}
+
+	#[cfg(feature = "tiered_object_map")]
+	#[inline]
+	fn prefetch_value<K, V>(objects: &ObjectMapRef<K, V>, key: HashedKey) {
+		objects.prefetch_value(key);
+	}
+
+	// Other object maps: the window keeps its order and prefetches nothing.
+	#[cfg(not(feature = "tiered_object_map"))]
+	#[inline]
+	fn prefetch_rows<K, V>(_objects: &ObjectMapRef<K, V>, _key: HashedKey) {}
+
+	#[cfg(not(feature = "tiered_object_map"))]
+	#[inline]
+	fn prefetch_value<K, V>(_objects: &ObjectMapRef<K, V>, _key: HashedKey) {}
 
 	/// Default consumer count.
 	///
@@ -925,6 +1033,7 @@ pub mod migration_queue {
 						let spin = Duration::from_micros(spin_us());
 						let slot = &status.migstats().mq[index % MQ_SLOTS];
 						let mut recv_counts = RecvCounts::default();
+						let mut ahead = Lookahead::new(prefetch_distance());
 
 						// The completion flush below stays inside the
 						// iteration, on an empty channel, BEFORE `_done` counts
@@ -936,7 +1045,7 @@ pub mod migration_queue {
 						// completions back by up to the window, or for as long
 						// as spins keep hitting; and (3) save nothing, since it
 						// is one flush per drained burst either way.
-						while let Some((key, tier, origin)) = receive(&receiver, spin, &mut recv_counts, slot) {
+						while let Some((key, tier, origin)) = ahead.next(&receiver, spin, &mut recv_counts, slot, &objects) {
 							// Test builds: a gate test's paused or paced consumers.
 							#[cfg(test)]
 							crate::gate::test_hooks::consumer_wait();
@@ -990,6 +1099,7 @@ pub mod migration_queue {
 							// (`Acquire`) is guaranteed to see them.
 							#[cfg(feature = "stats")]
 							if (completed_promotions | completed_demotions | reconciled_to_fast | reconciled_to_slow) != 0
+								&& ahead.held() == 0
 								&& receiver.is_empty()
 							{
 								status.record_hybrid_promotions(completed_promotions);

@@ -1066,3 +1066,114 @@ fn heat_ranking_moves_the_hottest_shards_to_dram_and_leaves_even_ones_alone() {
 	assert_eq!(map.split_stats().heat_passes, 0);
 	assert_eq!(map.dram_shards(), 4);
 }
+
+/// Each table's hint names its control bytes and bucket count: every row sits
+/// at `ctrl - (i + 1) * size` for its bucket `i`, in tables grown, shrunk and
+/// freed, both feature layouts.
+fn assert_hint_matches<A: Allocator>(hint: &TableHint, table: &HashTable<Row<u64, crate::TieredBuffer>, A>) {
+	let size = core::mem::size_of::<Row<u64, crate::TieredBuffer>>();
+
+	if table.num_buckets() <= 1 {
+		// No allocation: hashbrown's shared empty singleton (or a table freed).
+		assert_eq!(hint.geometry::<Row<u64, crate::TieredBuffer>>(), None);
+		return;
+	}
+
+	let (ctrl, buckets) = hint.geometry::<Row<u64, crate::TieredBuffer>>().expect("an allocated table has a hint");
+	assert_eq!(buckets, table.num_buckets());
+
+	for row in table.iter() {
+		let index = table.find_bucket_index(row.0, |other| other.0 == row.0).expect("present");
+		let addr = table.get_bucket(index).expect("occupied") as *const _ as usize;
+
+		assert_eq!(addr, ctrl - (index + 1) * size, "bucket {index} of {buckets}");
+	}
+}
+
+fn assert_hints(map: &Map) {
+	for slot in map.shards.iter() {
+		let shard = slot.0.lock.read();
+
+		assert_hint_matches(&slot.0.hints[0], &shard.fast);
+		assert_hint_matches(&slot.0.hints[1], &shard.slow);
+	}
+}
+
+#[test]
+fn table_hints_follow_every_table_through_growth_shrinks_and_frees() {
+	let map = Map::with_config(4, SplitConfig::ORIGINAL);
+	assert_hints(&map);
+
+	for i in 0..40_000 {
+		let tier = if i % 3 == 0 { Tier::Slow } else { Tier::Fast };
+		assert!(map.insert(key(i), object(key(i), tier)).is_none());
+	}
+
+	assert_hints(&map);
+
+	// Most rows gone: the tables shrink (`shrink_if_sparse`).
+	for i in 0..36_000 {
+		assert!(map.take_evict(&key(i)).is_some());
+	}
+
+	assert_hints(&map);
+
+	// Every row moved to the other tier, then all gone.
+	for i in 36_000..40_000 {
+		let to = if i % 3 == 0 { Tier::Fast } else { Tier::Slow };
+		retier(&map, key(i), to);
+	}
+
+	assert_hints(&map);
+
+	for i in 36_000..40_000 {
+		assert!(map.take_evict(&key(i)).is_some());
+	}
+
+	assert_hints(&map);
+
+	// Whole shards drained into one table and back.
+	let map = Map::with_config(8, SplitConfig { tags: true, index_dram_pct: Some(50), ..SplitConfig::ORIGINAL });
+
+	for i in 0..20_000 {
+		assert!(map.insert(key(i), object(key(i), Tier::Fast)).is_none());
+	}
+
+	assert_hints(&map);
+	map.set_dram_shards(8);
+	assert_hints(&map);
+	map.set_dram_shards(0);
+	assert_hints(&map);
+}
+
+#[test]
+fn prefetching_rows_and_values_changes_nothing() {
+	for config in [SplitConfig::ORIGINAL, SplitConfig { tags: true, index_dram_pct: Some(50), ..SplitConfig::ORIGINAL }] {
+		let map = Map::with_config(8, config);
+
+		// Empty tables, absent keys.
+		for i in 0..100 {
+			map.prefetch_rows(key(i));
+			map.prefetch_value(key(i));
+		}
+
+		for i in 0..10_000 {
+			let tier = if i % 2 == 0 { Tier::Slow } else { Tier::Fast };
+			assert!(map.insert(key(i), object(key(i), tier)).is_none());
+		}
+
+		let before = (map.audit(), map.split_stats());
+
+		for i in 0..20_000 {
+			map.prefetch_rows(key(i));
+			map.prefetch_value(key(i));
+		}
+
+		assert_eq!((map.audit(), map.split_stats()), before);
+
+		for i in 0..10_000 {
+			let got = map.get_ref(&key(i)).expect("present");
+			assert_eq!(got.bytes()[0], key(i) as u8);
+		}
+	}
+}
