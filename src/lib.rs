@@ -1961,6 +1961,11 @@ where
 		let policies = [policy];
 
 		let objects = new_hybrid_object_map();
+
+		// Whole-shard heat ranking (SPLIT_SHARD_HEAT_MS): the map ranks its
+		// shards on a thread of its own, apart from the policy worker.
+		#[cfg(feature = "tiered_object_map")]
+		crate::tiered_object_map::TieredObjectMap::start_heat_thread(&objects);
 		let status = Arc::new(AtomicStatus::new(max_size, &policies, policy)?);
 		let overhead_manager = Arc::new(OverheadManager::new(&status));
 

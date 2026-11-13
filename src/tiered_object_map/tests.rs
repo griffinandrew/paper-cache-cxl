@@ -976,3 +976,93 @@ fn whole_shards_hold_their_rows_in_one_tier_and_move_as_a_unit() {
 	let map = Map::with_config(8, SplitConfig::ORIGINAL);
 	assert_eq!((map.set_dram_shards(4), map.dram_shards()), (0, 0));
 }
+
+#[test]
+fn heat_ranking_moves_the_hottest_shards_to_dram_and_leaves_even_ones_alone() {
+	let in_dram = |map: &Map| (0..8).filter(|index| map.shards[*index].0.lock.read().home == RowHome::Dram).collect::<Vec<_>>();
+
+	for tags in [false, true] {
+		let map = Map::with_config(8, SplitConfig { tags, index_dram_pct: Some(50), heat_ms: Some(1_000), ..SplitConfig::ORIGINAL });
+
+		// The first half to start, as without heat.
+		assert_eq!(in_dram(&map), [0, 1, 2, 3]);
+
+		let shard_keys: Vec<Vec<HashedKey>> = (0..8).map(|index| keys_in_shard(&map, index, 500)).collect();
+
+		for (n, k) in shard_keys.iter().flatten().enumerate() {
+			let tier = if n % 2 == 0 { Tier::Slow } else { Tier::Fast };
+			assert!(map.insert(*k, object(*k, tier)).is_none());
+		}
+
+		// Even heat (500 inserts a shard): nothing moves.
+		assert_eq!(map.rank_by_heat(), 0);
+		assert_eq!(in_dram(&map), [0, 1, 2, 3]);
+
+		let read = |map: &Map, shards: &[usize], times: usize| {
+			for _ in 0..times {
+				for index in shards {
+					for k in &shard_keys[*index] {
+						assert_eq!(map.get_ref(k).expect("present").bytes()[0], *k as u8);
+					}
+				}
+			}
+		};
+
+		// Shards 4-7 hot: they trade places with 0-3.
+		read(&map, &[4, 5, 6, 7], 4);
+		assert_eq!(map.rank_by_heat(), 8);
+		assert_eq!(in_dram(&map), [4, 5, 6, 7]);
+		assert_consistent(&map);
+
+		// Even again: the scores converge and nothing moves on the way.
+		for _ in 0..6 {
+			read(&map, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+			assert_eq!(map.rank_by_heat(), 0);
+		}
+
+		// Shards 0 and 1 hot: they replace two of 4-7, and only they.
+		read(&map, &[0, 1], 4);
+		assert_eq!(map.rank_by_heat(), 4);
+
+		let now = in_dram(&map);
+		assert_eq!(now.len(), 4);
+		assert!(now.contains(&0) && now.contains(&1) && !now.contains(&2) && !now.contains(&3), "{now:?}");
+
+		// Every row in its shard's table, every value intact.
+		let audit = assert_consistent(&map);
+		assert_eq!(audit.fast_rows + audit.slow_rows, 4_000);
+
+		for (index, keys) in shard_keys.iter().enumerate() {
+			let table = if now.contains(&index) { Tier::Fast } else { Tier::Slow };
+
+			for (n, k) in keys.iter().enumerate() {
+				assert_eq!(map.table_of(k), Some(table));
+				assert_eq!(map.get_ref(k).expect("present").value().tier(), if (index * 500 + n) % 2 == 0 { Tier::Slow } else { Tier::Fast });
+			}
+		}
+
+		// Passes: 1 + 1 + 6 + 1. Accesses in DRAM at the time: half the
+		// inserts and half of the six even rounds, 14,000 of 40,000. Totals
+		// (the 1,000 a shard just above included): 0, 1 and 4-7 got 6,500, 2
+		// and 3 got 4,500 -- the first four 22,000 of 48,000, the best four
+		// 26,000, the hottest 6,500 against a mean of 6,000.
+		let stats = map.split_stats();
+		assert_eq!((stats.dram_shards, stats.shard_moves, stats.heat_passes), (4, 12, 9), "{stats:?}");
+		assert_eq!(stats.dram_access_ppm, 350_000, "{stats:?}");
+		assert_eq!((stats.first_n_access_ppm, stats.best_n_access_ppm), (458_333, 541_666), "{stats:?}");
+		assert_eq!(stats.heat_max_milli, 1_083, "{stats:?}");
+		assert_eq!(stats.spills + stats.rewarms + stats.warm_rows, 0, "{stats:?}");
+	}
+
+	// Without heat ranking nothing counts and a pass does nothing.
+	let map = Map::with_config(8, SplitConfig { tags: true, index_dram_pct: Some(50), ..SplitConfig::ORIGINAL });
+
+	for i in 0..1_000 {
+		assert!(map.insert(key(i), object(key(i), Tier::Fast)).is_none());
+	}
+
+	assert_eq!(map.rank_by_heat(), 0);
+	assert!(map.shards.iter().all(|slot| slot.0.heat.load(Ordering::Relaxed) == 0));
+	assert_eq!(map.split_stats().heat_passes, 0);
+	assert_eq!(map.dram_shards(), 4);
+}

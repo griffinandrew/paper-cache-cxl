@@ -89,14 +89,15 @@ use std::{
 	ops::{Deref, DerefMut},
 	ptr::NonNull,
 	sync::{
-		Arc, OnceLock,
+		Arc, OnceLock, Weak,
 		atomic::{AtomicI64, AtomicU64, Ordering},
 	},
+	time::Duration,
 };
 
 use allocator_api2::alloc::{AllocError, Allocator, Global, Layout};
 use hashbrown::HashTable;
-use parking_lot::{MappedRwLockReadGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use parking_lot::{MappedRwLockReadGuard, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::{CacheError, CacheSize, HashedKey, Tier, TieredValue};
 use crate::object::{Object, ObjectSize};
@@ -170,7 +171,23 @@ pub struct SplitConfig {
 	/// with [`TieredObjectMap::set_dram_shards`]. Forces `warm_rows = 0` and
 	/// `rewarm = false`; tags (if on) cover the CXL shards' rows.
 	pub index_dram_pct: Option<u8>,
+	/// `SPLIT_SHARD_HEAT_MS=<ms>` (with `index_dram_pct`): pick the DRAM
+	/// shards by heat instead of by number. Every access adds one to its
+	/// shard's counter (8 bytes a shard, on the cache line of the shard's
+	/// lock, which the access writes anyway); a thread of the map's own wakes
+	/// every `ms`, decays each shard's score by half and adds the accesses
+	/// since, and swaps a CXL shard into DRAM when its score beats the coldest
+	/// DRAM shard's by [`HEAT_MARGIN`]. It never touches the policy worker.
+	pub heat_ms: Option<u32>,
 }
+
+/// A CXL shard replaces a DRAM one only when its decayed access score is this
+/// many times the DRAM shard's: near-equal shards (a hash spreads keys evenly)
+/// never trade places on noise.
+pub const HEAT_MARGIN: f64 = 1.10;
+
+/// Below this decayed score (accesses) a shard is too idle to rank.
+const HEAT_FLOOR: f64 = 64.0;
 
 /// Where a shard files its rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,7 +203,7 @@ enum RowHome {
 impl SplitConfig {
 	/// Every variable unset: the original placement.
 	pub const ORIGINAL: SplitConfig =
-		SplitConfig { tags: false, warm_rows: 0, rewarm: false, all_cxl: false, index_dram_pct: None };
+		SplitConfig { tags: false, warm_rows: 0, rewarm: false, all_cxl: false, index_dram_pct: None, heat_ms: None };
 
 	/// Whether shards keep all their rows in one tier (`all_cxl`,
 	/// `index_dram_pct`) instead of filing rows by their values' tiers.
@@ -235,7 +252,13 @@ impl SplitConfig {
 				assert!(pct <= 100, "SPLIT_INDEX_DRAM_PCT: a percentage, 0 to 100");
 				pct
 			});
-			let mut config = SplitConfig { tags, warm_rows, rewarm, all_cxl, index_dram_pct };
+			let heat_ms = var("SPLIT_SHARD_HEAT_MS").map(|v| {
+				let ms: u32 = v.parse().expect("SPLIT_SHARD_HEAT_MS: milliseconds");
+				assert!(ms > 0, "SPLIT_SHARD_HEAT_MS: milliseconds, more than 0");
+				assert!(index_dram_pct.is_some() && !all_cxl, "SPLIT_SHARD_HEAT_MS needs SPLIT_INDEX_DRAM_PCT (and not SPLIT_ALL_CXL)");
+				ms
+			});
+			let mut config = SplitConfig { tags, warm_rows, rewarm, all_cxl, index_dram_pct, heat_ms };
 
 			if config.whole_shards() {
 				config.warm_rows = 0;
@@ -923,10 +946,40 @@ impl<K, V> Shard<K, V> {
 #[repr(align(128))]
 struct Padded<T>(T);
 
+/// A shard and its access counter, the counter first so it shares the cache
+/// line of the lock word (which every access writes anyway).
+#[repr(C)]
+struct Slot<K, V> {
+	/// Accesses since the heat thread last read it (`SplitConfig::heat_ms`
+	/// only; 0 otherwise).
+	heat: AtomicU64,
+	lock: RwLock<Shard<K, V>>,
+}
+
+/// The heat thread's state (`SplitConfig::heat_ms`): its scores, which shards
+/// it has in DRAM, and the run's totals for `SPLITSTATS`.
+#[derive(Default)]
+struct HeatState {
+	/// Per shard: accesses, halved at every pass.
+	scores: Vec<f64>,
+	/// Per shard: whether it is in DRAM (kept in step with the shards' homes).
+	dram: Vec<bool>,
+	/// How many shards belong in DRAM.
+	target: usize,
+	/// Per shard: accesses this run (a diagnostic).
+	totals: Vec<u64>,
+	/// Accesses to shards that were in DRAM at the time, and to all shards.
+	dram_accesses: u64,
+	all_accesses: u64,
+	passes: u64,
+}
+
 /// The per-tier object map. See the module doc.
 pub struct TieredObjectMap<K, V> {
-	shards: Box<[Padded<RwLock<Shard<K, V>>>]>,
+	shards: Box<[Padded<Slot<K, V>>]>,
 	shift: u32,
+	/// Heat ranking (`SplitConfig::heat_ms`).
+	heat: Mutex<HeatState>,
 
 	/// Usable bytes of every fast table, and of every slow table.
 	fast_bytes: Arc<AtomicI64>,
@@ -973,6 +1026,19 @@ pub struct SplitStats {
 	/// moves so far.
 	pub dram_shards: u64,
 	pub shard_moves: u64,
+	/// Heat ranking (`SplitConfig::heat_ms`; all 0 without it): passes of
+	/// the heat thread; per million accesses, those that found their shard in
+	/// DRAM, those the FIRST `target` shards got (the fixed placement's
+	/// share), and those the `target` hottest shards of the whole run got (the
+	/// best any whole-shard placement could have done); the hottest shard's
+	/// accesses per thousand of the mean, and the shards' coefficient of
+	/// variation per thousand.
+	pub heat_passes: u64,
+	pub dram_access_ppm: u64,
+	pub first_n_access_ppm: u64,
+	pub best_n_access_ppm: u64,
+	pub heat_max_milli: u64,
+	pub heat_cv_milli: u64,
 	pub fast_rows: u64,
 	pub warm_rows: u64,
 	pub slow_rows: u64,
@@ -1027,13 +1093,28 @@ impl<K, V> TieredObjectMap<K, V> {
 		let slow_bytes = Arc::new(AtomicI64::new(0));
 
 		let shards = (0..amount)
-			.map(|index| Padded(RwLock::new(Shard::new(&fast_bytes, &slow_bytes, config, config.home(index, amount)))))
+			.map(|index| {
+				let home = config.home(index, amount);
+				Padded(Slot { heat: AtomicU64::new(0), lock: RwLock::new(Shard::new(&fast_bytes, &slow_bytes, config, home)) })
+			})
 			.collect::<Vec<_>>()
 			.into_boxed_slice();
+
+		let heat = match config.heat_ms {
+			Some(_) => HeatState {
+				scores: vec![0.0; amount],
+				dram: (0..amount).map(|index| config.home(index, amount) == RowHome::Dram).collect(),
+				target: dram_shard_count(config.index_dram_pct.unwrap_or(0), amount),
+				totals: vec![0; amount],
+				..HeatState::default()
+			},
+			None => HeatState::default(),
+		};
 
 		TieredObjectMap {
 			shards,
 			shift: 64 - amount.trailing_zeros(),
+			heat: Mutex::new(heat),
 			fast_bytes,
 			slow_bytes,
 			moves: AtomicU64::new(0),
@@ -1062,7 +1143,7 @@ impl<K, V> TieredObjectMap<K, V> {
 	/// Shards that keep every row in DRAM (whole-shard placement; 0 for the
 	/// split map).
 	pub fn dram_shards(&self) -> usize {
-		self.shards.iter().filter(|shard| shard.0.read().home == RowHome::Dram).count()
+		self.shards.iter().filter(|shard| shard.0.lock.read().home == RowHome::Dram).count()
 	}
 
 	/// Whole-shard placement: the first `n` shards keep their rows in DRAM,
@@ -1073,18 +1154,129 @@ impl<K, V> TieredObjectMap<K, V> {
 			return 0;
 		}
 
+		// The heat thread's view moves with the shards (its lock first, as in
+		// `rank_by_heat`), and its target becomes `n`.
+		let mut heat = self.heat.lock();
 		let mut moved = 0;
 
 		for (index, shard) in self.shards.iter().enumerate() {
 			let home = if index < n { RowHome::Dram } else { RowHome::Cxl };
-			let mut shard = shard.0.write();
+			let mut shard = shard.0.lock.write();
 
 			if shard.rehome(home) {
 				moved += 1;
 			}
 		}
 
+		if self.config.heat_ms.is_some() {
+			heat.target = n.min(self.shards.len());
+			heat.dram.iter_mut().enumerate().for_each(|(index, dram)| *dram = index < n);
+		}
+
 		moved
+	}
+
+	/// One pass of the heat thread (`SplitConfig::heat_ms`; nothing
+	/// otherwise): reads and zeroes every shard's access counter, halves each
+	/// score and adds the accesses, then swaps the hottest CXL shard with the
+	/// coldest DRAM shard while the first's score beats the second's by
+	/// [`HEAT_MARGIN`] (the CXL-bound shard first, so DRAM never holds more
+	/// than its target). Shards moved.
+	///
+	/// Blocks on each moving shard's write lock: the thread holds no other
+	/// shard lock, and nobody holding a shard lock waits for the heat lock.
+	pub fn rank_by_heat(&self) -> usize {
+		if self.config.heat_ms.is_none() {
+			return 0;
+		}
+
+		let mut heat = self.heat.lock();
+		let heat = &mut *heat;
+		heat.passes += 1;
+
+		for (index, slot) in self.shards.iter().enumerate() {
+			let accesses = slot.0.heat.swap(0, Ordering::Relaxed);
+
+			heat.totals[index] += accesses;
+			heat.all_accesses += accesses;
+
+			if heat.dram[index] {
+				heat.dram_accesses += accesses;
+			}
+
+			heat.scores[index] = heat.scores[index] * 0.5 + accesses as f64;
+		}
+
+		let scores = &heat.scores;
+		let mut order: Vec<usize> = (0..self.shards.len()).collect();
+		order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
+
+		// Hottest first among the CXL shards; coldest first among the DRAM ones.
+		let mut incoming = order.iter().copied().filter(|index| !heat.dram[*index]).collect::<Vec<_>>().into_iter();
+		let mut outgoing = order.iter().rev().copied().filter(|index| heat.dram[*index]).collect::<Vec<_>>().into_iter();
+		let mut moved = 0;
+		let mut in_dram = heat.dram.iter().filter(|dram| **dram).count();
+
+		let mut rehome = |index: usize, home: RowHome, dram: &mut Vec<bool>| {
+			if self.shards[index].0.lock.write().rehome(home) {
+				moved += 1;
+			}
+
+			dram[index] = home == RowHome::Dram;
+		};
+
+		// Under the target (only after `set_dram_shards` raised it): fill.
+		while in_dram < heat.target {
+			let Some(hot) = incoming.next() else { break };
+			rehome(hot, RowHome::Dram, &mut heat.dram);
+			in_dram += 1;
+		}
+
+		// Over it: empty, coldest first.
+		while in_dram > heat.target {
+			let Some(cold) = outgoing.next() else { break };
+			rehome(cold, RowHome::Cxl, &mut heat.dram);
+			in_dram -= 1;
+		}
+
+		// At it: trade while the hottest CXL shard clearly beats the coldest DRAM one.
+		while let (Some(hot), Some(cold)) = (incoming.next(), outgoing.next()) {
+			if heat.scores[hot] < HEAT_FLOOR || heat.scores[hot] <= heat.scores[cold] * HEAT_MARGIN {
+				break;
+			}
+
+			rehome(cold, RowHome::Cxl, &mut heat.dram);
+			rehome(hot, RowHome::Dram, &mut heat.dram);
+		}
+
+		moved
+	}
+
+	/// Starts the map's heat thread (`SplitConfig::heat_ms`; nothing
+	/// otherwise): a pass of [`TieredObjectMap::rank_by_heat`] every `ms`,
+	/// on a thread of its own named `index-heat`, until the map is dropped.
+	pub fn start_heat_thread(map: &Arc<Self>)
+	where
+		Self: Send + Sync + 'static,
+	{
+		let Some(ms) = map.config.heat_ms else { return };
+		let weak: Weak<Self> = Arc::downgrade(map);
+
+		std::thread::Builder::new()
+			.name("index-heat".into())
+			.spawn(move || {
+				loop {
+					std::thread::sleep(Duration::from_millis(u64::from(ms)));
+
+					match weak.upgrade() {
+						Some(map) => {
+							map.rank_by_heat();
+						},
+						None => return,
+					}
+				}
+			})
+			.expect("spawn the index-heat thread");
 	}
 
 	/// One shard's share of the warm-row budget.
@@ -1109,7 +1301,14 @@ impl<K, V> TieredObjectMap<K, V> {
 
 	#[inline]
 	fn shard(&self, key: HashedKey) -> &RwLock<Shard<K, V>> {
-		&self.shards[self.shard_index(key)].0
+		let slot = &self.shards[self.shard_index(key)].0;
+
+		// Every access counts toward its shard's heat (heat ranking only).
+		if self.config.heat_ms.is_some() {
+			slot.heat.fetch_add(1, Ordering::Relaxed);
+		}
+
+		&slot.lock
 	}
 
 	pub fn shard_amount(&self) -> usize {
@@ -1266,7 +1465,7 @@ impl<K, V> TieredObjectMap<K, V> {
 	/// eviction fallback's victim, as DashMap's `iter().next()` names one.
 	pub fn first_key(&self) -> Option<HashedKey> {
 		for shard in self.shards.iter() {
-			let shard = shard.0.read();
+			let shard = shard.0.lock.read();
 
 			if let Some(row) = shard.fast.iter().next().or_else(|| shard.slow.iter().next()) {
 				return Some(row.0);
@@ -1279,7 +1478,7 @@ impl<K, V> TieredObjectMap<K, V> {
 	/// Rows in both tables, read-locking each shard in turn (DashMap's `len`).
 	pub fn len(&self) -> usize {
 		self.shards.iter().map(|shard| {
-			let shard = shard.0.read();
+			let shard = shard.0.lock.read();
 			shard.fast.len() + shard.slow.len()
 		}).sum()
 	}
@@ -1291,7 +1490,7 @@ impl<K, V> TieredObjectMap<K, V> {
 	/// Rows per table, `(fast, slow)`.
 	pub fn tier_lens(&self) -> (usize, usize) {
 		self.shards.iter().fold((0, 0), |(fast, slow), shard| {
-			let shard = shard.0.read();
+			let shard = shard.0.lock.read();
 			(fast + shard.fast.len(), slow + shard.slow.len())
 		})
 	}
@@ -1301,7 +1500,7 @@ impl<K, V> TieredObjectMap<K, V> {
 		let mut audit = MapAudit::default();
 
 		for shard in self.shards.iter() {
-			let shard = shard.0.read();
+			let shard = shard.0.lock.read();
 			let slow_in_fast = shard.fast.iter().filter(|row| row.1.value().tier() != Tier::Fast).count() as u64;
 
 			audit.fast_rows += shard.fast.len() as u64;
@@ -1342,7 +1541,7 @@ impl<K, V> TieredObjectMap<K, V> {
 		let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
 
 		for shard in self.shards.iter() {
-			let shard = shard.0.read();
+			let shard = shard.0.lock.read();
 			let counters = &shard.counters;
 
 			stats.fast_rows += shard.fast.len() as u64;
@@ -1363,7 +1562,38 @@ impl<K, V> TieredObjectMap<K, V> {
 			stats.touched_bytes += vec_bytes(&shard.touched);
 		}
 
+		if self.config.heat_ms.is_some() {
+			self.fill_heat_stats(&mut stats);
+		}
+
 		stats
+	}
+
+	/// The heat fields of [`SplitStats`]: the heat thread's totals plus the
+	/// accesses counted since its last pass.
+	fn fill_heat_stats(&self, stats: &mut SplitStats) {
+		let heat = self.heat.lock();
+		let totals: Vec<u64> = heat.totals.iter().zip(self.shards.iter()).map(|(total, slot)| total + slot.0.heat.load(Ordering::Relaxed)).collect();
+		let all: u64 = totals.iter().sum();
+
+		stats.heat_passes = heat.passes;
+
+		if all == 0 {
+			return;
+		}
+
+		let ppm = |part: u64, whole: u64| if whole == 0 { 0 } else { (part as u128 * 1_000_000 / whole as u128) as u64 };
+		let mut sorted = totals.clone();
+		sorted.sort_unstable_by(|a, b| b.cmp(a));
+
+		let mean = all as f64 / totals.len() as f64;
+		let variance = totals.iter().map(|total| (*total as f64 - mean).powi(2)).sum::<f64>() / totals.len() as f64;
+
+		stats.dram_access_ppm = ppm(heat.dram_accesses, heat.all_accesses);
+		stats.first_n_access_ppm = ppm(totals[..heat.target].iter().sum(), all);
+		stats.best_n_access_ppm = ppm(sorted[..heat.target].iter().sum(), all);
+		stats.heat_max_milli = (sorted[0] as f64 / mean * 1000.0) as u64;
+		stats.heat_cv_milli = (variance.sqrt() / mean * 1000.0) as u64;
 	}
 
 	/// Rows moved between the tables so far. Stats-only (`stats`): 0 without
@@ -1381,7 +1611,7 @@ impl<K, V> TieredObjectMap<K, V> {
 		let mut cleared = Cleared::default();
 
 		for shard in self.shards.iter() {
-			let mut shard = shard.0.write();
+			let mut shard = shard.0.lock.write();
 
 			let mut count = |row: &mut Row<K, V>| {
 				cleared.objects += 1;
@@ -1410,7 +1640,7 @@ impl<K, V> TieredObjectMap<K, V> {
 	/// `f(key, tier, charge)` for every object, under each shard's read lock.
 	pub fn for_each_value(&self, mut f: impl FnMut(HashedKey, Tier, ObjectSize)) {
 		for shard in self.shards.iter() {
-			let shard = shard.0.read();
+			let shard = shard.0.lock.read();
 
 			for row in shard.fast.iter().chain(shard.slow.iter()) {
 				f(row.0, row.1.value().tier(), crate::object::overhead::resident_item_bytes(&row.1));
@@ -1429,7 +1659,7 @@ impl<K, V> TieredObjectMap<K, V> {
 
 	/// The shard array's own allocation (DRAM).
 	pub fn shard_array_bytes(&self) -> u64 {
-		crate::meta::usable(core::mem::size_of_val(&*self.shards), core::mem::align_of::<Padded<RwLock<Shard<K, V>>>>())
+		crate::meta::usable(core::mem::size_of_val(&*self.shards), core::mem::align_of::<Padded<Slot<K, V>>>())
 	}
 
 	/// The map's own bytes by node: the shard array and the fast tables in
@@ -1450,7 +1680,7 @@ impl<K, V> TieredObjectMap<K, V> {
 		let align = core::mem::align_of::<Row<K, V>>().max(16);
 
 		self.shards.iter().fold((0, 0), |(fast, slow), shard| {
-			let shard = shard.0.read();
+			let shard = shard.0.lock.read();
 			// The fast side's counter also carries the shard's tags and access
 			// bits (DRAM metadata like the fast table).
 			let own = shard.tags.as_ref().map_or(0, TagFilter::bytes) + vec_bytes(&shard.touched);
