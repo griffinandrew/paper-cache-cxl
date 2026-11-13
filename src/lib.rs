@@ -136,6 +136,7 @@ pub use crate::value::{BufferDRAM, BufferPMEM};
 mod object;
 mod policy;
 mod status;
+mod flat_gate;
 
 /// M, the bytes the cache's own DRAM metadata structures hold -- the object
 /// map's, the policy stack's and the value headers' -- counted from the
@@ -487,6 +488,24 @@ pub struct PaperCache<K, V, S = RandomState> {
 	overhead_manager: OverheadManagerRef,
 
 	hasher: S,
+}
+
+impl<K, V, S> PaperCache<K, V, S> {
+	/// Turns the flat byte gate (`crate::flat_gate`) on or off at run time:
+	/// on, a flat `set` waits until its bytes fit under the maximum size; off
+	/// (the default unless `PAPER_FLAT_GATE=1`) it never waits, and turning it
+	/// off releases every waiter. A tiered `set` is held by its own gate
+	/// (`crate::gate`) and never by this one.
+	pub fn set_flat_gate(&self, on: bool) {
+		self.status.flat_gate().set_on(on);
+	}
+
+	/// The flat byte gate's counters as one line: `FLATGATE on=.. waits=..
+	/// wait_ns_total=.. wait_ns_max=.. stalls=.. used_max=..`, or `FLATGATE
+	/// off` if it was never on.
+	pub fn flat_gate_stats(&self) -> String {
+		self.status.flat_gate().line()
+	}
 }
 
 impl<K, V, S> Drop for PaperCache<K, V, S> {
@@ -1502,6 +1521,10 @@ where
 		// (`WorkerEvent::Set`).
 		let built = object.value().tier();
 
+		// The flat byte gate (`crate::flat_gate`, `PAPER_FLAT_GATE`): waits
+		// until this set's bytes fit under the maximum size. Off, one load.
+		self.status.flat_gate().admit(u64::from(base_size), self.status.max_size(), || self.status.used_size(&self.status.policy()));
+
 		self.status.incr_sets();
 
 		let key_heap = object.key_heap_bytes();
@@ -1532,6 +1555,7 @@ where
 		};
 
 		self.status.update_base_used_size(base_size_delta);
+		self.status.flat_gate().note_used(|| self.status.used_size(&self.status.policy()));
 		self.broadcast(WorkerEvent::Set(
 			hashed_key,
 			base_size,
@@ -1651,6 +1675,9 @@ where
 	status.update_base_used_size(-(base_size as i64));
 	status.decr_num_objects();
 	status.update_key_heap_bytes(-(object.key_heap_bytes() as i64));
+
+	// Room freed: a flat set waiting at the byte gate may now fit.
+	status.flat_gate().freed(|| status.used_size(&status.policy()), status.max_size());
 
 	match !object.is_expired() {
 		true => Ok((hashed_key, object, base_size)),

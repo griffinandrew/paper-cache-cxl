@@ -114,6 +114,9 @@ pub struct AtomicStatus {
 	/// with the request counters the clients write.
 	migstats: Box<crate::worker::MigStats>,
 
+	/// The flat byte gate (`crate::flat_gate`).
+	flat_gate: crate::flat_gate::FlatGate,
+
 	total_hits: AtomicU64,
 	total_gets: AtomicU64,
 	total_sets: AtomicU64,
@@ -451,6 +454,7 @@ impl AtomicStatus {
 			eviction_watermarks: crate::worker::Watermarks::from_env(),
 
 			migstats: Box::default(),
+			flat_gate: crate::flat_gate::FlatGate::from_env(),
 
 			total_hits: AtomicU64::default(),
 			total_gets: AtomicU64::default(),
@@ -711,6 +715,11 @@ impl AtomicStatus {
 	}
 
 	/// This cache's migration and eviction statistics (`MIGSTATS`).
+	/// The flat byte gate (`crate::flat_gate`).
+	pub(crate) fn flat_gate(&self) -> &crate::flat_gate::FlatGate {
+		&self.flat_gate
+	}
+
 	pub(crate) fn migstats(&self) -> &crate::worker::MigStats {
 		&self.migstats
 	}
