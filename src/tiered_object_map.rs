@@ -158,11 +158,16 @@ pub struct SplitConfig {
 	/// row in the slow table moves it back to the fast table, if the shard's
 	/// write lock is free.
 	pub rewarm: bool,
+	/// `SPLIT_ALL_CXL=1`: every row in the slow table, whatever its value's
+	/// tier -- the whole index on CXL, the fast tables empty. A migration then
+	/// swaps the value in place and moves no row. Forces `warm_rows = 0` and
+	/// `rewarm = false`; tags (if on) cover every row.
+	pub all_cxl: bool,
 }
 
 impl SplitConfig {
 	/// Every variable unset: the original placement.
-	pub const ORIGINAL: SplitConfig = SplitConfig { tags: false, warm_rows: 0, rewarm: false };
+	pub const ORIGINAL: SplitConfig = SplitConfig { tags: false, warm_rows: 0, rewarm: false, all_cxl: false };
 
 	/// The DRAM one warm row costs, for `SPLIT_WARM_MB`: the 16-byte row and
 	/// its control byte at hashbrown's 7/8 load.
@@ -189,7 +194,12 @@ impl SplitConfig {
 			};
 
 			let rewarm = var("SPLIT_REWARM").map_or(warm_rows > 0, |v| v == "1" || v == "on");
-			let config = SplitConfig { tags, warm_rows, rewarm };
+			let all_cxl = var("SPLIT_ALL_CXL").is_some_and(|v| v == "1" || v == "on");
+			let config = if all_cxl {
+				SplitConfig { tags, warm_rows: 0, rewarm: false, all_cxl }
+			} else {
+				SplitConfig { tags, warm_rows, rewarm, all_cxl }
+			};
 
 			if config != Self::ORIGINAL {
 				eprintln!("SPLITCONFIG {config:?}");
@@ -416,6 +426,8 @@ pub struct Shard<K, V> {
 	/// tables to the fast tier's metadata.
 	dram: Counted<Global>,
 	counters: ShardCounters,
+	/// `SplitConfig::all_cxl`: every row in the slow table.
+	all_cxl: bool,
 }
 
 /// The most buckets one sweep visits beyond four per row it must spill.
@@ -471,6 +483,7 @@ impl<K, V> Shard<K, V> {
 			hand: 0,
 			dram,
 			counters: ShardCounters::default(),
+			all_cxl: config.all_cxl,
 		}
 	}
 
@@ -581,6 +594,10 @@ impl<K, V> Shard<K, V> {
 	/// any (`share > 0`), else in the slow table with its tag.
 	#[inline]
 	fn place(&mut self, row: Row<K, V>, share: u64) {
+		if self.all_cxl {
+			return self.put_slow(row);
+		}
+
 		match row.1.value().tier() {
 			Tier::Fast => {
 				self.fast.insert_unique(row.0, row, rehash);
@@ -650,6 +667,11 @@ impl<K, V> Shard<K, V> {
 	/// Re-files `key`'s row after its value went from tier `old` to `new`
 	/// while the row sat in the `table` table; whether the row changed tables.
 	fn refile(&mut self, key: HashedKey, table: Tier, old: Tier, new: Tier, share: u64) -> bool {
+		if self.all_cxl {
+			// The row stays in the slow table: only its value moved.
+			return false;
+		}
+
 		match (table, old, new) {
 			(_, before, after) if before == after => false,
 			(Tier::Fast, Tier::Fast, Tier::Slow) if share > 0 => {
@@ -940,6 +962,10 @@ impl<K, V> TieredObjectMap<K, V> {
 	/// One shard's share of the warm-row budget.
 	#[inline]
 	fn warm_share(&self) -> u64 {
+		if self.config.all_cxl {
+			return 0;
+		}
+
 		match self.warm_budget.load(Ordering::Relaxed) {
 			u64::MAX => u64::MAX,
 			budget => budget.div_ceil(self.shards.len() as u64),
@@ -1055,7 +1081,7 @@ impl<K, V> TieredObjectMap<K, V> {
 			if let Some(row) = shard.slow.find_mut(key, eq(key)) {
 				let old = std::mem::replace(&mut row.1, object);
 
-				if new == Tier::Fast {
+				if new == Tier::Fast && !shard.all_cxl {
 					let row = shard.remove_from(Tier::Slow, key).expect("the row just replaced");
 					shard.fast.insert_unique(key, row, rehash);
 					stat!(self.moves.fetch_add(1, Ordering::Relaxed););
@@ -1149,8 +1175,13 @@ impl<K, V> TieredObjectMap<K, V> {
 			audit.fast_rows += shard.fast.len() as u64;
 			audit.slow_rows += shard.slow.len() as u64;
 			audit.warm_rows += shard.warm;
-			audit.misplaced_in_fast += slow_in_fast.abs_diff(shard.warm);
-			audit.misplaced_in_slow += shard.slow.iter().filter(|row| row.1.value().tier() != Tier::Slow).count() as u64;
+			if shard.all_cxl {
+				// Every row belongs in the slow table, whatever its value's tier.
+				audit.misplaced_in_fast += shard.fast.len() as u64;
+			} else {
+				audit.misplaced_in_fast += slow_in_fast.abs_diff(shard.warm);
+				audit.misplaced_in_slow += shard.slow.iter().filter(|row| row.1.value().tier() != Tier::Slow).count() as u64;
+			}
 
 			if let Some(tags) = &shard.tags {
 				audit.untagged_slow += shard.slow.iter().filter(|row| !tags.contains(row.0)).count() as u64;

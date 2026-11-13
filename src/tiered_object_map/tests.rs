@@ -521,7 +521,7 @@ fn string_keyed_values_keep_their_rows_and_read_back_whole() {
 // ---------------------------------------------------------------------
 
 fn split(tags: bool, warm_rows: u64, rewarm: bool) -> SplitConfig {
-	SplitConfig { tags, warm_rows, rewarm }
+	SplitConfig { tags, warm_rows, rewarm, all_cxl: false }
 }
 
 fn retier(map: &Map, k: HashedKey, tier: Tier) {
@@ -827,4 +827,66 @@ fn warm_rows_and_tags_stay_consistent_under_concurrent_reads_moves_and_removals(
 	let audit = assert_consistent(&map);
 	assert!(audit.warm_rows <= 400 + 4 * (100 / 8 + 16), "{audit:?}");
 	assert_eq!(map.len() as u64, audit.fast_rows + audit.slow_rows);
+}
+
+#[test]
+fn all_cxl_files_every_row_in_the_slow_table_and_moves_none() {
+	for tags in [false, true] {
+		let map = Map::with_config(8, SplitConfig { tags, all_cxl: true, ..SplitConfig::ORIGINAL });
+
+		for i in 0..20_000 {
+			let tier = if i % 2 == 0 { Tier::Slow } else { Tier::Fast };
+			assert!(map.insert(key(i), object(key(i), tier)).is_none());
+		}
+
+		let audit = assert_consistent(&map);
+		assert_eq!((audit.fast_rows, audit.slow_rows, audit.warm_rows), (0, 20_000, 0));
+
+		// The fast tables hold nothing: the DRAM counter is the tags alone.
+		let stats = map.split_stats();
+		assert_eq!(map.table_bytes().0, stats.tag_bytes + stats.touched_bytes, "{stats:?}");
+		assert_eq!(stats.tag_bytes > 0, tags);
+
+		for i in 0..20_000 {
+			let want = if i % 2 == 0 { Tier::Slow } else { Tier::Fast };
+			let got = map.get_ref(&key(i)).expect("present");
+
+			assert_eq!(got.value().tier(), want);
+			assert_eq!(got.bytes()[0], key(i) as u8);
+		}
+
+		for i in 20_000..40_000 {
+			assert!(map.get_ref(&key(i)).is_none());
+		}
+
+		// Migrations, overwrites and removals leave every row in the slow table.
+		for i in 0..20_000 {
+			let to = if i % 2 == 0 { Tier::Fast } else { Tier::Slow };
+			retier(&map, key(i), to);
+			assert_eq!(map.table_of(&key(i)), Some(Tier::Slow));
+			assert_eq!(map.get_ref(&key(i)).expect("present").value().tier(), to);
+		}
+
+		for i in (0..20_000).step_by(3) {
+			assert!(map.insert(key(i), object(key(i), Tier::Fast)).is_some());
+		}
+
+		for i in (1..20_000).step_by(5) {
+			assert!(map.take_evict(&key(i)).is_some());
+		}
+
+		// A warm budget is ignored: the index stays on CXL.
+		map.set_warm_budget(u64::MAX);
+
+		for i in 40_000..41_000 {
+			assert!(map.insert(key(i), object(key(i), Tier::Slow)).is_none());
+		}
+
+		let audit = assert_consistent(&map);
+		assert_eq!((audit.fast_rows, audit.warm_rows), (0, 0));
+		assert_eq!(map.len(), 20_000 - 4_000 + 1_000);
+
+		let stats = map.split_stats();
+		assert_eq!(stats.spills + stats.rewarms + stats.warm_hits, 0, "{stats:?}");
+	}
 }
