@@ -1177,3 +1177,44 @@ fn prefetching_rows_and_values_changes_nothing() {
 		}
 	}
 }
+
+/// The slow-table prefetch before every lookup (`prefetch_slow`) is a hint:
+/// the same inserts, moves, removals and reads give the same rows, tags,
+/// counters and values with it as without, tags on or off.
+#[test]
+fn prefetching_the_slow_table_before_every_lookup_changes_nothing() {
+	for tags in [false, true] {
+		let run = |prefetch: bool| {
+			let mut map = Map::with_config(8, split(tags, 0, false));
+			map.prefetch_slow = prefetch;
+
+			for i in 0..10_000 {
+				let tier = if i % 2 == 0 { Tier::Slow } else { Tier::Fast };
+				assert!(map.insert(key(i), object(key(i), tier)).is_none());
+			}
+
+			for i in (0..10_000).filter(|i| i % 3 == 0) {
+				let to = if i % 2 == 0 { Tier::Fast } else { Tier::Slow };
+				retier(&map, key(i), to);
+			}
+
+			for i in (0..10_000).step_by(7) {
+				assert!(map.take_evict(&key(i)).is_some());
+			}
+
+			for i in 0..12_000 {
+				if let Some(got) = map.get_ref(&key(i)) {
+					assert_eq!(got.bytes()[0], key(i) as u8);
+				}
+			}
+
+			(assert_consistent(&map), map.split_stats())
+		};
+
+		assert_eq!(run(false), run(true));
+	}
+
+	// Whole shards keep every row in one table: nothing to prefetch ahead of.
+	let map = Map::with_config(8, SplitConfig { tags: true, index_dram_pct: Some(50), ..SplitConfig::ORIGINAL });
+	assert!(!map.prefetch_slow);
+}

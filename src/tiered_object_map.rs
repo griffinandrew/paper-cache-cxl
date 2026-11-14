@@ -352,6 +352,41 @@ impl SplitConfig {
 	}
 }
 
+/// Prefetches where a lookup of `key` starts in the table `hint` names: the
+/// control group it probes first (both lines if it straddles two) and the rows
+/// of that group's first four buckets. No lock; a stale hint wastes the fetch.
+#[inline]
+fn prefetch_table<T>(hint: &TableHint, key: HashedKey) {
+	let Some((ctrl, buckets)) = hint.geometry::<T>() else { return };
+	let pos = key as usize & (buckets - 1);
+	let group = ctrl + pos;
+	let row = core::mem::size_of::<T>();
+
+	crate::read_path::prefetch_lines(group, 1 + u32::from(group % 64 + GROUP_WIDTH > 64));
+
+	// Bucket i's row is at ctrl - (i + 1) * row: rows run downward.
+	let high = ctrl - pos * row;
+	let low = high.saturating_sub(4 * row);
+
+	crate::read_path::prefetch_lines(low, ((high - 1) / 64 - low / 64 + 1) as u32);
+}
+
+/// `SPLIT_PREFETCH_SLOW=1` (`TieredObjectMap::prefetch_slow`), read once;
+/// prints `SPLITPREFETCH slow=1` when on.
+fn prefetch_slow_env() -> bool {
+	static ON: OnceLock<bool> = OnceLock::new();
+
+	*ON.get_or_init(|| {
+		let on = std::env::var("SPLIT_PREFETCH_SLOW").is_ok_and(|v| v.trim() == "1");
+
+		if on {
+			eprintln!("SPLITPREFETCH slow=1");
+		}
+
+		on
+	})
+}
+
 /// How many of `amount` shards `pct` percent is, rounded to nearest.
 fn dram_shard_count(pct: u8, amount: usize) -> usize {
 	(amount * pct as usize + 50) / 100
@@ -1069,6 +1104,14 @@ pub struct TieredObjectMap<K, V> {
 	shift: u32,
 	/// Heat ranking (`SplitConfig::heat_ms`).
 	heat: Mutex<HeatState>,
+	/// `SPLIT_PREFETCH_SLOW=1` (split placement only): every lookup first
+	/// prefetches where its key would be in the shard's SLOW table, before it
+	/// takes the shard's lock -- so a key the fast table does not hold (a slow
+	/// object, a miss) finds that line on its way. Ported from the pf2/pf3
+	/// prototype (cache_pf3 3de3035: slow hits -105..-330 ns, misses -100..-200,
+	/// fast hits inside the ~40 ns noise). Off for whole shards, whose rows
+	/// are in one table.
+	prefetch_slow: bool,
 
 	/// Usable bytes of every fast table, and of every slow table.
 	fast_bytes: Arc<AtomicI64>,
@@ -1207,6 +1250,7 @@ impl<K, V> TieredObjectMap<K, V> {
 			shards,
 			shift: 64 - amount.trailing_zeros(),
 			heat: Mutex::new(heat),
+			prefetch_slow: prefetch_slow_env() && !config.whole_shards(),
 			fast_bytes,
 			slow_bytes,
 			moves: AtomicU64::new(0),
@@ -1400,6 +1444,11 @@ impl<K, V> TieredObjectMap<K, V> {
 			slot.heat.fetch_add(1, Ordering::Relaxed);
 		}
 
+		// The slow table's line, started before the lock and the fast probe.
+		if self.prefetch_slow {
+			prefetch_table::<Row<K, V>>(&slot.hints[1], key);
+		}
+
 		&slot.lock
 	}
 
@@ -1419,18 +1468,7 @@ impl<K, V> TieredObjectMap<K, V> {
 		let slot = &self.shards[self.shard_index(key)].0;
 
 		for hint in &slot.hints {
-			let Some((ctrl, buckets)) = hint.geometry::<Row<K, V>>() else { continue };
-			let pos = key as usize & (buckets - 1);
-			let group = ctrl + pos;
-			let row = core::mem::size_of::<Row<K, V>>();
-
-			crate::read_path::prefetch_lines(group, 1 + u32::from(group % 64 + GROUP_WIDTH > 64));
-
-			// Bucket i's row is at ctrl - (i + 1) * row: rows run downward.
-			let high = ctrl - pos * row;
-			let low = high.saturating_sub(4 * row);
-
-			crate::read_path::prefetch_lines(low, ((high - 1) / 64 - low / 64 + 1) as u32);
+			prefetch_table::<Row<K, V>>(hint, key);
 		}
 	}
 
