@@ -89,6 +89,18 @@
 //! trades value room in the fast tier for rows. [`TieredObjectMap::split_stats`]
 //! counts warm hits, cold hits, tag skips and false positives, spills and
 //! rewarms (`SPLITSTATS` in the benchmark's report).
+//!
+//! # Buckets (`SPLIT_BUCKETS=1`, off by default)
+//!
+//! [`SplitConfig::buckets`] replaces each shard's two tables with ONE bucket
+//! table across both tiers ([`buckets`]): every bucket a DRAM head (tags and a
+//! location for every entry, the fast objects' slots) and a CXL tail (the slow
+//! objects' slots). A lookup reads the head; a tail slot only when its tag
+//! matches; a miss reads no CXL at all. A migration moves the slot between the
+//! head and the tail of the same bucket. Here the "fast table" of `table_of`,
+//! `tier_lens` and the audit is the heads and the "slow table" the tails; the
+//! heads go on the fast (DRAM) byte counter, the tails on the slow one. It
+//! turns every other `SPLIT_*` placement rule off.
 
 use std::{
 	ops::{Deref, DerefMut},
@@ -109,6 +121,28 @@ use crate::object::{Object, ObjectSize};
 use crate::status::Cleared;
 
 type Row<K, V> = (HashedKey, Object<K, V>);
+
+pub mod buckets;
+
+use buckets::{BucketTable, Placed};
+
+impl<K, V> Placed for Object<K, V> {
+	/// The handle's tier bit: no item read.
+	#[inline]
+	fn is_fast(&self) -> bool {
+		self.value().tier() == Tier::Fast
+	}
+}
+
+/// A shard's bucket table (`SplitConfig::buckets`): heads on the fast
+/// tables' allocator (DRAM, counted fast), tails on the slow tables' (the slow
+/// pool, counted slow).
+type Buckets<K, V> = BucketTable<Object<K, V>, Hinted<Counted<Global>>, Hinted<SlowAlloc>>;
+
+#[inline]
+fn tier_of(fast: bool) -> Tier {
+	if fast { Tier::Fast } else { Tier::Slow }
+}
 
 /// An allocator that charges every allocation's usable size to a shared
 /// counter and takes it off at the free, delegating the memory to `A`. The
@@ -413,6 +447,9 @@ pub struct SplitConfig {
 	/// on CXL ([`SlowAlloc`]): a slow-table probe reads CXL only for a bucket
 	/// whose tag matches. Charged as DRAM metadata (~1-2 bytes a slow row).
 	pub ctrl_dram: bool,
+	/// `SPLIT_BUCKETS=1`: one bucket table per shard across both tiers
+	/// ([`buckets`]) instead of the two tables. Forces every other rule off.
+	pub buckets: bool,
 }
 
 /// A CXL shard replaces a DRAM one only when its decayed access score is this
@@ -437,7 +474,10 @@ enum RowHome {
 impl SplitConfig {
 	/// Every variable unset: the original placement.
 	pub const ORIGINAL: SplitConfig =
-		SplitConfig { tags: false, warm_rows: 0, rewarm: false, all_cxl: false, index_dram_pct: None, heat_ms: None, ctrl_dram: false };
+		SplitConfig { tags: false, warm_rows: 0, rewarm: false, all_cxl: false, index_dram_pct: None, heat_ms: None, ctrl_dram: false, buckets: false };
+
+	/// The bucket layout, every other rule off.
+	pub const BUCKETS: SplitConfig = SplitConfig { buckets: true, ..Self::ORIGINAL };
 
 	/// Whether shards keep all their rows in one tier (`all_cxl`,
 	/// `index_dram_pct`) instead of filing rows by their values' tiers.
@@ -493,7 +533,12 @@ impl SplitConfig {
 				ms
 			});
 			let ctrl_dram = var("SPLIT_CTRL_DRAM").is_some_and(|v| v == "1" || v == "on");
-			let mut config = SplitConfig { tags, warm_rows, rewarm, all_cxl, index_dram_pct, heat_ms, ctrl_dram };
+			let buckets = var("SPLIT_BUCKETS").is_some_and(|v| v == "1" || v == "on");
+			let mut config = SplitConfig { tags, warm_rows, rewarm, all_cxl, index_dram_pct, heat_ms, ctrl_dram, buckets };
+
+			if config.buckets {
+				config = SplitConfig::BUCKETS;
+			}
 
 			if config.whole_shards() {
 				config.warm_rows = 0;
@@ -718,6 +763,8 @@ struct ShardCounters {
 	sweep_visits: AtomicU64,
 	/// Whole-shard moves (`Shard::rehome`).
 	shard_moves: AtomicU64,
+	/// Buckets: heads a read read after its home one.
+	extra_heads: AtomicU64,
 }
 
 #[inline]
@@ -769,6 +816,10 @@ pub struct Shard<K, V> {
 	counters: ShardCounters,
 	/// Where this shard files its rows (`SplitConfig::whole_shards`).
 	home: RowHome,
+	/// `SplitConfig::buckets`: the shard's one table (the two above stay
+	/// empty and allocate nothing).
+	bucketed: bool,
+	bk: Buckets<K, V>,
 }
 
 /// The most buckets one sweep visits beyond four per row it must spill.
@@ -825,15 +876,42 @@ impl<K, V> Shard<K, V> {
 
 		Shard {
 			fast: HashTable::new_in(Hinted { inner: dram.clone(), hint: hints[0].clone() }),
-			slow: HashTable::new_in(Hinted { inner: slow, hint: hints[1].clone() }),
+			slow: HashTable::new_in(Hinted { inner: slow.clone(), hint: hints[1].clone() }),
 			tags: config.tags.then(|| TagFilter::empty(dram.clone())),
 			warm: 0,
 			touched: DramVec::new_in(dram.clone()),
 			hand: 0,
+			bucketed: config.buckets,
+			bk: BucketTable::new_in(Hinted { inner: dram.clone(), hint: hints[0].clone() }, Hinted { inner: slow, hint: hints[1].clone() }),
 			dram,
 			counters: ShardCounters::default(),
 			home,
 		}
+	}
+
+	/// A read's own bucket lookup: counts what it touched past the head.
+	#[inline]
+	fn bk_lookup(&self, key: HashedKey) -> Option<&Object<K, V>> {
+		let (loc, probe) = self.bk.probe::<true>(key);
+
+		if probe.extra_heads != 0 {
+			self.counters.extra_heads.fetch_add(u64::from(probe.extra_heads), Ordering::Relaxed);
+		}
+
+		if probe.tail_false != 0 {
+			self.counters.tag_false_positives.fetch_add(u64::from(probe.tail_false), Ordering::Relaxed);
+		}
+
+		let loc = loc?;
+		let object = self.bk.get(loc);
+
+		if !loc.in_head() {
+			bump(&self.counters.cold_hits);
+		} else if !object.is_fast() {
+			bump(&self.counters.warm_hits);
+		}
+
+		Some(object)
 	}
 
 	/// Where `key`'s row is, and the row. `count`: a read's own lookup, which
@@ -893,10 +971,14 @@ impl<K, V> Shard<K, V> {
 		}
 	}
 
-	/// The table `key` is in, and its row.
+	/// The table `key` is in (buckets: its slot's part), and its object.
 	#[inline]
-	fn find(&self, key: HashedKey) -> Option<(Tier, &Row<K, V>)> {
-		self.lookup(key, false).map(|(found, row)| (found.table(), row))
+	fn find(&self, key: HashedKey) -> Option<(Tier, &Object<K, V>)> {
+		if self.bucketed {
+			return self.bk.find(key).map(|loc| (tier_of(loc.in_head()), self.bk.get(loc)));
+		}
+
+		self.lookup(key, false).map(|(found, row)| (found.table(), &row.1))
 	}
 
 	/// Whether `key` may have a row in the slow table: always, without tags.
@@ -909,6 +991,11 @@ impl<K, V> Shard<K, V> {
 	/// caller holds this shard exclusively and changes neither table.
 	#[inline]
 	fn find_ptr(&mut self, key: HashedKey) -> Option<(Tier, NonNull<Object<K, V>>)> {
+		if self.bucketed {
+			let loc = self.bk.find(key)?;
+			return Some((tier_of(loc.in_head()), self.bk.item_ptr(loc)));
+		}
+
 		if let Some(row) = self.fast.find_mut(key, eq(key)) {
 			return Some((Tier::Fast, NonNull::from(&mut row.1)));
 		}
@@ -1031,6 +1118,13 @@ impl<K, V> Shard<K, V> {
 	/// Re-files `key`'s row after its value went from tier `old` to `new`
 	/// while the row sat in the `table` table; whether the row changed tables.
 	fn refile(&mut self, key: HashedKey, table: Tier, old: Tier, new: Tier, share: u64) -> bool {
+		if self.bucketed {
+			// The slot moves between the head and the tail of its bucket.
+			let loc = self.bk.find(key).expect("the entry the guard names");
+			let _ = (table, new, share);
+			return self.bk.retier(loc, old == Tier::Fast);
+		}
+
 		if self.home != RowHome::Object {
 			// The row stays in its shard's table: only its value moved.
 			return false;
@@ -1174,13 +1268,23 @@ impl<K, V> Shard<K, V> {
 	/// The row's own removal, from whichever table holds it, if `pred` holds
 	/// of it: the check and the removal under the caller's write lock.
 	fn take_if(&mut self, key: HashedKey, pred: impl FnOnce(&Object<K, V>) -> bool) -> Option<Object<K, V>> {
-		let (table, row) = self.find(key)?;
+		if self.bucketed {
+			let loc = self.bk.find(key)?;
 
-		if !pred(&row.1) {
+			if !pred(self.bk.get(loc)) {
+				return None;
+			}
+
+			return Some(self.bk.remove_at(loc));
+		}
+
+		let (table, object) = self.find(key)?;
+
+		if !pred(object) {
 			return None;
 		}
 
-		let warm = self.home == RowHome::Object && table == Tier::Fast && row.1.value().tier() == Tier::Slow;
+		let warm = self.home == RowHome::Object && table == Tier::Fast && object.value().tier() == Tier::Slow;
 		let row = self.remove_from(table, key)?;
 
 		if warm {
@@ -1314,6 +1418,10 @@ pub struct MapAudit {
 	pub warm_rows: u64,
 	pub untagged_slow: u64,
 	pub tag_count_mismatch: u64,
+	/// Buckets: fast objects whose slot is in a tail (their heads full of fast
+	/// objects), and slow objects whose slot is in a head. Not misplacements.
+	pub bucket_fast_in_tail: u64,
+	pub bucket_slow_in_head: u64,
 }
 
 /// The map's warm-row and tag counters (`SPLITSTATS`), summed over the shards.
@@ -1367,6 +1475,26 @@ pub struct SplitStats {
 	pub ctrl_tables: u64,
 	pub ctrl_dram_bytes: u64,
 	pub ctrl_bind_failed: u64,
+	/// `SplitConfig::buckets`: buckets in all, entries away from their home
+	/// bucket, the farthest one (buckets), buckets with an overflow count,
+	/// fast objects with a tail slot and slow objects with a head slot,
+	/// resizes, heads reads read past their home one, tables whose invariant
+	/// check failed (0 expected); the head and tail array bytes.
+	pub buckets: bool,
+	pub bk_buckets: u64,
+	pub bk_spilled: u64,
+	pub bk_max_steps: u64,
+	pub bk_overflowed: u64,
+	pub bk_fast_in_tail: u64,
+	pub bk_slow_in_head: u64,
+	pub bk_resizes: u64,
+	/// Time resizes held a shard's write lock: in all, and the longest (ns).
+	pub bk_resize_ns_total: u64,
+	pub bk_resize_ns_max: u64,
+	pub bk_extra_heads: u64,
+	pub bk_check_failed: u64,
+	pub bk_head_bytes: u64,
+	pub bk_tail_bytes: u64,
 }
 
 /// DashMap's default shard count: four per CPU, rounded up to a power of two
@@ -1428,7 +1556,7 @@ impl<K, V> TieredObjectMap<K, V> {
 			shards,
 			shift: 64 - amount.trailing_zeros(),
 			heat: Mutex::new(heat),
-			prefetch_slow: prefetch_slow_env() && !config.whole_shards(),
+			prefetch_slow: prefetch_slow_env() && !config.whole_shards() && !config.buckets,
 			ctrl_split: ctrl,
 			fast_bytes,
 			slow_bytes,
@@ -1646,6 +1774,30 @@ impl<K, V> TieredObjectMap<K, V> {
 	pub fn prefetch_rows(&self, key: HashedKey) {
 		let slot = &self.shards[self.shard_index(key)].0;
 
+		if self.config.buckets {
+			// The home head (one line) and the home tail, from the arrays'
+			// addresses; a stale or torn hint wastes the fetch.
+			let (head, tail) = (&slot.hints[0], &slot.hints[1]);
+			let (head_base, head_len) = (head.base.load(Ordering::Relaxed), head.len.load(Ordering::Relaxed));
+			let (tail_base, tail_len) = (tail.base.load(Ordering::Relaxed), tail.len.load(Ordering::Relaxed));
+
+			if head_base == 0 || head_len < 64 {
+				return;
+			}
+
+			let buckets = 1usize << (usize::BITS - 1 - (head_len / 64).leading_zeros());
+			let bucket = buckets::home(key, buckets - 1);
+			let tail_bytes = buckets::TAIL_SLOTS * 16;
+
+			crate::read_path::prefetch_lines(head_base + bucket * 64, 1);
+
+			if tail_base != 0 && (bucket + 1) * tail_bytes <= tail_len {
+				crate::read_path::prefetch_lines(tail_base + bucket * tail_bytes, tail_bytes.div_ceil(64) as u32);
+			}
+
+			return;
+		}
+
 		for hint in &slot.hints {
 			prefetch_table::<Row<K, V>>(hint, key);
 		}
@@ -1658,8 +1810,8 @@ impl<K, V> TieredObjectMap<K, V> {
 	pub fn prefetch_value(&self, key: HashedKey) {
 		let Some(shard) = self.shards[self.shard_index(key)].0.lock.try_read() else { return };
 
-		if let Some((_, row)) = shard.find(key) {
-			row.1.value().prefetch(crate::read_path::ReadKnobs::EVERYTHING);
+		if let Some((_, object)) = shard.find(key) {
+			object.value().prefetch(crate::read_path::ReadKnobs::EVERYTHING);
 		}
 	}
 
@@ -1670,6 +1822,17 @@ impl<K, V> TieredObjectMap<K, V> {
 	pub fn get_ref(&self, key: &HashedKey) -> Option<MappedRwLockReadGuard<'_, Object<K, V>>> {
 		let key = *key;
 		let lock = self.shard(key);
+
+		if self.config.buckets {
+			return RwLockReadGuard::try_map(lock.read(), |shard| {
+				#[cfg(feature = "get_stages")]
+				crate::get_stages::mark(crate::get_stages::LOCK);
+
+				shard.bk_lookup(key)
+			})
+			.ok();
+		}
+
 		let mut cold = false;
 
 		let found = RwLockReadGuard::try_map(lock.read(), |shard| {
@@ -1703,7 +1866,7 @@ impl<K, V> TieredObjectMap<K, V> {
 			None => lock.read(),
 		};
 
-		RwLockReadGuard::try_map(guard, |shard| shard.find(key).map(|(_, row)| &row.1)).ok()
+		RwLockReadGuard::try_map(guard, |shard| shard.find(key).map(|(_, object)| object)).ok()
 	}
 
 	/// A mutable handle to `key`'s object, under the shard's write lock. The
@@ -1736,6 +1899,21 @@ impl<K, V> TieredObjectMap<K, V> {
 		let new = object.value().tier();
 		let share = self.warm_share();
 		let mut shard = self.shard(key).write();
+
+		if shard.bucketed {
+			let Some(loc) = shard.bk.find(key) else {
+				shard.bk.insert_new(key, object);
+				return None;
+			};
+			let was_fast = shard.bk.get(loc).is_fast();
+			let old = std::mem::replace(shard.bk.get_mut(loc), object);
+
+			if shard.bk.retier(loc, was_fast) {
+				stat!(self.moves.fetch_add(1, Ordering::Relaxed););
+			}
+
+			return Some(old);
+		}
 
 		if let Some(row) = shard.fast.find_mut(key, eq(key)) {
 			let old = std::mem::replace(&mut row.1, object);
@@ -1818,6 +1996,13 @@ impl<K, V> TieredObjectMap<K, V> {
 		for shard in self.shards.iter() {
 			let shard = shard.0.lock.read();
 
+			if shard.bucketed {
+				match shard.bk.first_hash() {
+					Some(key) => return Some(key),
+					None => continue,
+				}
+			}
+
 			if let Some(row) = shard.fast.iter().next().or_else(|| shard.slow.iter().next()) {
 				return Some(row.0);
 			}
@@ -1830,7 +2015,7 @@ impl<K, V> TieredObjectMap<K, V> {
 	pub fn len(&self) -> usize {
 		self.shards.iter().map(|shard| {
 			let shard = shard.0.lock.read();
-			shard.fast.len() + shard.slow.len()
+			shard.fast.len() + shard.slow.len() + shard.bk.len()
 		}).sum()
 	}
 
@@ -1842,7 +2027,8 @@ impl<K, V> TieredObjectMap<K, V> {
 	pub fn tier_lens(&self) -> (usize, usize) {
 		self.shards.iter().fold((0, 0), |(fast, slow), shard| {
 			let shard = shard.0.lock.read();
-			(fast + shard.fast.len(), slow + shard.slow.len())
+			let (head, tail) = shard.bk.location_lens();
+			(fast + shard.fast.len() + head, slow + shard.slow.len() + tail)
 		})
 	}
 
@@ -1852,6 +2038,30 @@ impl<K, V> TieredObjectMap<K, V> {
 
 		for shard in self.shards.iter() {
 			let shard = shard.0.lock.read();
+
+			if shard.bucketed {
+				// The heads are the fast "table", the tails the slow one. A fast
+				// object's slot may sit in a tail only while its head holds
+				// three fast objects, and a slow one's in a head (free): both
+				// are counted apart; a broken invariant is a misplacement.
+				let (head, tail) = shard.bk.location_lens();
+				audit.fast_rows += head as u64;
+				audit.slow_rows += tail as u64;
+
+				match shard.bk.check() {
+					Ok(census) => {
+						audit.bucket_fast_in_tail += census.fast_in_tail;
+						audit.bucket_slow_in_head += census.slow_in_head;
+					},
+					Err(error) => {
+						log::error!("bucket table: {error}");
+						audit.misplaced_in_slow += 1;
+					},
+				}
+
+				continue;
+			}
+
 			let slow_in_fast = shard.fast.iter().filter(|row| row.1.value().tier() != Tier::Fast).count() as u64;
 
 			audit.fast_rows += shard.fast.len() as u64;
@@ -1890,6 +2100,7 @@ impl<K, V> TieredObjectMap<K, V> {
 			ctrl_tables: self.ctrl_split.as_ref().map_or(0, |c| c.tables.load(Ordering::Relaxed).max(0) as u64),
 			ctrl_dram_bytes: self.ctrl_split.as_ref().map_or(0, |c| c.bytes.load(Ordering::Relaxed).max(0) as u64),
 			ctrl_bind_failed: self.ctrl_split.as_ref().map_or(0, |c| c.bind_failed.load(Ordering::Relaxed)),
+			buckets: self.config.buckets,
 			..SplitStats::default()
 		};
 
@@ -1902,6 +2113,36 @@ impl<K, V> TieredObjectMap<K, V> {
 			stats.fast_rows += shard.fast.len() as u64;
 			stats.warm_rows += shard.warm;
 			stats.slow_rows += shard.slow.len() as u64;
+			stats.bk_extra_heads += get(&counters.extra_heads);
+
+			if shard.bucketed {
+				let (head, tail) = shard.bk.location_lens();
+				stats.fast_rows += head as u64;
+				stats.slow_rows += tail as u64;
+				stats.bk_resizes += shard.bk.resizes;
+				stats.bk_resize_ns_total += shard.bk.resize_ns_total;
+				stats.bk_resize_ns_max = stats.bk_resize_ns_max.max(shard.bk.resize_ns_max);
+
+				if let Some((heads, tails)) = shard.bk.array_layouts() {
+					stats.bk_head_bytes += crate::meta::layout_bytes(heads) as u64;
+					stats.bk_tail_bytes += crate::meta::layout_bytes(tails) as u64;
+				}
+
+				match shard.bk.check() {
+					Ok(census) => {
+						stats.bk_buckets += census.buckets;
+						stats.bk_spilled += census.spilled;
+						stats.bk_max_steps = stats.bk_max_steps.max(census.max_steps);
+						stats.bk_overflowed += census.overflowed;
+						stats.bk_fast_in_tail += census.fast_in_tail;
+						stats.bk_slow_in_head += census.slow_in_head;
+					},
+					Err(error) => {
+						eprintln!("BUCKETCHECK failed: {error}");
+						stats.bk_check_failed += 1;
+					},
+				}
+			}
 			stats.warm_hits += get(&counters.warm_hits);
 			stats.cold_hits += get(&counters.cold_hits);
 			stats.tag_skips += get(&counters.tag_skips);
@@ -1978,6 +2219,13 @@ impl<K, V> TieredObjectMap<K, V> {
 			shard.fast.retain(&mut count);
 			shard.slow.retain(&mut count);
 
+			if shard.bucketed {
+				shard.bk.clear_with(|object| {
+					cleared.objects += 1;
+					cleared.base_bytes += base_size(object) as CacheSize;
+				});
+			}
+
 			// Like the tables, the tags and bits keep their allocations.
 			shard.warm = 0;
 			shard.hand = 0;
@@ -2000,6 +2248,8 @@ impl<K, V> TieredObjectMap<K, V> {
 			for row in shard.fast.iter().chain(shard.slow.iter()) {
 				f(row.0, row.1.value().tier(), crate::object::overhead::resident_item_bytes(&row.1));
 			}
+
+			shard.bk.for_each(|key, object, _| f(key, object.value().tier(), crate::object::overhead::resident_item_bytes(object)));
 		}
 	}
 
@@ -2049,7 +2299,10 @@ impl<K, V> TieredObjectMap<K, V> {
 				None => (0, crate::meta::usable(size, align)),
 			};
 
-			(fast + crate::meta::usable(shard.fast.allocation_size(), align) + own + slow_in_dram, slow + slow_on_node)
+			// Buckets: the heads' array is DRAM, the tails' the slow node's.
+			let (bk_heads, bk_tails) = shard.bk.array_layouts().map_or((0, 0), |(heads, tails)| (crate::meta::layout_bytes(heads) as u64, crate::meta::layout_bytes(tails) as u64));
+
+			(fast + crate::meta::usable(shard.fast.allocation_size(), align) + own + slow_in_dram + bk_heads, slow + slow_on_node + bk_tails)
 		})
 	}
 }

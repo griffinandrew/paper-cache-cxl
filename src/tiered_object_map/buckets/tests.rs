@@ -1,0 +1,322 @@
+//! The bucket table against a `std` map: random inserts, overwrites,
+//! removals, lookups, migrations (tier flips through `retier`), clears and the
+//! resizes they force, with every invariant rechecked as it goes.
+
+use std::{
+	collections::HashMap,
+	sync::{
+		Arc,
+		atomic::{AtomicI64, Ordering},
+	},
+};
+
+use allocator_api2::alloc::Global;
+
+use super::*;
+
+/// A test item: an 8-byte handle (as the map's `Object`) to its key, its
+/// tier, a value and a live-item counter (a leak or a double drop shows in it).
+struct Item(Box<Inner>);
+
+struct Inner {
+	key: u64,
+	fast: bool,
+	value: u64,
+	live: Arc<AtomicI64>,
+}
+
+impl Item {
+	fn new(key: u64, fast: bool, value: u64, live: &Arc<AtomicI64>) -> Item {
+		live.fetch_add(1, Ordering::Relaxed);
+		Item(Box::new(Inner { key, fast, value, live: live.clone() }))
+	}
+}
+
+impl std::ops::Deref for Item {
+	type Target = Inner;
+
+	fn deref(&self) -> &Inner {
+		&self.0
+	}
+}
+
+impl std::ops::DerefMut for Item {
+	fn deref_mut(&mut self) -> &mut Inner {
+		&mut self.0
+	}
+}
+
+impl Drop for Inner {
+	fn drop(&mut self) {
+		self.live.fetch_sub(1, Ordering::Relaxed);
+	}
+}
+
+impl Placed for Item {
+	fn is_fast(&self) -> bool {
+		self.0.fast
+	}
+}
+
+type Table = BucketTable<Item, Global, Global>;
+
+struct Rng(u64);
+
+impl Rng {
+	fn next(&mut self) -> u64 {
+		self.0 ^= self.0 << 13;
+		self.0 ^= self.0 >> 7;
+		self.0 ^= self.0 << 17;
+		self.0
+	}
+
+	fn below(&mut self, n: u64) -> u64 {
+		self.next() % n
+	}
+}
+
+/// A key whose home is one of `homes` buckets (of tables up to 2^16 buckets):
+/// buckets fill, spill and chain; tags still differ. Found by rejection.
+fn crowded_key(rng: &mut Rng, homes: u64) -> u64 {
+	loop {
+		let key = rng.next();
+		if (home(key, 0xFFFF) as u64) < homes {
+			return key;
+		}
+	}
+}
+
+fn check(table: &Table, model: &HashMap<u64, (bool, u64)>, live: &AtomicI64) -> BucketCensus {
+	let census = table.check().unwrap_or_else(|e| panic!("invariant: {e}"));
+	let fast = model.values().filter(|(fast, _)| *fast).count();
+
+	assert_eq!(table.len(), model.len());
+	assert_eq!(table.tier_lens(), (fast, model.len() - fast));
+	assert_eq!(live.load(Ordering::Relaxed), model.len() as i64, "items alive vs entries");
+
+	let mut seen = 0;
+	table.for_each(|hash, item, _| {
+		seen += 1;
+		assert_eq!(item.key, hash);
+		assert_eq!(model.get(&hash).map(|(f, v)| (*f, *v)), Some((item.fast, item.value)));
+	});
+	assert_eq!(seen, model.len());
+
+	census
+}
+
+fn run(seed: u64, ops: usize, homes: u64, keyspace: usize) -> BucketCensus {
+	let live = Arc::new(AtomicI64::new(0));
+	let mut rng = Rng(seed);
+	let mut table = Table::new_in(Global, Global);
+	let mut model: HashMap<u64, (bool, u64)> = HashMap::new();
+	let keys: Vec<u64> = (0..keyspace).map(|_| if homes == 0 { rng.next() } else { crowded_key(&mut rng, homes) }).collect();
+	let mut census = BucketCensus::default();
+	let mut spilled_ever = 0;
+
+	for op in 0..ops {
+		let key = keys[rng.below(keys.len() as u64) as usize];
+		let fast = rng.below(3) == 0;
+
+		match rng.below(10) {
+			// insert or overwrite
+			0..=3 => {
+				let value = rng.next();
+				match table.find(key) {
+					Some(loc) => {
+						let was = table.get(loc).fast;
+						let old = std::mem::replace(table.get_mut(loc), Item::new(key, fast, value, &live));
+						assert_eq!((old.fast, old.value), model[&key]);
+						table.retier(loc, was);
+					},
+					None => {
+						assert!(!model.contains_key(&key));
+						table.insert_new(key, Item::new(key, fast, value, &live));
+					},
+				}
+				model.insert(key, (fast, value));
+			},
+			// remove
+			4 | 5 => {
+				let got = table.remove(key).map(|item| (item.fast, item.value));
+				assert_eq!(got, model.remove(&key));
+			},
+			// migrate: the tier flips in place (a swap_value / mutable handle)
+			6 | 7 => {
+				if let Some(loc) = table.find(key) {
+					let was = table.get(loc).fast;
+					table.get_mut(loc).fast = !was;
+					table.retier(loc, was);
+					model.get_mut(&key).unwrap().0 = !was;
+				} else {
+					assert!(!model.contains_key(&key));
+				}
+			},
+			// lookup, hit or miss
+			8 => {
+				let (loc, probe) = table.probe::<true>(key);
+				assert_eq!(loc.map(|loc| (table.get(loc).fast, table.get(loc).value)), model.get(&key).copied());
+				if let Some(loc) = loc {
+					assert_eq!(table.hash_at(loc), key);
+					assert_eq!(probe.tail_reads > probe.tail_false, !loc.in_head());
+				}
+				// an absent key that no tag matches reads no tail
+				let absent = rng.next() | 1;
+				if !model.contains_key(&absent) {
+					assert!(table.find(absent).is_none());
+				}
+			},
+			// rarely: clear, or empty the table by removals (it frees)
+			_ => {
+				if rng.below(200) == 0 {
+					let mut seen = 0;
+					table.clear_with(|_| seen += 1);
+					assert_eq!(seen, model.len());
+					model.clear();
+				} else if rng.below(400) == 0 {
+					for key in model.keys().copied().collect::<Vec<_>>() {
+						assert!(table.remove(key).is_some());
+					}
+					model.clear();
+					assert_eq!(table.buckets(), 0, "an emptied table frees its arrays");
+				}
+			},
+		}
+
+		if op % 97 == 0 || op + 1 == ops {
+			census = check(&table, &model, &live);
+			spilled_ever = spilled_ever.max(census.spilled);
+		}
+	}
+
+	drop(table);
+	assert_eq!(live.load(Ordering::Relaxed), 0, "every item dropped once");
+
+	BucketCensus { spilled: spilled_ever, ..census }
+}
+
+#[test]
+fn the_bucket_table_matches_a_map_with_random_hashes() {
+	for seed in 1..=4 {
+		run(0x9E37_79B9_7F4A_7C15 ^ seed, 60_000, 0, 6_000);
+	}
+}
+
+#[test]
+fn the_bucket_table_matches_a_map_when_homes_collide() {
+	// 40 homes for 2,000 keys: buckets fill, spill and chain, and the table
+	// grows on long probes.
+	let mut spilled = 0;
+	for seed in 1..=4 {
+		spilled = spilled.max(run(0xD1B5_4A32_D192_ED03 ^ seed, 40_000, 40, 2_000).spilled);
+	}
+	assert!(spilled > 0, "the collision test must spill");
+}
+
+#[test]
+fn fast_objects_take_head_slots_and_slow_ones_tail_slots() {
+	let live = Arc::new(AtomicI64::new(0));
+	let mut table = Table::new_in(Global, Global);
+
+	// One home (bucket 0 of an 8-bucket table) and tag i, until it spills.
+	let key = |i: u64| (1..).map(|n: u64| (i << 32) | (n << 40)).find(|k| home(*k, 7) == 0).unwrap();
+
+	for i in 1..=3 {
+		let loc = table.insert_new(key(i), Item::new(key(i), true, i, &live));
+		assert!(loc.in_head());
+	}
+
+	for i in 4..=6 {
+		let loc = table.insert_new(key(i), Item::new(key(i), false, i, &live));
+		assert!(!loc.in_head());
+		assert_eq!(loc.bucket, table.find(key(1)).unwrap().bucket);
+	}
+
+	// A fourth fast object: the head is full of fast ones -> the tail, bit set.
+	let loc = table.insert_new(key(7), Item::new(key(7), true, 7, &live));
+	assert!(!loc.in_head());
+	assert_eq!(table.check().unwrap().fast_in_tail, 1);
+
+	// Demote a head entry: the fast tail entry takes its head slot.
+	let loc1 = table.find(key(1)).unwrap();
+	table.get_mut(loc1).fast = false;
+	assert!(table.retier(loc1, true));
+	assert!(table.find(key(7)).unwrap().in_head());
+	assert!(!table.find(key(1)).unwrap().in_head());
+	assert_eq!(table.check().unwrap().fast_in_tail, 0);
+
+	// Promote a tail entry with a head full of fast ones: it waits in the tail.
+	let loc4 = table.find(key(4)).unwrap();
+	table.get_mut(loc4).fast = true;
+	assert!(!table.retier(loc4, false));
+	assert_eq!(table.check().unwrap().fast_in_tail, 1);
+
+	// Remove a head entry: the waiting fast entry moves up.
+	assert!(table.remove(key(2)).is_some());
+	assert!(table.find(key(4)).unwrap().in_head());
+	assert_eq!(table.check().unwrap().fast_in_tail, 0);
+
+	// A miss on a bucket with no overflow reads no tail.
+	let absent = (1..).map(|n: u64| (0xAB << 32) | (n << 40)).find(|k| home(*k, 7) == 0).unwrap();
+	let (found, probe) = table.probe::<false>(absent);
+	assert!(found.is_none());
+	assert_eq!((probe.tail_reads, probe.extra_heads), (0, 0));
+
+	drop(table);
+	assert_eq!(live.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn a_full_bucket_spills_counted_and_the_counts_come_back_at_removal() {
+	let live = Arc::new(AtomicI64::new(0));
+	let mut table = Table::new_in(Global, Global);
+	// Twelve keys with one home in an 8-bucket table (12 slow objects stay
+	// under the tail load of 8 x 8 x 5/8 = 40): the twelfth spills.
+	let key = |i: u64| (1..).map(|n: u64| (i << 32) | (n << 40)).find(|k| home(*k, 7) == 0).unwrap();
+
+	for i in 1..=SLOTS as u64 + 1 {
+		table.insert_new(key(i), Item::new(key(i), false, i, &live));
+	}
+
+	assert_eq!(table.buckets(), 8);
+	let census = table.check().unwrap();
+	assert_eq!((census.spilled, census.overflowed), (1, 1));
+
+	for i in 1..=SLOTS as u64 + 1 {
+		assert!(table.find(key(i)).is_some());
+	}
+
+	assert!(table.remove(key(SLOTS as u64 + 1)).is_some());
+	assert_eq!(table.check().unwrap().overflowed, 0);
+
+	drop(table);
+	assert_eq!(live.load(Ordering::Relaxed), 0);
+}
+
+/// The map tests' keys (`i * golden | 1`) sharded as the map shards them:
+/// fast objects keep head slots unless their bucket's head is full of fast
+/// ones, so few sit in tails.
+#[test]
+fn map_test_keys_keep_fast_objects_in_heads() {
+	let live = Arc::new(AtomicI64::new(0));
+	let shards = 128usize;
+	let mut tables: Vec<Table> = (0..shards).map(|_| Table::new_in(Global, Global)).collect();
+
+	for i in 0..1_000u64 {
+		let k = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+		let shard = ((k << 7) >> (64 - shards.trailing_zeros())) as usize;
+		tables[shard].insert_new(k, Item::new(k, i % 3 != 0, i, &live));
+	}
+
+	let (mut head, mut tail, mut fast_in_tail) = (0, 0, 0);
+	for table in &tables {
+		let census = table.check().unwrap();
+		let (h, t) = table.location_lens();
+		head += h;
+		tail += t;
+		fast_in_tail += census.fast_in_tail;
+	}
+
+	println!("BUCKETKEYS head={head} tail={tail} fast_in_tail={fast_in_tail}");
+	assert!(fast_in_tail < 40, "head {head} tail {tail} fast in tail {fast_in_tail}");
+}
