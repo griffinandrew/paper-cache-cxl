@@ -105,10 +105,10 @@ fn check(table: &Table, model: &HashMap<u64, (bool, u64)>, live: &AtomicI64) -> 
 	census
 }
 
-fn run(seed: u64, ops: usize, homes: u64, keyspace: usize) -> BucketCensus {
+fn run(seed: u64, ops: usize, homes: u64, keyspace: usize, two: bool) -> BucketCensus {
 	let live = Arc::new(AtomicI64::new(0));
 	let mut rng = Rng(seed);
-	let mut table = Table::new_in(Global, Global);
+	let mut table = Table::new_in(Global, Global).with_two_choice(two);
 	let mut model: HashMap<u64, (bool, u64)> = HashMap::new();
 	let keys: Vec<u64> = (0..keyspace).map(|_| if homes == 0 { rng.next() } else { crowded_key(&mut rng, homes) }).collect();
 	let mut census = BucketCensus::default();
@@ -198,7 +198,9 @@ fn run(seed: u64, ops: usize, homes: u64, keyspace: usize) -> BucketCensus {
 #[test]
 fn the_bucket_table_matches_a_map_with_random_hashes() {
 	for seed in 1..=4 {
-		run(0x9E37_79B9_7F4A_7C15 ^ seed, 60_000, 0, 6_000);
+		for two in [false, true] {
+			run(0x9E37_79B9_7F4A_7C15 ^ seed, 60_000, 0, 6_000, two);
+		}
 	}
 }
 
@@ -206,11 +208,13 @@ fn the_bucket_table_matches_a_map_with_random_hashes() {
 fn the_bucket_table_matches_a_map_when_homes_collide() {
 	// 40 homes for 2,000 keys: buckets fill, spill and chain, and the table
 	// grows on long probes.
-	let mut spilled = 0;
-	for seed in 1..=4 {
-		spilled = spilled.max(run(0xD1B5_4A32_D192_ED03 ^ seed, 40_000, 40, 2_000).spilled);
+	for two in [false, true] {
+		let mut spilled = 0;
+		for seed in 1..=4 {
+			spilled = spilled.max(run(0xD1B5_4A32_D192_ED03 ^ seed, 40_000, 40, 2_000, two).spilled);
+		}
+		assert!(spilled > 0, "the collision test must spill (two choices: {two})");
 	}
-	assert!(spilled > 0, "the collision test must spill");
 }
 
 #[test]
@@ -319,4 +323,50 @@ fn map_test_keys_keep_fast_objects_in_heads() {
 
 	println!("BUCKETKEYS head={head} tail={tail} fast_in_tail={fast_in_tail}");
 	assert!(fast_in_tail < 40, "head {head} tail {tail} fast in tail {fast_in_tail}");
+}
+
+/// Two choices: fast objects whose two candidates are buckets 0 and 1 fill
+/// both heads before any takes a tail slot (each goes where the head has more
+/// room); and a slow entry in bucket 0's tail whose other candidate (bucket 2)
+/// has head room moves there when it is promoted, bucket 0's head being full
+/// of fast objects.
+#[test]
+fn two_choices_keep_fast_objects_in_heads() {
+	let live = Arc::new(AtomicI64::new(0));
+	let mut table = Table::new_in(Global, Global).with_two_choice(true);
+	// Tag i, home 0, other candidate `other`, in an 8-bucket table.
+	let key = |i: u64, other: usize| (1..).map(|n: u64| (i << 32) | (n << 40)).find(|k| home(*k, 7) == 0 && alt(*k, 7) == other).unwrap();
+
+	// A slow object (home 0, other candidate 2) first: equal room, so home.
+	let slow = key(100, 2);
+	let loc = table.insert_new(slow, Item::new(slow, false, 100, &live));
+	assert_eq!((loc.bucket, loc.in_head()), (0, false));
+
+	for i in 1..=2 * HEAD_SLOTS as u64 {
+		let k = key(i, 1);
+		assert!(table.insert_new(k, Item::new(k, true, i, &live)).in_head(), "fast object {i}");
+	}
+
+	assert_eq!(table.buckets(), 8);
+	let census = table.check().unwrap();
+	assert_eq!((census.fast_in_tail, census.spilled), (0, HEAD_SLOTS as u64), "both heads full of fast objects, half of them away from home");
+
+	// Promoted: bucket 0's head holds only fast objects, bucket 2's is empty.
+	let loc = table.find(slow).unwrap();
+	assert_eq!((loc.bucket, loc.in_head()), (0, false));
+	table.get_mut(loc).fast = true;
+	assert!(table.retier(loc, false));
+	let moved = table.find(slow).unwrap();
+	assert_eq!((moved.bucket, moved.in_head()), (2, true));
+	assert_eq!(table.check().unwrap().fast_in_tail, 0);
+
+	// A seventh fast object with candidates 0 and 1: both heads are full of
+	// fast ones, so it takes a tail slot (bit set, still found).
+	let k = key(7, 1);
+	assert!(!table.insert_new(k, Item::new(k, true, 7, &live)).in_head());
+	assert_eq!(table.check().unwrap().fast_in_tail, 1);
+	assert!(table.find(k).is_some());
+
+	drop(table);
+	assert_eq!(live.load(Ordering::Relaxed), 0);
 }

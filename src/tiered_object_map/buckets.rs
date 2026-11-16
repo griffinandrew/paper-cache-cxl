@@ -63,6 +63,18 @@
 //! hashes, churned): 3+8 slots at those loads keep misses at ~1.0-1.15 head
 //! reads and ~0.02 CXL lines, and 1-4% of fast objects' slots in tails.
 //!
+//! # Two choices (`SPLIT_BUCKETS=2`)
+//!
+//! [`BucketTable::with_two_choice`]: every key has TWO candidate buckets (its
+//! home, and [`alt`] from other hash bits). An insert, or a migration that
+//! needs a head or a tail slot its bucket lacks, takes the candidate with more
+//! room in the part it needs; a lookup prefetches the second head, then reads
+//! both (two DRAM lines, overlapped: one round). No overflow counts, no walks:
+//! an insert that finds both candidates full grows the table. `bk_sim`: fast
+//! objects with a tail slot drop from 3-6% (walking) to 0.1-0.6%, promotions
+//! that cannot get a head slot from 4-7% to 0.1-0.7%, and nothing overflows
+//! up to 1.1x the growth loads.
+//!
 //! Prior art: MemC3 (4-slot tagged buckets), Folly F14 (7-bit tags, overflow
 //! counts), Valkey 8 (64-byte buckets with hash bytes beside the pointers),
 //! Dash (fingerprints to spare slow memory, stash buckets), CCEH and Level
@@ -172,6 +184,17 @@ pub fn home(hash: u64, mask: usize) -> usize {
 	(x >> 32) as usize & mask
 }
 
+/// The second candidate bucket of `hash` (two-choice tables): other bits,
+/// another multiplier (splitmix64's second); never the home.
+#[inline]
+pub fn alt(hash: u64, mask: usize) -> usize {
+	let y = (hash ^ (hash >> 31)).wrapping_mul(0x94D0_49BB_1331_11EB);
+	let bucket = (y >> 32) as usize & mask;
+	let first = home(hash, mask);
+
+	if bucket == first { first ^ 1 } else { bucket }
+}
+
 /// Bit `i` set where the head's `tags[i] == tag`, for the bucket's `SLOTS`
 /// positions: one 16-byte compare of the head's control.
 #[inline]
@@ -210,6 +233,8 @@ pub struct BucketTable<T, AH: Allocator, AT: Allocator> {
 	slow: usize,
 	/// Entries whose slot is in a tail.
 	in_tail: usize,
+	/// Two candidate buckets per key instead of walking ([`alt`]).
+	two: bool,
 	/// Resizes so far, and the time they held the table (the shard's write
 	/// lock): in all and the longest one, nanoseconds (diagnostics).
 	pub resizes: u64,
@@ -236,6 +261,7 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 			fast: 0,
 			slow: 0,
 			in_tail: 0,
+			two: false,
 			resizes: 0,
 			resize_ns_total: 0,
 			resize_ns_max: 0,
@@ -243,6 +269,18 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 			at,
 			_own: PhantomData,
 		}
+	}
+
+	/// Two candidate buckets per key (`SPLIT_BUCKETS=2`) instead of walking.
+	pub fn with_two_choice(mut self, two: bool) -> Self {
+		assert!(self.buckets == 0, "chosen before the first insert");
+		self.two = two;
+		self
+	}
+
+	#[inline]
+	pub fn two_choice(&self) -> bool {
+		self.two
 	}
 
 	#[inline]
@@ -363,6 +401,10 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 			return (None, probe);
 		}
 
+		if self.two {
+			return self.probe_two::<MARK>(hash);
+		}
+
 		let mask = self.mask();
 		let tag = tag(hash);
 		let mut bucket = home(hash, mask);
@@ -425,6 +467,77 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 		}
 	}
 
+	/// The two-choice lookup: the second head prefetched, then both heads'
+	/// slots (the `FAST_PROBE` step), then the tail slots their tags name
+	/// (`SLOW_PROBE`).
+	#[inline]
+	fn probe_two<const MARK: bool>(&self, hash: u64) -> (Option<Loc>, Probe) {
+		let mut probe = Probe::default();
+		let mask = self.mask();
+		let tag = tag(hash);
+		let buckets = [home(hash, mask), alt(hash, mask)];
+
+		crate::read_path::prefetch_lines(self.head_ptr(buckets[1]) as usize, 1);
+
+		let heads = [self.head(buckets[0]), self.head(buckets[1])];
+		let matches = [match_tags(heads[0], tag), match_tags(heads[1], tag)];
+
+		for i in 0..2 {
+			if i == 1 {
+				probe.extra_heads = 1;
+			}
+
+			let mut bits = matches[i] & HEAD_MASK;
+
+			while bits != 0 {
+				let pos = bits.trailing_zeros() as usize;
+				bits &= bits - 1;
+
+				if heads[i].slots[pos].hash == hash {
+					#[cfg(feature = "get_stages")]
+					if MARK {
+						crate::get_stages::mark(crate::get_stages::FAST_PROBE);
+					}
+					return (Some(Loc { bucket: buckets[i], pos }), probe);
+				}
+			}
+		}
+
+		#[cfg(feature = "get_stages")]
+		if MARK {
+			crate::get_stages::mark(crate::get_stages::FAST_PROBE);
+		}
+
+		for i in 0..2 {
+			let mut bits = matches[i] & TAIL_MASK;
+
+			while bits != 0 {
+				let pos = bits.trailing_zeros() as usize;
+				bits &= bits - 1;
+				let loc = Loc { bucket: buckets[i], pos };
+
+				probe.tail_reads += 1;
+
+				if self.hash_at(loc) == hash {
+					#[cfg(feature = "get_stages")]
+					if MARK {
+						crate::get_stages::mark(crate::get_stages::SLOW_PROBE);
+					}
+					return (Some(loc), probe);
+				}
+
+				probe.tail_false += 1;
+			}
+		}
+
+		#[cfg(feature = "get_stages")]
+		if MARK && probe.tail_reads > 0 {
+			crate::get_stages::mark(crate::get_stages::SLOW_PROBE);
+		}
+
+		(None, probe)
+	}
+
 	#[inline]
 	pub fn find(&self, hash: u64) -> Option<Loc> {
 		self.probe::<false>(hash).0
@@ -441,7 +554,7 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 		let loc = loop {
 			// A table already four times what its loads need is not short of
 			// buckets but of spread (keys sharing homes): place however far.
-			let limit = if Self::needed(self.fast, self.slow) * 4 <= self.buckets { self.buckets } else { MAX_PROBE };
+			let limit = if !self.two && Self::needed(self.fast, self.slow) * 4 <= self.buckets { self.buckets } else { MAX_PROBE };
 
 			match self.try_place(hash, item, limit) {
 				Ok(loc) => break loc,
@@ -563,6 +676,87 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 		None
 	}
 
+	/// `bucket`'s room for a `fast` (or slow) object: slots in the part it
+	/// needs (for a fast one, a free head slot or a slow head entry a free tail
+	/// slot can take), then free slots in all.
+	#[inline]
+	fn room(&self, bucket: usize, fast: bool) -> (u32, u32) {
+		let occupied = self.occupied(bucket);
+		let free = !occupied & ALL_MASK;
+		let (head_free, tail_free) = ((free & HEAD_MASK).count_ones(), (free & TAIL_MASK).count_ones());
+		let needed = if fast { head_free + u32::from(head_free == 0 && tail_free > 0 && self.slow_in_head(bucket, occupied).is_some()) } else { tail_free };
+
+		(needed, head_free + tail_free)
+	}
+
+	/// A position in the part a `fast` (or slow) object needs, in `bucket`
+	/// (a slow head entry moved down to free one for a fast object), if any.
+	#[inline]
+	fn choose_needed(&mut self, bucket: usize, fast: bool) -> Option<usize> {
+		let occupied = self.occupied(bucket);
+		let free = !occupied & ALL_MASK;
+		let (head_free, tail_free) = (free & HEAD_MASK, free & TAIL_MASK);
+
+		if !fast {
+			return (tail_free != 0).then(|| tail_free.trailing_zeros() as usize);
+		}
+
+		if head_free != 0 {
+			return Some(head_free.trailing_zeros() as usize);
+		}
+
+		if tail_free != 0 {
+			if let Some(pos) = self.slow_in_head(bucket, occupied) {
+				self.shift(Loc { bucket, pos }, Loc { bucket, pos: tail_free.trailing_zeros() as usize });
+				return Some(pos);
+			}
+		}
+
+		None
+	}
+
+	/// Moves the entry at occupied `from` to free `to` in ANOTHER bucket (a
+	/// two-choice migration); a head slot it frees goes to a fast tail entry.
+	fn relocate(&mut self, from: Loc, to: Loc) {
+		debug_assert!(from.bucket != to.bucket);
+
+		// SAFETY: `from` occupied, `to` free, distinct slots.
+		unsafe { core::ptr::copy_nonoverlapping(self.slot_ptr(from), self.slot_ptr(to), 1) };
+
+		let fast = self.get(to).is_fast();
+		let tag = self.head(from.bucket).tags[from.pos];
+
+		let source = self.head_mut(from.bucket);
+		source.tags[from.pos] = 0;
+		if !from.in_head() {
+			source.fast_tail &= !(1 << (from.pos - HEAD_SLOTS));
+			self.in_tail -= 1;
+		}
+
+		let target = self.head_mut(to.bucket);
+		target.tags[to.pos] = tag;
+		if !to.in_head() {
+			if fast {
+				target.fast_tail |= 1 << (to.pos - HEAD_SLOTS);
+			}
+			self.in_tail += 1;
+		}
+
+		if from.in_head() {
+			self.pull_up(from.bucket, from.pos);
+		}
+	}
+
+	/// The other candidate of the entry at `loc` (two-choice tables).
+	#[inline]
+	fn other(&self, loc: Loc) -> usize {
+		let hash = self.hash_at(loc);
+		let mask = self.mask();
+		let first = home(hash, mask);
+
+		if loc.bucket == first { alt(hash, mask) } else { first }
+	}
+
 	/// A free position for a `fast` (or slow) object in `bucket`, making one
 	/// in the head for a fast object by moving a slow one to a free tail
 	/// position.
@@ -610,6 +804,23 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 
 		let fast = item.is_fast();
 		let mask = self.mask();
+
+		if self.two {
+			let (first, second) = (home(hash, mask), alt(hash, mask));
+			let order = if self.room(second, fast) > self.room(first, fast) { [second, first] } else { [first, second] };
+			let _ = limit;
+
+			for bucket in order {
+				if let Some(pos) = self.choose(bucket, fast) {
+					let loc = Loc { bucket, pos };
+					self.write(loc, hash, item, fast);
+					return Ok(loc);
+				}
+			}
+
+			return Err(item);
+		}
+
 		let home = home(hash, mask);
 		let limit = limit.min(self.buckets);
 
@@ -652,11 +863,13 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 			self.in_tail -= 1;
 		}
 
-		let home = home(hash, mask);
-		let steps = loc.bucket.wrapping_sub(home) & mask;
+		if !self.two {
+			let home = home(hash, mask);
+			let steps = loc.bucket.wrapping_sub(home) & mask;
 
-		for step in 0..steps {
-			self.head_mut((home + step) & mask).overflow -= 1;
+			for step in 0..steps {
+				self.head_mut((home + step) & mask).overflow -= 1;
+			}
 		}
 
 		if fast {
@@ -728,6 +941,9 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 			} else if let Some(pos) = self.slow_in_head(bucket, occupied) {
 				self.swap_parts(Loc { bucket, pos }, loc);
 				true
+			} else if let Some(to) = self.two.then(|| self.other(loc)).and_then(|other| self.choose_needed(other, true).map(|pos| Loc { bucket: other, pos })) {
+				self.relocate(loc, to);
+				true
 			} else {
 				self.head_mut(bucket).fast_tail |= bit(loc.pos);
 				false
@@ -745,6 +961,9 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 
 				if tail_free != 0 {
 					self.shift(loc, Loc { bucket, pos: tail_free.trailing_zeros() as usize });
+					true
+				} else if let Some(to) = self.two.then(|| self.other(loc)).and_then(|other| self.choose_needed(other, false).map(|pos| Loc { bucket: other, pos })) {
+					self.relocate(loc, to);
 					true
 				} else {
 					false
@@ -764,51 +983,68 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 		moved
 	}
 
-	/// Re-places every entry in a table of `buckets` buckets.
+	/// Re-places every entry in a table of `buckets` buckets: copied into the
+	/// new arrays, the old ones freed only once every entry has a place (a
+	/// two-choice table whose entry finds both candidates full starts over at
+	/// twice the size; a walking one always has a place).
 	fn resize(&mut self, buckets: usize) {
 		debug_assert!(buckets.is_power_of_two() && buckets * SLOTS > self.len());
 
 		let started = std::time::Instant::now();
-		let (old_heads, old_tails, old_buckets) = (self.heads, self.tails, self.buckets);
-		let (heads, tails) = Self::allocate(&self.ah, &self.at, buckets);
+		let (old_heads, old_tails, old_buckets, old_in_tail) = (self.heads, self.tails, self.buckets, self.in_tail);
+		let mut buckets = buckets;
 
-		self.heads = heads;
-		self.tails = tails;
-		self.buckets = buckets;
-		self.in_tail = 0;
-		self.resizes += 1;
+		'attempt: loop {
+			let (heads, tails) = Self::allocate(&self.ah, &self.at, buckets);
 
-		for bucket in 0..old_buckets {
-			// SAFETY: the old arrays are still allocated; each occupied slot is
-			// read once and the old arrays are then freed without dropping.
-			let head = unsafe { &*old_heads.as_ptr().add(bucket) };
-			let mut bits = !match_tags(head, 0) & ALL_MASK;
+			self.heads = heads;
+			self.tails = tails;
+			self.buckets = buckets;
+			self.in_tail = 0;
 
-			while bits != 0 {
-				let pos = bits.trailing_zeros() as usize;
-				bits &= bits - 1;
+			for bucket in 0..old_buckets {
+				// SAFETY: the old arrays stay allocated and keep owning every item
+				// until the copy is complete; an item read here is either placed
+				// (a bitwise copy) or forgotten.
+				let head = unsafe { &*old_heads.as_ptr().add(bucket) };
+				let mut bits = !match_tags(head, 0) & ALL_MASK;
 
-				let slot = unsafe {
-					if pos < HEAD_SLOTS {
-						core::ptr::read(&head.slots[pos])
-					} else {
-						core::ptr::read(&(*old_tails.as_ptr().add(bucket)).slots[pos - HEAD_SLOTS])
+				while bits != 0 {
+					let pos = bits.trailing_zeros() as usize;
+					bits &= bits - 1;
+
+					let slot = unsafe {
+						if pos < HEAD_SLOTS {
+							core::ptr::read(&head.slots[pos])
+						} else {
+							core::ptr::read(&(*old_tails.as_ptr().add(bucket)).slots[pos - HEAD_SLOTS])
+						}
+					};
+					// SAFETY: an occupied slot's item.
+					let item = unsafe { slot.item.assume_init() };
+
+					if let Err(item) = self.try_place(slot.hash, item, buckets) {
+						core::mem::forget(item);
+						// SAFETY: the new arrays hold only copies; nothing is dropped.
+						unsafe { Self::free(&self.ah, &self.at, heads, tails, buckets) };
+						buckets *= 2;
+						continue 'attempt;
 					}
-				};
-				// SAFETY: an occupied slot's item.
-				let item = unsafe { slot.item.assume_init() };
-
-				if self.try_place(slot.hash, item, buckets).is_err() {
-					unreachable!("a table with more slots than entries has room");
 				}
 			}
+
+			break;
 		}
 
+		self.resizes += 1;
+
 		if old_buckets > 0 {
-			// SAFETY: the arrays `allocate` made for `old_buckets`.
+			// SAFETY: the arrays `allocate` made for `old_buckets`; their items
+			// now live in the new arrays.
 			unsafe { Self::free(&self.ah, &self.at, old_heads, old_tails, old_buckets) };
 		}
 
+		let _ = old_in_tail;
 		let ns = started.elapsed().as_nanos() as u64;
 		self.resize_ns_total += ns;
 		self.resize_ns_max = self.resize_ns_max.max(ns);
@@ -984,14 +1220,24 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 				}
 
 				let home = home(hash, mask);
-				let steps = bucket.wrapping_sub(home) & mask;
 
-				for step in 0..steps {
-					overflow[(home + step) & mask] += 1;
+				if self.two {
+					if bucket != home && bucket != alt(hash, mask) {
+						return Err(format!("{loc:?}: hash {hash:#x} in neither candidate"));
+					}
+
+					census.spilled += u64::from(bucket != home);
+					census.max_steps = census.max_steps.max(u64::from(bucket != home));
+				} else {
+					let steps = bucket.wrapping_sub(home) & mask;
+
+					for step in 0..steps {
+						overflow[(home + step) & mask] += 1;
+					}
+
+					census.spilled += u64::from(steps > 0);
+					census.max_steps = census.max_steps.max(steps as u64);
 				}
-
-				census.spilled += u64::from(steps > 0);
-				census.max_steps = census.max_steps.max(steps as u64);
 
 				if is_fast {
 					fast += 1;
