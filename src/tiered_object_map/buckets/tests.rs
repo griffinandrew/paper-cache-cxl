@@ -105,10 +105,19 @@ fn check(table: &Table, model: &HashMap<u64, (bool, u64)>, live: &AtomicI64) -> 
 	census
 }
 
-fn run(seed: u64, ops: usize, homes: u64, keyspace: usize, two: bool) -> BucketCensus {
+/// Layouts for `run`: tiered (heads and tails), DRAM-only (heads only), or
+/// switched between the two at random as it goes.
+#[derive(Clone, Copy, PartialEq)]
+enum Layouts {
+	Tiered,
+	DramOnly,
+	Switching,
+}
+
+fn run(seed: u64, ops: usize, homes: u64, keyspace: usize, two: bool, layouts: Layouts) -> BucketCensus {
 	let live = Arc::new(AtomicI64::new(0));
 	let mut rng = Rng(seed);
-	let mut table = Table::new_in(Global, Global).with_two_choice(two);
+	let mut table = Table::new_in(Global, Global).with_two_choice(two).with_dram_only(layouts == Layouts::DramOnly);
 	let mut model: HashMap<u64, (bool, u64)> = HashMap::new();
 	let keys: Vec<u64> = (0..keyspace).map(|_| if homes == 0 { rng.next() } else { crowded_key(&mut rng, homes) }).collect();
 	let mut census = BucketCensus::default();
@@ -166,9 +175,16 @@ fn run(seed: u64, ops: usize, homes: u64, keyspace: usize, two: bool) -> BucketC
 					assert!(table.find(absent).is_none());
 				}
 			},
-			// rarely: clear, or empty the table by removals (it frees)
+			// rarely: clear, or empty the table by removals (it frees); switch
+			// the layout
 			_ => {
-				if rng.below(200) == 0 {
+				if layouts == Layouts::Switching && rng.below(20) == 0 {
+					let on = !table.dram_only();
+					assert!(table.set_dram_only(on));
+					if on {
+						assert_eq!(table.location_lens().1, 0, "a DRAM-only table has no tail entries");
+					}
+				} else if rng.below(200) == 0 {
 					let mut seen = 0;
 					table.clear_with(|_| seen += 1);
 					assert_eq!(seen, model.len());
@@ -185,6 +201,10 @@ fn run(seed: u64, ops: usize, homes: u64, keyspace: usize, two: bool) -> BucketC
 
 		if op % 97 == 0 || op + 1 == ops {
 			census = check(&table, &model, &live);
+			if table.dram_only() {
+				assert_eq!((census.fast_in_tail, table.location_lens().1), (0, 0));
+				assert!(table.array_layouts().is_none_or(|(_, tails)| tails.is_none()));
+			}
 			spilled_ever = spilled_ever.max(census.spilled);
 		}
 	}
@@ -199,7 +219,9 @@ fn run(seed: u64, ops: usize, homes: u64, keyspace: usize, two: bool) -> BucketC
 fn the_bucket_table_matches_a_map_with_random_hashes() {
 	for seed in 1..=4 {
 		for two in [false, true] {
-			run(0x9E37_79B9_7F4A_7C15 ^ seed, 60_000, 0, 6_000, two);
+			for layouts in [Layouts::Tiered, Layouts::DramOnly, Layouts::Switching] {
+				run(0x9E37_79B9_7F4A_7C15 ^ seed, 60_000, 0, 6_000, two, layouts);
+			}
 		}
 	}
 }
@@ -211,7 +233,9 @@ fn the_bucket_table_matches_a_map_when_homes_collide() {
 	for two in [false, true] {
 		let mut spilled = 0;
 		for seed in 1..=4 {
-			spilled = spilled.max(run(0xD1B5_4A32_D192_ED03 ^ seed, 40_000, 40, 2_000, two).spilled);
+			for layouts in [Layouts::Tiered, Layouts::DramOnly, Layouts::Switching] {
+				spilled = spilled.max(run(0xD1B5_4A32_D192_ED03 ^ seed, 40_000, 40, 2_000, two, layouts).spilled);
+			}
 		}
 		assert!(spilled > 0, "the collision test must spill (two choices: {two})");
 	}
@@ -369,4 +393,44 @@ fn two_choices_keep_fast_objects_in_heads() {
 
 	drop(table);
 	assert_eq!(live.load(Ordering::Relaxed), 0);
+}
+
+/// A DRAM-only table keeps every entry in a head and allocates no tails; a
+/// switch to the tiered layout files slow entries in tails, and back.
+#[test]
+fn a_dram_only_table_has_no_tails_and_switches_layout_by_a_rebuild() {
+	for two in [false, true] {
+		let live = Arc::new(AtomicI64::new(0));
+		let mut table = Table::new_in(Global, Global).with_two_choice(two).with_dram_only(true);
+		let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+		let keys: Vec<u64> = (0..5_000).map(|_| rng.next()).collect();
+
+		for (i, k) in keys.iter().enumerate() {
+			table.insert_new(*k, Item::new(*k, i % 3 == 0, i as u64, &live));
+		}
+
+		assert_eq!(table.location_lens(), (5_000, 0));
+		let (_, tails) = table.array_layouts().unwrap();
+		assert!(tails.is_none(), "no tail array");
+		let dram_buckets = table.buckets();
+		// 5,000 entries at 5/8 of three slots: 2,667 buckets -> 4,096.
+		assert_eq!(dram_buckets, 4_096);
+
+		assert!(table.set_dram_only(false));
+		table.check().unwrap();
+		let (heads, tails) = table.location_lens();
+		assert!(tails > 3_000 && heads > 1_000, "slow entries move to tails: {heads} / {tails}");
+		assert!(table.array_layouts().unwrap().1.is_some());
+
+		assert!(table.set_dram_only(true));
+		table.check().unwrap();
+		assert_eq!(table.location_lens(), (5_000, 0));
+		assert_eq!(table.buckets(), dram_buckets);
+		for k in &keys {
+			assert!(table.find(*k).unwrap().in_head());
+		}
+
+		drop(table);
+		assert_eq!(live.load(Ordering::Relaxed), 0);
+	}
 }

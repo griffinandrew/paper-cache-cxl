@@ -453,6 +453,11 @@ pub struct SplitConfig {
 	/// `SPLIT_BUCKETS=2`: the bucket table with two candidate buckets per key
 	/// instead of walking to the next bucket ([`buckets::alt`]).
 	pub two_choice: bool,
+	/// `SPLIT_BUCKETS_DRAM_PCT=<0..100>` (with `buckets`): that share of the
+	/// shards (the first ones) keep DRAM-only bucket tables (heads only, no
+	/// tails: an untiered index), the rest tiered ones. `100` = untiered.
+	/// Moved at run time by [`TieredObjectMap::set_bucket_dram_shards`].
+	pub bucket_dram_pct: Option<u8>,
 }
 
 /// A CXL shard replaces a DRAM one only when its decayed access score is this
@@ -477,7 +482,7 @@ enum RowHome {
 impl SplitConfig {
 	/// Every variable unset: the original placement.
 	pub const ORIGINAL: SplitConfig =
-		SplitConfig { tags: false, warm_rows: 0, rewarm: false, all_cxl: false, index_dram_pct: None, heat_ms: None, ctrl_dram: false, buckets: false, two_choice: false };
+		SplitConfig { tags: false, warm_rows: 0, rewarm: false, all_cxl: false, index_dram_pct: None, heat_ms: None, ctrl_dram: false, buckets: false, two_choice: false, bucket_dram_pct: None };
 
 	/// The bucket layout, every other rule off.
 	pub const BUCKETS: SplitConfig = SplitConfig { buckets: true, ..Self::ORIGINAL };
@@ -539,10 +544,15 @@ impl SplitConfig {
 			let buckets = var("SPLIT_BUCKETS");
 			let two_choice = buckets.as_deref() == Some("2");
 			let buckets = two_choice || buckets.is_some_and(|v| v == "1" || v == "on");
-			let mut config = SplitConfig { tags, warm_rows, rewarm, all_cxl, index_dram_pct, heat_ms, ctrl_dram, buckets, two_choice };
+			let bucket_dram_pct = var("SPLIT_BUCKETS_DRAM_PCT").map(|v| {
+				let pct: u8 = v.parse().expect("SPLIT_BUCKETS_DRAM_PCT: a percentage, 0 to 100");
+				assert!(pct <= 100 && buckets, "SPLIT_BUCKETS_DRAM_PCT: a percentage, 0 to 100, with SPLIT_BUCKETS");
+				pct
+			});
+			let mut config = SplitConfig { tags, warm_rows, rewarm, all_cxl, index_dram_pct, heat_ms, ctrl_dram, buckets, two_choice, bucket_dram_pct };
 
 			if config.buckets {
-				config = SplitConfig { two_choice, ..SplitConfig::BUCKETS };
+				config = SplitConfig { two_choice, bucket_dram_pct, ..SplitConfig::BUCKETS };
 			}
 
 			if config.whole_shards() {
@@ -875,6 +885,7 @@ impl<K, V> Shard<K, V> {
 		home: RowHome,
 		hints: &[Arc<TableHint>; 2],
 		ctrl: &Option<Arc<CtrlSplit>>,
+		dram_only: bool,
 	) -> Self {
 		let dram = Counted { inner: Global, bytes: fast_bytes.clone() };
 		let slow = SlowAlloc::for_rows::<Row<K, V>>(Counted { inner: crate::Hybrid::default(), bytes: slow_bytes.clone() }, ctrl.clone());
@@ -888,7 +899,8 @@ impl<K, V> Shard<K, V> {
 			hand: 0,
 			bucketed: config.buckets,
 			bk: BucketTable::new_in(Hinted { inner: dram.clone(), hint: hints[0].clone() }, Hinted { inner: slow, hint: hints[1].clone() })
-				.with_two_choice(config.two_choice),
+				.with_two_choice(config.two_choice)
+				.with_dram_only(dram_only),
 			dram,
 			counters: ShardCounters::default(),
 			home,
@@ -1488,6 +1500,8 @@ pub struct SplitStats {
 	/// check failed (0 expected); the head and tail array bytes.
 	pub buckets: bool,
 	pub bk_two_choice: bool,
+	/// Shards whose bucket table is DRAM-only (heads, no tails).
+	pub bk_dram_only_shards: u64,
 	pub bk_buckets: u64,
 	pub bk_spilled: u64,
 	pub bk_max_steps: u64,
@@ -1541,7 +1555,8 @@ impl<K, V> TieredObjectMap<K, V> {
 			.map(|index| {
 				let home = config.home(index, amount);
 				let hints = [Arc::new(TableHint::default()), Arc::new(TableHint::default())];
-				let shard = Shard::new(&fast_bytes, &slow_bytes, config, home, &hints, &ctrl);
+				let dram_only = config.buckets && config.bucket_dram_pct.is_some_and(|pct| index < dram_shard_count(pct, amount));
+				let shard = Shard::new(&fast_bytes, &slow_bytes, config, home, &hints, &ctrl, dram_only);
 
 				Padded(Slot { heat: AtomicU64::new(0), lock: RwLock::new(shard), hints })
 			})
@@ -1624,6 +1639,23 @@ impl<K, V> TieredObjectMap<K, V> {
 		}
 
 		moved
+	}
+
+	/// Bucket tables (`SplitConfig::buckets`): the first `n` shards keep
+	/// DRAM-only tables (heads only: an untiered index), the rest tiered ones
+	/// (heads and CXL tails); each shard that changes is rebuilt under its
+	/// write lock. Shards changed; 0 without buckets.
+	pub fn set_bucket_dram_shards(&self, n: usize) -> usize {
+		if !self.config.buckets {
+			return 0;
+		}
+
+		self.shards.iter().enumerate().filter(|(index, shard)| shard.0.lock.write().bk.set_dram_only(*index < n)).count()
+	}
+
+	/// Shards whose bucket table is DRAM-only.
+	pub fn bucket_dram_shards(&self) -> usize {
+		self.shards.iter().filter(|shard| shard.0.lock.read().bk.dram_only()).count()
 	}
 
 	/// One pass of the heat thread (`SplitConfig::heat_ms`; nothing
@@ -2135,9 +2167,11 @@ impl<K, V> TieredObjectMap<K, V> {
 				stats.bk_resize_ns_total += shard.bk.resize_ns_total;
 				stats.bk_resize_ns_max = stats.bk_resize_ns_max.max(shard.bk.resize_ns_max);
 
+				stats.bk_dram_only_shards += u64::from(shard.bk.dram_only());
+
 				if let Some((heads, tails)) = shard.bk.array_layouts() {
 					stats.bk_head_bytes += crate::meta::layout_bytes(heads) as u64;
-					stats.bk_tail_bytes += crate::meta::layout_bytes(tails) as u64;
+					stats.bk_tail_bytes += tails.map_or(0, |tails| crate::meta::layout_bytes(tails) as u64);
 				}
 
 				match shard.bk.check() {
@@ -2312,7 +2346,7 @@ impl<K, V> TieredObjectMap<K, V> {
 			};
 
 			// Buckets: the heads' array is DRAM, the tails' the slow node's.
-			let (bk_heads, bk_tails) = shard.bk.array_layouts().map_or((0, 0), |(heads, tails)| (crate::meta::layout_bytes(heads) as u64, crate::meta::layout_bytes(tails) as u64));
+			let (bk_heads, bk_tails) = shard.bk.array_layouts().map_or((0, 0), |(heads, tails)| (crate::meta::layout_bytes(heads) as u64, tails.map_or(0, |tails| crate::meta::layout_bytes(tails) as u64)));
 
 			(fast + crate::meta::usable(shard.fast.allocation_size(), align) + own + slow_in_dram + bk_heads, slow + slow_on_node + bk_tails)
 		})

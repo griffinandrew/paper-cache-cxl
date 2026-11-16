@@ -1338,3 +1338,41 @@ fn ctrl_dram_changes_no_lookup_through_growth_moves_and_shrinks() {
 	assert!(split.split_stats().ctrl_tables > 0);
 	assert_eq!(split.split_stats().ctrl_bind_failed, 0);
 }
+
+/// Bucket tables: `SPLIT_BUCKETS_DRAM_PCT` keeps that share of the shards
+/// DRAM-only (no tails, every row in DRAM), and `set_bucket_dram_shards`
+/// moves the dial at run time by rebuilding shards; every object stays, and
+/// the map's bytes follow (no slow bytes when every shard is DRAM-only).
+#[test]
+fn bucket_shards_move_between_dram_only_and_tiered() {
+	for two_choice in [false, true] {
+		let map = Map::with_config(8, SplitConfig { two_choice, bucket_dram_pct: Some(50), ..SplitConfig::BUCKETS });
+
+		for i in 0..4_000u64 {
+			map.insert(key(i), object(key(i), if i % 3 == 0 { Tier::Fast } else { Tier::Slow }));
+		}
+
+		assert_eq!(map.bucket_dram_shards(), 4);
+		assert_eq!(map.table_bytes(), map.table_bytes_by_layout());
+
+		assert_eq!(map.set_bucket_dram_shards(8), 4);
+		assert_eq!(map.bucket_dram_shards(), 8);
+		assert_eq!(map.tier_lens(), (4_000, 0), "every row in a head");
+		assert_eq!(map.table_bytes().1, 0, "no tails anywhere");
+		assert_eq!(map.table_bytes(), map.table_bytes_by_layout());
+
+		assert_eq!(map.set_bucket_dram_shards(0), 8);
+		assert_eq!(map.bucket_dram_shards(), 0);
+		assert!(map.table_bytes().1 > 0);
+		assert_eq!(map.table_bytes(), map.table_bytes_by_layout());
+
+		for i in 0..4_000u64 {
+			let object = map.get_ref(&key(i)).expect("present");
+			assert_eq!(object.bytes()[0], key(i) as u8);
+		}
+		assert_eq!(map.len(), 4_000);
+		let audit = map.audit();
+		assert_eq!((audit.misplaced_in_fast, audit.misplaced_in_slow), (0, 0), "{audit:?}");
+		assert_eq!(map.split_stats().bk_check_failed, 0);
+	}
+}

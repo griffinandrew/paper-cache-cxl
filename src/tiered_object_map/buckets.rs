@@ -75,6 +75,17 @@
 //! that cannot get a head slot from 4-7% to 0.1-0.7%, and nothing overflows
 //! up to 1.1x the growth loads.
 //!
+//! # DRAM-only tables (`SPLIT_BUCKETS_DRAM_PCT`)
+//!
+//! [`BucketTable::set_dram_only`]: the same heads and no tails at all, every
+//! entry in a head whatever its tier (always walking, up to
+//! [`MAX_PROBE_DRAM`] buckets), grown at [`DRAM_LOAD`] of the head slots: an
+//! untiered index, one line per lookup (two for an entry spilled past its
+//! home), 34-68 bytes an entry between growths.
+//! A table switches layout at run time by a rebuild (a resize into the other
+//! layout, under the shard's write lock), so a map can hold some shards
+//! DRAM-only and the rest tiered: the dial from untiered to fully tiered.
+//!
 //! Prior art: MemC3 (4-slot tagged buckets), Folly F14 (7-bit tags, overflow
 //! counts), Valkey 8 (64-byte buckets with hash bytes beside the pointers),
 //! Dash (fingerprints to spare slow memory, stash buckets), CCEH and Level
@@ -100,6 +111,11 @@ const _: () = assert!(SLOTS <= TAG_BYTES && TAIL_SLOTS <= 16);
 pub const HEAD_LOAD: (usize, usize) = (1, 2);
 /// Slow objects per tail slot, at most, before the table doubles.
 pub const TAIL_LOAD: (usize, usize) = (5, 8);
+/// Entries per head slot, at most, in a DRAM-only table before it doubles.
+pub const DRAM_LOAD: (usize, usize) = (5, 8);
+/// Buckets an insert walks in a DRAM-only table (which always walks: two
+/// choices of three-slot heads fill both too often at its load).
+pub const MAX_PROBE_DRAM: usize = 8;
 /// Buckets an insert walks (its home and three more) before the table
 /// doubles instead: runs of full buckets cannot build up, so a lookup's walk
 /// stays short too (a resize re-places entries however far it must).
@@ -235,6 +251,10 @@ pub struct BucketTable<T, AH: Allocator, AT: Allocator> {
 	in_tail: usize,
 	/// Two candidate buckets per key instead of walking ([`alt`]).
 	two: bool,
+	/// The layout new arrays get: heads only (every entry in a head), or
+	/// heads and tails. `has_tails`: whether the CURRENT arrays have tails.
+	dram_only: bool,
+	has_tails: bool,
 	/// Resizes so far, and the time they held the table (the shard's write
 	/// lock): in all and the longest one, nanoseconds (diagnostics).
 	pub resizes: u64,
@@ -262,6 +282,8 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 			slow: 0,
 			in_tail: 0,
 			two: false,
+			dram_only: false,
+			has_tails: false,
 			resizes: 0,
 			resize_ns_total: 0,
 			resize_ns_max: 0,
@@ -281,6 +303,42 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 	#[inline]
 	pub fn two_choice(&self) -> bool {
 		self.two
+	}
+
+	/// Whether placement walks (F14 counts) rather than taking one of two
+	/// candidates: walking tables, and every DRAM-only one.
+	#[inline]
+	fn walking(&self) -> bool {
+		!self.two || self.dram_only
+	}
+
+	/// Heads only, from the first insert (see [`Self::set_dram_only`]).
+	pub fn with_dram_only(mut self, on: bool) -> Self {
+		assert!(self.buckets == 0, "chosen before the first insert");
+		self.dram_only = on;
+		self
+	}
+
+	#[inline]
+	pub fn dram_only(&self) -> bool {
+		self.dram_only
+	}
+
+	/// Switches the layout: heads only (`on`: an untiered table, every entry
+	/// in DRAM) or heads and tails. A rebuild of every entry into new arrays,
+	/// under the caller's exclusive access. Whether the layout changed.
+	pub fn set_dram_only(&mut self, on: bool) -> bool {
+		if self.dram_only == on {
+			return false;
+		}
+
+		self.dram_only = on;
+
+		if self.buckets > 0 {
+			self.resize(self.needed(self.fast, self.slow));
+		}
+
+		true
 	}
 
 	#[inline]
@@ -401,7 +459,7 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 			return (None, probe);
 		}
 
-		if self.two {
+		if !self.walking() {
 			return self.probe_two::<MARK>(hash);
 		}
 
@@ -554,7 +612,11 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 		let loc = loop {
 			// A table already four times what its loads need is not short of
 			// buckets but of spread (keys sharing homes): place however far.
-			let limit = if !self.two && Self::needed(self.fast, self.slow) * 4 <= self.buckets { self.buckets } else { MAX_PROBE };
+			let limit = match (self.walking() && self.needed(self.fast, self.slow) * 4 <= self.buckets, self.dram_only) {
+				(true, _) => self.buckets,
+				(false, true) => MAX_PROBE_DRAM,
+				(false, false) => MAX_PROBE,
+			};
 
 			match self.try_place(hash, item, limit) {
 				Ok(loc) => break loc,
@@ -577,7 +639,7 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 	/// Grows the table if it would pass its loads with `fast` more fast and
 	/// `slow` more slow objects.
 	fn grow_for(&mut self, fast: usize, slow: usize) {
-		let need = Self::needed(self.fast + fast, self.slow + slow);
+		let need = self.needed(self.fast + fast, self.slow + slow);
 
 		if need > self.buckets {
 			self.resize(need.max(self.buckets * 2));
@@ -586,7 +648,11 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 
 	/// The fewest buckets (a power of two, at least the floor) that keep
 	/// `fast` and `slow` objects within the loads.
-	fn needed(fast: usize, slow: usize) -> usize {
+	fn needed(&self, fast: usize, slow: usize) -> usize {
+		if self.dram_only {
+			return ((fast + slow) * DRAM_LOAD.1).div_ceil(HEAD_SLOTS * DRAM_LOAD.0).max(1).next_power_of_two().max(FLOOR_BUCKETS);
+		}
+
 		let by_head = (fast * HEAD_LOAD.1).div_ceil(HEAD_SLOTS * HEAD_LOAD.0);
 		let by_tail = (slow * TAIL_LOAD.1).div_ceil(TAIL_SLOTS * TAIL_LOAD.0);
 
@@ -684,6 +750,11 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 		let occupied = self.occupied(bucket);
 		let free = !occupied & ALL_MASK;
 		let (head_free, tail_free) = ((free & HEAD_MASK).count_ones(), (free & TAIL_MASK).count_ones());
+
+		if self.dram_only {
+			return (head_free, head_free);
+		}
+
 		let needed = if fast { head_free + u32::from(head_free == 0 && tail_free > 0 && self.slow_in_head(bucket, occupied).is_some()) } else { tail_free };
 
 		(needed, head_free + tail_free)
@@ -696,6 +767,10 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 		let occupied = self.occupied(bucket);
 		let free = !occupied & ALL_MASK;
 		let (head_free, tail_free) = (free & HEAD_MASK, free & TAIL_MASK);
+
+		if self.dram_only {
+			return (head_free != 0).then(|| head_free.trailing_zeros() as usize);
+		}
 
 		if !fast {
 			return (tail_free != 0).then(|| tail_free.trailing_zeros() as usize);
@@ -766,6 +841,10 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 		let free = !occupied & ALL_MASK;
 		let (head_free, tail_free) = (free & HEAD_MASK, free & TAIL_MASK);
 
+		if self.dram_only {
+			return (head_free != 0).then(|| head_free.trailing_zeros() as usize);
+		}
+
 		if fast {
 			if head_free != 0 {
 				return Some(head_free.trailing_zeros() as usize);
@@ -805,7 +884,7 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 		let fast = item.is_fast();
 		let mask = self.mask();
 
-		if self.two {
+		if !self.walking() {
 			let (first, second) = (home(hash, mask), alt(hash, mask));
 			let order = if self.room(second, fast) > self.room(first, fast) { [second, first] } else { [first, second] };
 			let _ = limit;
@@ -863,7 +942,7 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 			self.in_tail -= 1;
 		}
 
-		if !self.two {
+		if self.walking() {
 			let home = home(hash, mask);
 			let steps = loc.bucket.wrapping_sub(home) & mask;
 
@@ -916,6 +995,23 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 	/// Whether the slot changed part.
 	pub fn retier(&mut self, loc: Loc, was_fast: bool) -> bool {
 		let fast = self.get(loc).is_fast();
+
+		if self.dram_only {
+			// Every slot is a head slot: only the counts follow.
+			match (was_fast, fast) {
+				(false, true) => {
+					self.slow -= 1;
+					self.fast += 1;
+				},
+				(true, false) => {
+					self.fast -= 1;
+					self.slow += 1;
+				},
+				_ => {},
+			}
+
+			return false;
+		}
 
 		match (was_fast, fast) {
 			(false, true) => {
@@ -991,15 +1087,17 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 		debug_assert!(buckets.is_power_of_two() && buckets * SLOTS > self.len());
 
 		let started = std::time::Instant::now();
-		let (old_heads, old_tails, old_buckets, old_in_tail) = (self.heads, self.tails, self.buckets, self.in_tail);
+		let (old_heads, old_tails, old_buckets, old_in_tail, old_has_tails) = (self.heads, self.tails, self.buckets, self.in_tail, self.has_tails);
+		let with_tails = !self.dram_only;
 		let mut buckets = buckets;
 
 		'attempt: loop {
-			let (heads, tails) = Self::allocate(&self.ah, &self.at, buckets);
+			let (heads, tails) = Self::allocate(&self.ah, &self.at, buckets, with_tails);
 
 			self.heads = heads;
 			self.tails = tails;
 			self.buckets = buckets;
+			self.has_tails = with_tails;
 			self.in_tail = 0;
 
 			for bucket in 0..old_buckets {
@@ -1026,7 +1124,7 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 					if let Err(item) = self.try_place(slot.hash, item, buckets) {
 						core::mem::forget(item);
 						// SAFETY: the new arrays hold only copies; nothing is dropped.
-						unsafe { Self::free(&self.ah, &self.at, heads, tails, buckets) };
+						unsafe { Self::free(&self.ah, &self.at, heads, tails, buckets, with_tails) };
 						buckets *= 2;
 						continue 'attempt;
 					}
@@ -1041,7 +1139,7 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 		if old_buckets > 0 {
 			// SAFETY: the arrays `allocate` made for `old_buckets`; their items
 			// now live in the new arrays.
-			unsafe { Self::free(&self.ah, &self.at, old_heads, old_tails, old_buckets) };
+			unsafe { Self::free(&self.ah, &self.at, old_heads, old_tails, old_buckets, old_has_tails) };
 		}
 
 		let _ = old_in_tail;
@@ -1059,14 +1157,20 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 
 	/// The usable bytes of the two arrays at `buckets`, as the allocators
 	/// count them: `(heads, tails)`.
-	pub fn array_layouts(&self) -> Option<(Layout, Layout)> {
-		(self.buckets > 0).then(|| Self::layouts(self.buckets))
+	pub fn array_layouts(&self) -> Option<(Layout, Option<Layout>)> {
+		(self.buckets > 0).then(|| {
+			let (heads, tails) = Self::layouts(self.buckets);
+			(heads, self.has_tails.then_some(tails))
+		})
 	}
 
-	fn allocate(ah: &AH, at: &AT, buckets: usize) -> (NonNull<Head<T>>, NonNull<Tail<T>>) {
+	fn allocate(ah: &AH, at: &AT, buckets: usize, with_tails: bool) -> (NonNull<Head<T>>, NonNull<Tail<T>>) {
 		let (hl, tl) = Self::layouts(buckets);
 		let heads = ah.allocate(hl).unwrap_or_else(|_| std::alloc::handle_alloc_error(hl)).cast::<Head<T>>();
-		let tails = at.allocate(tl).unwrap_or_else(|_| std::alloc::handle_alloc_error(tl)).cast::<Tail<T>>();
+		let tails = match with_tails {
+			true => at.allocate(tl).unwrap_or_else(|_| std::alloc::handle_alloc_error(tl)).cast::<Tail<T>>(),
+			false => NonNull::dangling(),
+		};
 
 		// Every head's control (and slots) zeroed: no tags, no counts.
 		// SAFETY: a fresh block of `hl.size()` bytes.
@@ -1078,13 +1182,15 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 	/// # Safety
 	/// The arrays `allocate` returned for `buckets`, their items moved out or
 	/// dropped.
-	unsafe fn free(ah: &AH, at: &AT, heads: NonNull<Head<T>>, tails: NonNull<Tail<T>>, buckets: usize) {
+	unsafe fn free(ah: &AH, at: &AT, heads: NonNull<Head<T>>, tails: NonNull<Tail<T>>, buckets: usize, with_tails: bool) {
 		let (hl, tl) = Self::layouts(buckets);
 
 		// SAFETY: as the caller promises.
 		unsafe {
 			ah.deallocate(heads.cast(), hl);
-			at.deallocate(tails.cast(), tl);
+			if with_tails {
+				at.deallocate(tails.cast(), tl);
+			}
 		}
 	}
 
@@ -1097,7 +1203,8 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 
 		if self.is_empty() {
 			// SAFETY: no items; the arrays are this table's.
-			unsafe { Self::free(&self.ah, &self.at, self.heads, self.tails, self.buckets) };
+			unsafe { Self::free(&self.ah, &self.at, self.heads, self.tails, self.buckets, self.has_tails) };
+			self.has_tails = false;
 			self.heads = NonNull::dangling();
 			self.tails = NonNull::dangling();
 			self.buckets = 0;
@@ -1111,9 +1218,11 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 
 		let head_cap = self.buckets * HEAD_SLOTS * HEAD_LOAD.0 / HEAD_LOAD.1;
 		let tail_cap = self.buckets * TAIL_SLOTS * TAIL_LOAD.0 / TAIL_LOAD.1;
+		let dram_cap = self.buckets * HEAD_SLOTS * DRAM_LOAD.0 / DRAM_LOAD.1;
+		let sparse = if self.dram_only { self.len() * 8 < dram_cap * 3 } else { self.fast * 8 < head_cap * 3 && self.slow * 8 < tail_cap * 3 };
 
-		if self.fast * 8 < head_cap * 3 && self.slow * 8 < tail_cap * 3 {
-			let target = Self::needed(self.fast * 4 / 3 + 1, self.slow * 4 / 3 + 1);
+		if sparse {
+			let target = self.needed(self.fast * 4 / 3 + 1, self.slow * 4 / 3 + 1);
 
 			if target < self.buckets {
 				self.resize(target);
@@ -1202,6 +1311,10 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 			let mut fast_tail = 0u16;
 			let mut fast_in_head = 0;
 
+			if !self.has_tails && occupied & TAIL_MASK != 0 {
+				return Err(format!("bucket {bucket}: a tail entry in a table without tails"));
+			}
+
 			if head.tags[SLOTS..].iter().any(|t| *t != 0) {
 				return Err(format!("bucket {bucket}: a tag past the slots"));
 			}
@@ -1221,7 +1334,7 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 
 				let home = home(hash, mask);
 
-				if self.two {
+				if !self.walking() {
 					if bucket != home && bucket != alt(hash, mask) {
 						return Err(format!("{loc:?}: hash {hash:#x} in neither candidate"));
 					}
@@ -1327,7 +1440,9 @@ impl<T, AH: Allocator, AT: Allocator> Drop for BucketTable<T, AH, AT> {
 		// SAFETY: this table's arrays, items dropped.
 		unsafe {
 			self.ah.deallocate(self.heads.cast(), heads);
-			self.at.deallocate(self.tails.cast(), tails);
+			if self.has_tails {
+				self.at.deallocate(self.tails.cast(), tails);
+			}
 		}
 	}
 }
