@@ -277,8 +277,9 @@ fn the_map_counts_its_own_tables_per_tier() {
 	assert_eq!(map.table_bytes(), map.table_bytes_by_layout());
 	assert!(map.table_bytes().1 > slow);
 	// The fast TABLES: the counter less the shard's own tags and access bits
-	// (`SPLIT_TAGS` keeps a tag per slow row in DRAM).
-	let own = map.split_stats().tag_bytes + map.split_stats().touched_bytes;
+	// (`SPLIT_TAGS` keeps a tag per slow row in DRAM) and the slow tables'
+	// control pages (`SPLIT_CTRL_DRAM` keeps them in DRAM).
+	let own = map.split_stats().tag_bytes + map.split_stats().touched_bytes + map.split_stats().ctrl_dram_bytes;
 	assert!(map.table_bytes().0 - own < fast / 8, "the emptied fast tables shrank: {:?} (tags/bits {own}) from {fast}", map.table_bytes());
 	assert_placed(&map);
 
@@ -1217,4 +1218,123 @@ fn prefetching_the_slow_table_before_every_lookup_changes_nothing() {
 	// Whole shards keep every row in one table: nothing to prefetch ahead of.
 	let map = Map::with_config(8, SplitConfig { tags: true, index_dram_pct: Some(50), ..SplitConfig::ORIGINAL });
 	assert!(!map.prefetch_slow);
+}
+
+/// The node of the page at `ptr` (faulted in by its range's policy if it is
+/// not yet), by `get_mempolicy(MPOL_F_NODE | MPOL_F_ADDR)`.
+fn node_of_addr(ptr: *const u8) -> i32 {
+	const MPOL_F_NODE: libc::c_int = 1;
+	const MPOL_F_ADDR: libc::c_int = 2;
+	let mut node: libc::c_int = -1;
+	let rc = unsafe {
+		libc::syscall(
+			libc::SYS_get_mempolicy,
+			&raw mut node,
+			core::ptr::null_mut::<libc::c_ulong>(),
+			0usize,
+			ptr as usize,
+			(MPOL_F_NODE | MPOL_F_ADDR) as libc::c_ulong,
+		)
+	};
+
+	if rc != 0 { -1 } else { node }
+}
+
+#[test]
+fn ctrl_dram_puts_the_slow_tables_control_bytes_in_dram_and_their_rows_on_the_slow_node() {
+	assert_eq!(unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize, PAGE);
+	assert_eq!(core::mem::size_of::<Row<u64, crate::TieredBuffer>>(), 16, "16-byte rows: 256 buckets is one page of them");
+
+	let map = Map::with_config(8, SplitConfig { ctrl_dram: true, ..SplitConfig::ORIGINAL });
+	let ctrl = map.ctrl_split.clone().expect("ctrl_dram on");
+
+	// 8 shards x ~2_000 slow rows: every slow table past 256 buckets.
+	for i in 0..16_000 {
+		assert!(map.insert(key(i), object(key(i), Tier::Slow)).is_none());
+	}
+
+	for i in 0..500 {
+		assert!(map.insert(key(100_000 + i), object(key(100_000 + i), Tier::Fast)).is_none());
+	}
+
+	assert_placed(&map);
+
+	let stats = map.split_stats();
+
+	assert!(stats.ctrl_dram, "{stats:?}");
+	assert_eq!(stats.ctrl_tables, 8, "{stats:?}");
+	assert_eq!(stats.ctrl_bind_failed, 0, "{stats:?}");
+	assert!(stats.ctrl_dram_bytes >= 8 * PAGE as u64, "{stats:?}");
+
+	let fast = crate::numa_alloc::fast_node_physical() as i32;
+	let slow = crate::numa_alloc::NODE_SLOW as i32;
+
+	for slot in map.shards.iter() {
+		let shard = slot.0.lock.read();
+		let (ctrl_at, buckets) = slot.0.hints[1].geometry::<Row<u64, crate::TieredBuffer>>().expect("slow table allocated");
+
+		assert!(buckets >= 256, "{buckets} buckets");
+		assert_eq!(ctrl_at % PAGE, 0, "the control bytes start on a page");
+		assert_eq!(node_of_addr(ctrl_at as *const u8), fast, "first control byte in DRAM");
+		assert_eq!(node_of_addr((ctrl_at + buckets + GROUP_WIDTH - 1) as *const u8), fast, "last control byte in DRAM");
+		assert_eq!(node_of_addr((ctrl_at - 1) as *const u8), slow, "the last row byte on the slow node");
+
+		let row = shard.slow.iter().next().expect("slow rows") as *const Row<u64, crate::TieredBuffer> as *const u8;
+
+		assert_eq!(node_of_addr(row), slow, "a row on the slow node");
+	}
+
+	for i in 0..16_000 {
+		assert_eq!(map.table_of(&key(i)), Some(Tier::Slow));
+		assert_eq!(map.get_ref(&key(i)).expect("present").bytes()[0], key(i) as u8);
+	}
+
+	for i in 0..500 {
+		assert_eq!(map.table_of(&key(100_000 + i)), Some(Tier::Fast));
+	}
+
+	assert!(map.get_ref(&2).is_none());
+	assert_eq!(map.table_of(&2), None);
+
+	// The control pages are DRAM metadata: inside the fast counter.
+	let (fast_bytes, _) = map.table_bytes();
+	assert!(fast_bytes >= stats.ctrl_dram_bytes, "{fast_bytes} < {}", stats.ctrl_dram_bytes);
+
+	// Every mapping goes back at the drop, and its bytes with it.
+	drop(map);
+	assert_eq!(ctrl.tables.load(Ordering::Relaxed), 0);
+	assert_eq!(ctrl.bytes.load(Ordering::Relaxed), 0);
+	assert_eq!(ctrl.dram.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn ctrl_dram_changes_no_lookup_through_growth_moves_and_shrinks() {
+	let maps = [Map::with_config(8, SplitConfig::ORIGINAL), Map::with_config(8, SplitConfig { ctrl_dram: true, ..SplitConfig::ORIGINAL })];
+
+	for map in &maps {
+		for i in 0..20_000 {
+			map.insert(key(i), object(key(i), if i % 4 == 0 { Tier::Fast } else { Tier::Slow }));
+		}
+
+		// Move a third the other way, then remove half: the slow tables shrink.
+		for i in (0..20_000).step_by(3) {
+			retier(map, key(i), if i % 4 == 0 { Tier::Slow } else { Tier::Fast });
+		}
+
+		for i in (0..20_000).step_by(2) {
+			let _ = Removal::take_if(map, &key(i), |_| true);
+		}
+	}
+
+	let [plain, split] = &maps;
+
+	assert_eq!(assert_consistent(plain).slow_rows, assert_consistent(split).slow_rows);
+	assert_eq!(plain.tier_lens(), split.tier_lens());
+
+	for i in 0..20_000 {
+		assert_eq!(plain.table_of(&key(i)), split.table_of(&key(i)), "key {i}");
+	}
+
+	assert!(split.split_stats().ctrl_tables > 0);
+	assert_eq!(split.split_stats().ctrl_bind_failed, 0);
 }

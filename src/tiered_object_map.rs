@@ -49,6 +49,11 @@
 //! is one probe, a slow hit or a miss two. The slow probe touches CXL (the
 //! slow table's control bytes and the row).
 //!
+//! Under `SPLIT_CTRL_DRAM=1` ([`SlowAlloc`]) a slow table's control bytes are
+//! in DRAM and only its rows on CXL, so the slow probe reads CXL only for a
+//! bucket whose 7-bit tag matches: a miss or a new key's insert reads none
+//! (but for tag collisions), a slow hit one line, the row.
+//!
 //! # Accounting
 //!
 //! Each table allocates through a counting wrapper ([`Counted`]) that charges
@@ -210,8 +215,155 @@ unsafe impl<A: Allocator> Allocator for Hinted<A> {
 	}
 }
 
+/// The page size the control-byte split assumes (checked by the tests).
+const PAGE: usize = 4096;
+
+/// One map's control-bytes-in-DRAM state ([`SplitConfig::ctrl_dram`]), shared
+/// by its slow tables' allocators: the DRAM counter the control pages are
+/// charged to, the DRAM node they are bound to, and counts for `SPLITSTATS`.
+pub struct CtrlSplit {
+	dram: Arc<AtomicI64>,
+	fast_node: u32,
+	tables: AtomicI64,
+	bytes: AtomicI64,
+	bind_failed: AtomicU64,
+}
+
+impl CtrlSplit {
+	fn new(dram: Arc<AtomicI64>) -> Self {
+		CtrlSplit {
+			dram,
+			fast_node: crate::numa_alloc::fast_node_physical(),
+			tables: AtomicI64::new(0),
+			bytes: AtomicI64::new(0),
+			bind_failed: AtomicU64::new(0),
+		}
+	}
+}
+
+/// Binds the pages of `[addr, addr + len)` to `node` (`MPOL_BIND |
+/// MPOL_F_STATIC_NODES`, as the slow arenas' extent hooks do), before any of
+/// them is faulted, so every fault is placed by it. Whether the kernel took it.
+fn bind_pages(addr: *mut libc::c_void, len: usize, node: u32) -> bool {
+	const WORDS: usize = 16;
+	let mut mask = [0 as libc::c_ulong; WORDS];
+	mask[node as usize / 64] |= 1 << (node % 64);
+
+	// SAFETY: `addr..addr + len` is a mapping of the caller's own; mbind only
+	// sets its policy.
+	let rc = unsafe {
+		libc::syscall(
+			libc::SYS_mbind,
+			addr,
+			len as libc::c_ulong,
+			(libc::MPOL_BIND | libc::MPOL_F_STATIC_NODES) as libc::c_int,
+			mask.as_ptr(),
+			(WORDS * 64) as libc::c_ulong,
+			0 as libc::c_uint,
+		)
+	};
+
+	rc == 0
+}
+
+/// The slow tables' allocator: the slow pool (`crate::Hybrid`, counted to the
+/// slow counter) -- or, under [`SplitConfig::ctrl_dram`], for a whole table of
+/// at least 256 buckets (16-byte rows), a mapping of the table's own whose ROW
+/// pages are bound to the slow node and whose CONTROL pages are bound to the
+/// DRAM node. hashbrown lays a table out as one block: `buckets` rows, then the
+/// control bytes from `size_of(row) * buckets` (rounded to the control
+/// alignment) on, which at that size is a whole number of pages, so the two
+/// never share a page. The control pages are charged to the DRAM counter (DRAM
+/// metadata, in M), the row pages to the slow one. A layout decides the path,
+/// so a block goes back the way it came.
+#[derive(Clone)]
+pub struct SlowAlloc {
+	cxl: Counted<crate::Hybrid>,
+	ctrl: Option<Arc<CtrlSplit>>,
+	row: usize,
+	ctrl_align: usize,
+}
+
+impl SlowAlloc {
+	fn for_rows<T>(cxl: Counted<crate::Hybrid>, ctrl: Option<Arc<CtrlSplit>>) -> Self {
+		SlowAlloc { cxl, ctrl, row: core::mem::size_of::<T>(), ctrl_align: core::mem::align_of::<T>().max(GROUP_WIDTH) }
+	}
+
+	/// Where the control bytes start in a block of `layout`, when the split is
+	/// on and `layout` is a whole table of this allocator's rows (`buckets` a
+	/// power of two, `offset + buckets + GROUP_WIDTH` bytes, as
+	/// `TableHint::geometry` reads it) whose control offset is a whole number
+	/// of pages. `None` sends the block to the slow pool whole.
+	fn split_at(&self, layout: Layout) -> Option<usize> {
+		if self.ctrl.is_none() || self.row == 0 || layout.align() > PAGE || layout.size() <= GROUP_WIDTH {
+			return None;
+		}
+
+		let buckets = (layout.size() - GROUP_WIDTH) / (self.row + 1);
+
+		if !buckets.is_power_of_two() {
+			return None;
+		}
+
+		let offset = (self.row * buckets).next_multiple_of(self.ctrl_align);
+
+		(offset + buckets + GROUP_WIDTH == layout.size() && offset % PAGE == 0).then_some(offset)
+	}
+}
+
+// SAFETY: a split block is a fresh mapping of its own, unmapped at its free
+// with the length its layout gives (the same layout both times); every other
+// block comes from `cxl` and goes back to it as given.
+unsafe impl Allocator for SlowAlloc {
+	fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+		let (Some(ctrl), Some(offset)) = (&self.ctrl, self.split_at(layout)) else {
+			return self.cxl.allocate(layout);
+		};
+		let len = layout.size().next_multiple_of(PAGE);
+
+		// SAFETY: a new private anonymous mapping; nothing else refers to it.
+		let base = unsafe {
+			libc::mmap(core::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
+		};
+
+		if base == libc::MAP_FAILED {
+			return Err(AllocError);
+		}
+
+		let rows = bind_pages(base, offset, crate::numa_alloc::NODE_SLOW);
+		// SAFETY: `offset < len`: inside the mapping.
+		let control = bind_pages(unsafe { base.cast::<u8>().add(offset) }.cast(), len - offset, ctrl.fast_node);
+
+		ctrl.bind_failed.fetch_add(u64::from(!rows) + u64::from(!control), Ordering::Relaxed);
+		ctrl.tables.fetch_add(1, Ordering::Relaxed);
+		ctrl.bytes.fetch_add((len - offset) as i64, Ordering::Relaxed);
+		ctrl.dram.fetch_add((len - offset) as i64, Ordering::Relaxed);
+		self.cxl.bytes.fetch_add(offset as i64, Ordering::Relaxed);
+
+		let ptr = NonNull::new(base.cast::<u8>()).ok_or(AllocError)?;
+
+		Ok(NonNull::slice_from_raw_parts(ptr, layout.size()))
+	}
+
+	unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+		let (Some(ctrl), Some(offset)) = (&self.ctrl, self.split_at(layout)) else {
+			// SAFETY: forwarded as the caller gave it.
+			return unsafe { self.cxl.deallocate(ptr, layout) };
+		};
+		let len = layout.size().next_multiple_of(PAGE);
+
+		ctrl.tables.fetch_sub(1, Ordering::Relaxed);
+		ctrl.bytes.fetch_sub((len - offset) as i64, Ordering::Relaxed);
+		ctrl.dram.fetch_sub((len - offset) as i64, Ordering::Relaxed);
+		self.cxl.bytes.fetch_sub(offset as i64, Ordering::Relaxed);
+
+		// SAFETY: the mapping `allocate` made for this layout, `len` long.
+		unsafe { libc::munmap(ptr.as_ptr().cast(), len) };
+	}
+}
+
 type FastTable<K, V> = HashTable<Row<K, V>, Hinted<Counted<Global>>>;
-type SlowTable<K, V> = HashTable<Row<K, V>, Hinted<Counted<crate::Hybrid>>>;
+type SlowTable<K, V> = HashTable<Row<K, V>, Hinted<SlowAlloc>>;
 
 type DramVec<T> = allocator_api2::vec::Vec<T, Counted<Global>>;
 
@@ -257,6 +409,10 @@ pub struct SplitConfig {
 	/// since, and swaps a CXL shard into DRAM when its score beats the coldest
 	/// DRAM shard's by [`HEAT_MARGIN`]. It never touches the policy worker.
 	pub heat_ms: Option<u32>,
+	/// `SPLIT_CTRL_DRAM=1`: the slow tables' control bytes in DRAM, their rows
+	/// on CXL ([`SlowAlloc`]): a slow-table probe reads CXL only for a bucket
+	/// whose tag matches. Charged as DRAM metadata (~1-2 bytes a slow row).
+	pub ctrl_dram: bool,
 }
 
 /// A CXL shard replaces a DRAM one only when its decayed access score is this
@@ -281,7 +437,7 @@ enum RowHome {
 impl SplitConfig {
 	/// Every variable unset: the original placement.
 	pub const ORIGINAL: SplitConfig =
-		SplitConfig { tags: false, warm_rows: 0, rewarm: false, all_cxl: false, index_dram_pct: None, heat_ms: None };
+		SplitConfig { tags: false, warm_rows: 0, rewarm: false, all_cxl: false, index_dram_pct: None, heat_ms: None, ctrl_dram: false };
 
 	/// Whether shards keep all their rows in one tier (`all_cxl`,
 	/// `index_dram_pct`) instead of filing rows by their values' tiers.
@@ -336,7 +492,8 @@ impl SplitConfig {
 				assert!(index_dram_pct.is_some() && !all_cxl, "SPLIT_SHARD_HEAT_MS needs SPLIT_INDEX_DRAM_PCT (and not SPLIT_ALL_CXL)");
 				ms
 			});
-			let mut config = SplitConfig { tags, warm_rows, rewarm, all_cxl, index_dram_pct, heat_ms };
+			let ctrl_dram = var("SPLIT_CTRL_DRAM").is_some_and(|v| v == "1" || v == "on");
+			let mut config = SplitConfig { tags, warm_rows, rewarm, all_cxl, index_dram_pct, heat_ms, ctrl_dram };
 
 			if config.whole_shards() {
 				config.warm_rows = 0;
@@ -661,9 +818,10 @@ impl<K, V> Shard<K, V> {
 		config: SplitConfig,
 		home: RowHome,
 		hints: &[Arc<TableHint>; 2],
+		ctrl: &Option<Arc<CtrlSplit>>,
 	) -> Self {
 		let dram = Counted { inner: Global, bytes: fast_bytes.clone() };
-		let slow = Counted { inner: crate::Hybrid::default(), bytes: slow_bytes.clone() };
+		let slow = SlowAlloc::for_rows::<Row<K, V>>(Counted { inner: crate::Hybrid::default(), bytes: slow_bytes.clone() }, ctrl.clone());
 
 		Shard {
 			fast: HashTable::new_in(Hinted { inner: dram.clone(), hint: hints[0].clone() }),
@@ -1112,6 +1270,8 @@ pub struct TieredObjectMap<K, V> {
 	/// fast hits inside the ~40 ns noise). Off for whole shards, whose rows
 	/// are in one table.
 	prefetch_slow: bool,
+	/// `SplitConfig::ctrl_dram`'s shared state (`None` when off).
+	ctrl_split: Option<Arc<CtrlSplit>>,
 
 	/// Usable bytes of every fast table, and of every slow table.
 	fast_bytes: Arc<AtomicI64>,
@@ -1190,6 +1350,13 @@ pub struct SplitStats {
 	pub touched_bytes: u64,
 	pub dram_map_bytes: u64,
 	pub slow_map_bytes: u64,
+	/// `SplitConfig::ctrl_dram`: slow tables whose control bytes are in DRAM
+	/// (mappings of their own), the DRAM those control pages hold (inside
+	/// `dram_map_bytes`), and page bindings the kernel refused (0 expected).
+	pub ctrl_dram: bool,
+	pub ctrl_tables: u64,
+	pub ctrl_dram_bytes: u64,
+	pub ctrl_bind_failed: u64,
 }
 
 /// DashMap's default shard count: four per CPU, rounded up to a power of two
@@ -1223,12 +1390,13 @@ impl<K, V> TieredObjectMap<K, V> {
 
 		let fast_bytes = Arc::new(AtomicI64::new(0));
 		let slow_bytes = Arc::new(AtomicI64::new(0));
+		let ctrl = config.ctrl_dram.then(|| Arc::new(CtrlSplit::new(fast_bytes.clone())));
 
 		let shards = (0..amount)
 			.map(|index| {
 				let home = config.home(index, amount);
 				let hints = [Arc::new(TableHint::default()), Arc::new(TableHint::default())];
-				let shard = Shard::new(&fast_bytes, &slow_bytes, config, home, &hints);
+				let shard = Shard::new(&fast_bytes, &slow_bytes, config, home, &hints, &ctrl);
 
 				Padded(Slot { heat: AtomicU64::new(0), lock: RwLock::new(shard), hints })
 			})
@@ -1251,6 +1419,7 @@ impl<K, V> TieredObjectMap<K, V> {
 			shift: 64 - amount.trailing_zeros(),
 			heat: Mutex::new(heat),
 			prefetch_slow: prefetch_slow_env() && !config.whole_shards(),
+			ctrl_split: ctrl,
 			fast_bytes,
 			slow_bytes,
 			moves: AtomicU64::new(0),
@@ -1704,6 +1873,10 @@ impl<K, V> TieredObjectMap<K, V> {
 			warm_budget: self.warm_budget(),
 			dram_map_bytes,
 			slow_map_bytes,
+			ctrl_dram: self.config.ctrl_dram,
+			ctrl_tables: self.ctrl_split.as_ref().map_or(0, |c| c.tables.load(Ordering::Relaxed).max(0) as u64),
+			ctrl_dram_bytes: self.ctrl_split.as_ref().map_or(0, |c| c.bytes.load(Ordering::Relaxed).max(0) as u64),
+			ctrl_bind_failed: self.ctrl_split.as_ref().map_or(0, |c| c.bind_failed.load(Ordering::Relaxed)),
 			..SplitStats::default()
 		};
 
@@ -1854,10 +2027,16 @@ impl<K, V> TieredObjectMap<K, V> {
 			// bits (DRAM metadata like the fast table).
 			let own = shard.tags.as_ref().map_or(0, TagFilter::bytes) + vec_bytes(&shard.touched);
 
-			(
-				fast + crate::meta::usable(shard.fast.allocation_size(), align) + own,
-				slow + crate::meta::usable(shard.slow.allocation_size(), align),
-			)
+			// A slow table split by `SplitConfig::ctrl_dram` ([`SlowAlloc`]): its
+			// control pages are DRAM, its row pages the slow node's.
+			let size = shard.slow.allocation_size();
+			let split = Layout::from_size_align(size, align).ok().filter(|_| size > 0).and_then(|layout| shard.slow.allocator().inner.split_at(layout));
+			let (slow_in_dram, slow_on_node) = match split {
+				Some(offset) => ((size.next_multiple_of(PAGE) - offset) as u64, offset as u64),
+				None => (0, crate::meta::usable(size, align)),
+			};
+
+			(fast + crate::meta::usable(shard.fast.allocation_size(), align) + own + slow_in_dram, slow + slow_on_node)
 		})
 	}
 }
