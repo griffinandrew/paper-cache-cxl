@@ -337,7 +337,7 @@ pub(crate) fn item_charge(prefix: usize, len: u32) -> u64 {
 	use crate::object::ObjectSize;
 
 	crate::object::overhead::resident_value_bytes(
-		(len as ObjectSize).saturating_add(ObjectSize::try_from(prefix).unwrap_or(ObjectSize::MAX)),
+		(len as ObjectSize).saturating_add(ObjectSize::try_from(prefix + crate::value::COUNT_PREFIX).unwrap_or(ObjectSize::MAX)),
 	) as u64
 }
 

@@ -794,8 +794,14 @@ const VALUE_ALLOCATION_OVERHEAD: ObjectSize = 32;
 /// class exactly. The length, the expiry and the key moved into the item and
 /// are charged through `resident_object_bytes` instead. Held to the allocator
 /// by `an_object_costs_what_the_accounting_says_it_costs`.
-#[cfg(feature = "thin_header")]
+#[cfg(all(feature = "thin_header", not(feature = "fused_thin")))]
 const VALUE_ALLOCATION_OVERHEAD: ObjectSize = 16;
+
+/// Under `fused_thin` there is no separate DRAM allocation: the count is in
+/// the item (`value::COUNT_PREFIX`), charged with it through
+/// `resident_object_bytes`.
+#[cfg(feature = "fused_thin")]
+const VALUE_ALLOCATION_OVERHEAD: ObjectSize = 0;
 
 /// Per-object DRAM cost of the object map (`DashMap<HashedKey, Object>`):
 /// the `(u64, Object{key, value word, len, expiry})` pair -- 8 + 24 = 32 bytes
@@ -921,7 +927,7 @@ pub(crate) fn resident_value_bytes(requested: ObjectSize) -> ObjectSize {
 #[cfg(all(feature = "thin_header", any(test, feature = "hybrid_cache_common")))]
 #[inline]
 pub(crate) fn value_header_bytes<K>() -> ObjectSize {
-	crate::value::bytes_offset::<K>() as ObjectSize
+	(crate::value::bytes_offset::<K>() + crate::value::COUNT_PREFIX) as ObjectSize
 }
 
 #[cfg(all(not(feature = "thin_header"), any(test, feature = "hybrid_cache_common")))]
@@ -1498,7 +1504,7 @@ mod the_charge_matches_the_allocator {
 				core::hint::black_box(&held);
 
 				let item = resident_item_bytes(&held[0]);
-				let prefix = (12 + key_len).next_multiple_of(8) as ObjectSize;
+				let prefix = ((12 + key_len).next_multiple_of(8) + crate::value::COUNT_PREFIX) as ObjectSize;
 
 				assert_eq!(
 					item,

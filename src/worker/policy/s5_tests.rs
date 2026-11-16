@@ -294,7 +294,7 @@ fn replaced_size_and_expiry_is_base_size_and_expiry() {
 			match cfg!(feature = "thin_header") {
 				true => assert_eq!(
 					object.value().accounting_hint(),
-					Some((crate::object::overhead::resident_item_bytes(object), ever_expired)),
+					Some((crate::object::overhead::resident_item_bytes(object), ever_expired || cfg!(feature = "fused_thin"))),
 					"{key:?}, {what}: the word's hint",
 				),
 				false => assert_eq!(object.value().accounting_hint(), None, "{key:?}, {what}"),

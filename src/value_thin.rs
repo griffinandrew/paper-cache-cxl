@@ -157,6 +157,18 @@
 //! layout to rebuild. The map row keeps the key's 64-bit hash either way; the
 //! item's key is what makes a collision on that hash harmless.
 //!
+//! ## Under `fused_thin`
+//!
+//! The count moves INTO the item's allocation, in the 8 bytes right in front
+//! of the item (`COUNT_PREFIX`), and the DRAM header is gone: the handle is
+//! the tagged word itself, held in the map row. A lookup then goes row ->
+//! item, one pointer fewer, and a read's count bump and drop are atomics on
+//! the item's tier -- on CXL for a slow object, the cost the fused layout was
+//! removed over (`value.rs`, "THE READ PATH"), traded here for the hop and the
+//! 16 DRAM bytes. Every item's word carries `EXPIRY_HINT_BIT` from birth, so
+//! the word never changes after construction and copies of it cannot
+//! disagree. Keys must be aligned to 8 or less.
+//!
 //! ## Shared with `value.rs`
 //!
 //! The refcount rather than epoch reclamation, `triomphe::Arc` rather than
@@ -180,6 +192,7 @@ use std::mem::{ManuallyDrop, MaybeUninit};
 use crate::key_bytes::is_key_bytes_type;
 
 /// The refcount, and the only thing besides the tag that stays in DRAM.
+#[cfg(not(feature = "fused_thin"))]
 use triomphe::Arc;
 
 use crate::{
@@ -262,6 +275,20 @@ const _: () = assert!(size_code(36) == 0 && size_code(0) == 0);
 /// at `bytes_offset`, since that offset is rounded to it.
 const VALUE_ALIGN: usize = 8;
 
+/// `fused_thin`: the bytes in front of every item that hold its strong count
+/// (an `AtomicU64`), the job of the DRAM header under plain `thin_header`. The
+/// item's address -- what the word names -- is this far into its allocation.
+/// 0 without the feature, which leaves every layout as it was.
+pub(crate) const COUNT_PREFIX: usize = if cfg!(feature = "fused_thin") { 8 } else { 0 };
+
+/// The allocation an item of `inner` layout is: `COUNT_PREFIX` bytes more.
+#[inline]
+fn full_layout(inner: Layout) -> Layout {
+	Layout::from_size_align(inner.size() + COUNT_PREFIX, inner.align())
+		.expect("an item layout with its count in front")
+		.pad_to_align()
+}
+
 // ---------------------------------------------------------------------------
 // the item: ONE tiered allocation holding the metadata and the bytes
 // ---------------------------------------------------------------------------
@@ -323,6 +350,11 @@ pub(crate) const fn bytes_offset<K>() -> usize {
 /// key type wider than eight bytes stays correctly aligned inside the item.
 fn item_layout<K>(len: u32) -> Layout {
 	let align = std::mem::align_of::<ItemHeader<K>>().max(VALUE_ALIGN);
+
+	assert!(
+		COUNT_PREFIX == 0 || align == VALUE_ALIGN,
+		"fused_thin keeps an 8-byte count in front of the item, so it supports keys aligned to 8 or less"
+	);
 
 	// `len` is a `u32` and the metadata is a handful of words, so on the
 	// 64-bit targets this crate builds for the sum cannot overflow an
@@ -403,7 +435,14 @@ pub struct ValueHeader<K> {
 	/// through [`ValueHeader::item_addr`]. Atomic only for `EXPIRY_HINT_BIT`,
 	/// the one bit set after construction; every other bit is fixed when the
 	/// header is built, and every read is relaxed.
+	#[cfg(not(feature = "fused_thin"))]
 	word: AtomicPtr<u8>,
+
+	/// `fused_thin`: the word never changes after construction (every item is
+	/// born with `EXPIRY_HINT_BIT`), so it is a plain pointer -- which also
+	/// keeps `Option` of the handle one word.
+	#[cfg(feature = "fused_thin")]
+	word: NonNull<u8>,
 
 	/// This header owns an `ItemHeader<K>`, and through it a `K`: that is what
 	/// drop check and the auto traits have to see.
@@ -425,13 +464,29 @@ unsafe impl<K: Sync> Sync for ValueHeader<K> {}
 
 impl<K> ValueHeader<K> {
 	fn new(word: NonNull<u8>) -> Self {
-		ValueHeader { word: AtomicPtr::new(word.as_ptr()), _item: PhantomData }
+		#[cfg(not(feature = "fused_thin"))]
+		{
+			ValueHeader { word: AtomicPtr::new(word.as_ptr()), _item: PhantomData }
+		}
+
+		#[cfg(feature = "fused_thin")]
+		{
+			ValueHeader { word, _item: PhantomData }
+		}
 	}
 
 	/// The word.
 	#[inline]
 	fn word(&self) -> *mut u8 {
-		self.word.load(Ordering::Relaxed)
+		#[cfg(not(feature = "fused_thin"))]
+		{
+			self.word.load(Ordering::Relaxed)
+		}
+
+		#[cfg(feature = "fused_thin")]
+		{
+			self.word.as_ptr()
+		}
 	}
 
 	/// Which tier the ITEM lives in. The header itself is always DRAM.
@@ -480,6 +535,8 @@ impl<K> ValueHeader<K> {
 
 		// Only this bit changes after construction, and a racing setter sets
 		// the same bit: an atomic OR, which keeps the address's provenance.
+		// (`fused_thin` never gets here: its items are born with the bit.)
+		#[cfg(not(feature = "fused_thin"))]
 		self.word.fetch_or(EXPIRY_HINT_BIT, Ordering::Relaxed);
 	}
 
@@ -555,8 +612,9 @@ impl<K> Drop for ValueHeader<K> {
 		// is `VALUE_ALIGN`, the only one the constructors code a size for. The
 		// item itself is touched only to drop a `K` that has drop glue.
 		if let Some(bytes) = self.item_bytes_hint() {
+			// The coded class is the WHOLE allocation's, count included.
 			let free = Free {
-				ptr: self.item_addr(),
+				ptr: self.item_addr().wrapping_sub(COUNT_PREFIX),
 				layout: Layout::from_size_align(bytes as usize, VALUE_ALIGN)
 					.expect("a coded size class is a valid layout"),
 				tier: self.tier(),
@@ -591,8 +649,8 @@ impl<K> Drop for ValueHeader<K> {
 			let (key_len, len) = unsafe { ((*item).key_len, (*item).len) };
 
 			let free = Free {
-				ptr: item.cast::<u8>(),
-				layout: key_bytes_item_layout(key_len as usize, len),
+				ptr: item.cast::<u8>().wrapping_sub(COUNT_PREFIX),
+				layout: full_layout(key_bytes_item_layout(key_len as usize, len)),
 				tier: self.tier(),
 			};
 
@@ -619,8 +677,8 @@ impl<K> Drop for ValueHeader<K> {
 		let len = unsafe { (*item).len };
 
 		let free = Free {
-			ptr: item.cast::<u8>(),
-			layout: item_layout::<K>(len),
+			ptr: item.cast::<u8>().wrapping_sub(COUNT_PREFIX),
+			layout: full_layout(item_layout::<K>(len)),
 			tier: self.tier(),
 		};
 
@@ -656,6 +714,10 @@ const _: () = assert!(bytes_offset::<u64>() == 16);
 /// its 8-byte count in front of a [`ValueHeader`]. One per live value,
 /// whichever tier its bytes are in.
 pub fn dram_header_layout<K>() -> Option<Layout> {
+	if cfg!(feature = "fused_thin") {
+		return None;
+	}
+
 	let (inner, _) = Layout::new::<core::sync::atomic::AtomicUsize>()
 		.extend(Layout::new::<ValueHeader<K>>())
 		.expect("an ArcInner layout");
@@ -682,7 +744,13 @@ pub fn dram_header_bytes<K>() -> u64 {
 /// item's tier -- which is what lets a reader lift a slow value out from under
 /// the shard lock without a remote atomic.
 pub struct TieredValue<K> {
+	#[cfg(not(feature = "fused_thin"))]
 	inner: Arc<ValueHeader<K>>,
+
+	/// `fused_thin`: the word itself, its count in the item. Dropped -- the
+	/// item freed -- by the last handle only.
+	#[cfg(feature = "fused_thin")]
+	inner: std::mem::ManuallyDrop<ValueHeader<K>>,
 }
 
 impl<K> Clone for TieredValue<K> {
@@ -690,11 +758,76 @@ impl<K> Clone for TieredValue<K> {
 	/// handles onto one item observe the same value forever.
 	#[inline]
 	fn clone(&self) -> Self {
-		TieredValue { inner: Arc::clone(&self.inner) }
+		#[cfg(not(feature = "fused_thin"))]
+		{
+			TieredValue { inner: Arc::clone(&self.inner) }
+		}
+
+		#[cfg(feature = "fused_thin")]
+		{
+			// As `Arc`: relaxed, since a new handle is made from an existing one,
+			// and abort rather than wrap.
+			if self.count().fetch_add(1, Ordering::Relaxed) > isize::MAX as u64 {
+				std::process::abort();
+			}
+
+			// SAFETY: the word names a live item (this handle is one of its
+			// owners), so it is non-null.
+			Self::from_header(ValueHeader::new(unsafe { NonNull::new_unchecked(self.inner.word()) }))
+		}
 	}
 }
 
+/// `fused_thin`: the last handle frees the item, as `Arc` does the header.
+#[cfg(feature = "fused_thin")]
+impl<K> Drop for TieredValue<K> {
+	#[inline]
+	fn drop(&mut self) {
+		if self.count().fetch_sub(1, Ordering::Release) != 1 {
+			return;
+		}
+
+		std::sync::atomic::fence(Ordering::Acquire);
+
+		// SAFETY: this was the last handle, so nothing else reaches the item,
+		// and `inner` is dropped exactly once, here.
+		unsafe { std::mem::ManuallyDrop::drop(&mut self.inner) };
+	}
+}
+
+// `fused_thin`: shared ownership, so `Arc`'s bounds (see `ValueHeader`'s).
+#[cfg(feature = "fused_thin")]
+unsafe impl<K: Send + Sync> Send for TieredValue<K> {}
+#[cfg(feature = "fused_thin")]
+unsafe impl<K: Send + Sync> Sync for TieredValue<K> {}
+
 impl<K> TieredValue<K> {
+	/// The handle onto a header just built, owning its item: an `Arc`, or
+	/// under `fused_thin` the word itself (the count is already 1, written by
+	/// `alloc_item`).
+	#[inline]
+	fn from_header(header: ValueHeader<K>) -> Self {
+		#[cfg(not(feature = "fused_thin"))]
+		{
+			TieredValue { inner: Arc::new(header) }
+		}
+
+		#[cfg(feature = "fused_thin")]
+		{
+			TieredValue { inner: std::mem::ManuallyDrop::new(header) }
+		}
+	}
+
+	/// `fused_thin`: the item's strong count, in the 8 bytes in front of it.
+	#[cfg(feature = "fused_thin")]
+	#[inline]
+	fn count(&self) -> &std::sync::atomic::AtomicU64 {
+		// SAFETY: `alloc_item` wrote an `AtomicU64` there, 8-aligned (the
+		// allocation is), and it lives as long as the item, which this handle
+		// keeps alive.
+		unsafe { &*self.inner.item_addr().sub(COUNT_PREFIX).cast::<std::sync::atomic::AtomicU64>() }
+	}
+
 	/// Builds a value: one item on `tier` holding the metadata, the key and a
 	/// copy of `bytes`, and a DRAM header naming it.
 	///
@@ -767,15 +900,13 @@ impl<K> TieredValue<K> {
 			);
 		}
 
-		let value = TieredValue {
-			inner: Arc::new(ValueHeader::new(tag_high(
-				tag_key_bytes(tag(ptr, tier)),
-				layout,
-				key_bytes_value_offset(key.len()),
-				len,
-				expiry.is_some(),
-			))),
-		};
+		let value = Self::from_header(ValueHeader::new(tag_high(
+			tag_key_bytes(tag(ptr, tier)),
+			layout,
+			key_bytes_value_offset(key.len()),
+			len,
+			expiry.is_some(),
+		)));
 
 		// PHYS_FAST: one charge per fast ITEM, key bytes included, once the
 		// value exists; `ValueHeader::drop` refunds it. See `crate::phys`.
@@ -831,9 +962,7 @@ impl<K> TieredValue<K> {
 			);
 		}
 
-		let value = TieredValue {
-			inner: Arc::new(ValueHeader::new(tag_high(tag(ptr, tier), layout, bytes_offset::<K>(), len, expiry.is_some()))),
-		};
+		let value = Self::from_header(ValueHeader::new(tag_high(tag(ptr, tier), layout, bytes_offset::<K>(), len, expiry.is_some())));
 
 		// PHYS_FAST: one charge per fast ITEM -- metadata, key and bytes, the
 		// allocation that tiers -- once the value exists; `ValueHeader::drop`
@@ -1158,6 +1287,13 @@ impl<K> TieredValue<K> {
 	/// beyond the value. `bytes_offset` for a key held as a `K`.
 	#[inline]
 	pub fn item_prefix_bytes(&self) -> usize {
+		self.value_offset() + COUNT_PREFIX
+	}
+
+	/// Where the value's bytes start, from the item's address: the item's
+	/// prefix less the count in front of it.
+	#[inline]
+	fn value_offset(&self) -> usize {
 		match self.key_bytes() {
 			Some(key) => key_bytes_value_offset(key.len()),
 			None => bytes_offset::<K>(),
@@ -1172,10 +1308,11 @@ impl<K> TieredValue<K> {
 	where
 		K: 'static,
 	{
-		match key_as_bytes(key) {
-			Some(key) => key_bytes_value_offset(key.len()),
-			None => bytes_offset::<K>(),
-		}
+		COUNT_PREFIX
+			+ match key_as_bytes(key) {
+				Some(key) => key_bytes_value_offset(key.len()),
+				None => bytes_offset::<K>(),
+			}
 	}
 
 	/// [`TieredValue::item_prefix_bytes_for`] of a byte-string key given as
@@ -1183,7 +1320,7 @@ impl<K> TieredValue<K> {
 	#[inline]
 	#[cfg(any(feature = "all_dram", feature = "key_value_pmem", feature = "hybrid_cache_common"))]
 	pub(crate) fn item_prefix_bytes_for_bytes(key_len: usize) -> usize {
-		key_bytes_value_offset(key_len)
+		key_bytes_value_offset(key_len) + COUNT_PREFIX
 	}
 
 	/// [`TieredValue::key_accounted_size_for`] of a byte-string key given as
@@ -1229,7 +1366,7 @@ impl<K> TieredValue<K> {
 		// what `from_raw_parts` requires then.
 		unsafe {
 			std::slice::from_raw_parts(
-				self.inner.item_addr().add(self.item_prefix_bytes()),
+				self.inner.item_addr().add(self.value_offset()),
 				len as usize,
 			)
 		}
@@ -1334,13 +1471,31 @@ impl<K> TieredValue<K> {
 	/// concurrent `set`.
 	#[inline]
 	pub fn ptr_eq(a: &Self, b: &Self) -> bool {
-		Arc::ptr_eq(&a.inner, &b.inner)
+		#[cfg(not(feature = "fused_thin"))]
+		{
+			Arc::ptr_eq(&a.inner, &b.inner)
+		}
+
+		// One item per value under `fused_thin`, freed only by its last handle.
+		#[cfg(feature = "fused_thin")]
+		{
+			a.inner.item_addr() == b.inner.item_addr()
+		}
 	}
 
 	/// The DRAM header's address, as an opaque identity for logging and tests.
 	#[inline]
 	pub fn raw(&self) -> *const ValueHeader<K> {
-		Arc::as_ptr(&self.inner)
+		#[cfg(not(feature = "fused_thin"))]
+		{
+			Arc::as_ptr(&self.inner)
+		}
+
+		// `fused_thin` has no header allocation: the item's address names it.
+		#[cfg(feature = "fused_thin")]
+		{
+			self.inner.item_addr().cast::<ValueHeader<K>>().cast_const()
+		}
 	}
 
 	/// The raw tagged word naming this value's ITEM -- address with the tier
@@ -1367,7 +1522,15 @@ impl<K> TieredValue<K> {
 	/// only.
 	#[inline]
 	pub fn strong_count(&self) -> usize {
-		Arc::count(&self.inner)
+		#[cfg(not(feature = "fused_thin"))]
+		{
+			Arc::count(&self.inner)
+		}
+
+		#[cfg(feature = "fused_thin")]
+		{
+			self.count().load(Ordering::Relaxed) as usize
+		}
 	}
 }
 
@@ -1513,9 +1676,7 @@ impl<K> UninitValue<K> {
 			tag_high(tag(this.ptr, this.tier), this.layout, this.prefix, this.len, expires)
 		};
 
-		TieredValue {
-			inner: Arc::new(ValueHeader::new(word)),
-		}
+		TieredValue::from_header(ValueHeader::new(word))
 	}
 }
 
@@ -1531,9 +1692,12 @@ impl<K> Drop for UninitValue<K> {
 		// SAFETY: `ptr` came from `alloc_item` for this layout and tier, and
 		// nothing else owns it; nothing in it needs dropping.
 		unsafe {
+			let base = self.ptr.as_ptr().wrapping_sub(COUNT_PREFIX);
+			let layout = full_layout(self.layout);
+
 			match self.tier {
-				Tier::Fast => fast_dealloc(self.ptr.as_ptr(), self.layout),
-				Tier::Slow => slow_dealloc(self.ptr.as_ptr(), self.layout),
+				Tier::Fast => fast_dealloc(base, layout),
+				Tier::Slow => slow_dealloc(base, layout),
 			}
 		}
 	}
@@ -1559,16 +1723,26 @@ fn alloc_item(layout: Layout, tier: Tier) -> NonNull<u8> {
 	// SAFETY: an item's layout is never zero-sized -- its header alone is
 	// eight bytes at least -- which is the only precondition either allocator
 	// entry point has.
+	let full = full_layout(layout);
 	let raw = unsafe {
 		match tier {
-			Tier::Fast => fast_alloc(layout),
-			Tier::Slow => slow_alloc(layout),
+			Tier::Fast => fast_alloc(full),
+			Tier::Slow => slow_alloc(full),
 		}
 	};
 
-	let Some(ptr) = NonNull::new(raw) else {
-		std::alloc::handle_alloc_error(layout)
+	let Some(base) = NonNull::new(raw) else {
+		std::alloc::handle_alloc_error(full)
 	};
+
+	// `fused_thin`: the count, 1 for the handle about to be built, in the 8
+	// bytes in front of the item. SAFETY: `full` is `COUNT_PREFIX` bytes longer
+	// than `layout`, 8-aligned, so the item and the count both fit.
+	let ptr = unsafe { NonNull::new_unchecked(base.as_ptr().add(COUNT_PREFIX)) };
+
+	if COUNT_PREFIX != 0 {
+		unsafe { base.as_ptr().cast::<std::sync::atomic::AtomicU64>().write(std::sync::atomic::AtomicU64::new(1)) };
+	}
 
 	debug_assert_eq!(
 		ptr.as_ptr().addr() % VALUE_ALIGN,
@@ -1610,7 +1784,7 @@ fn tag_high(word: NonNull<u8>, layout: Layout, prefix: usize, len: u32, expires:
 	}
 
 	let lines = ((addr & 63) + layout.size()).div_ceil(64).min(63);
-	let bytes = crate::object::overhead::resident_item_bytes_with(prefix, len);
+	let bytes = crate::object::overhead::resident_item_bytes_with(prefix + COUNT_PREFIX, len);
 
 	let code = match layout.align() == VALUE_ALIGN && bytes as usize >= layout.size() {
 		true => size_code(bytes),
@@ -1619,7 +1793,9 @@ fn tag_high(word: NonNull<u8>, layout: Layout, prefix: usize, len: u32, expires:
 
 	let mut high = (lines << LINES_SHIFT) | (code << SIZE_SHIFT);
 
-	if code != 0 && expires {
+	// `fused_thin`: always, so the word never changes after construction
+	// (`note_expiry` then has nothing to set) and its copies cannot disagree.
+	if code != 0 && (expires || COUNT_PREFIX != 0) {
 		high |= EXPIRY_HINT_BIT;
 	}
 
@@ -1854,6 +2030,7 @@ mod tests {
 	}
 
 	/// The handle stays one word, and `Option` of it stays free.
+	#[cfg_attr(feature = "fused_thin", ignore = "pins the plain thin_header layout")]
 	#[test]
 	fn a_value_is_one_word_and_the_option_is_free() {
 		assert_eq!(core::mem::size_of::<TieredValue<u64>>(), 8, "a value is one Arc pointer");
@@ -2030,6 +2207,7 @@ mod tests {
 	/// land aligned inside the item, and the bytes must still start after it.
 	/// `u64` is the only key the cache instantiates today, so these are the
 	/// layouts nothing else exercises.
+	#[cfg_attr(feature = "fused_thin", ignore = "pins the plain thin_header layout")]
 	#[test]
 	fn keys_of_any_alignment_keep_the_item_well_formed() {
 		#[repr(align(16))]
@@ -2422,6 +2600,7 @@ mod tests {
 	/// half and fails the second.
 	///
 	/// Skipped under `stock_jemalloc`, as above.
+	#[cfg_attr(feature = "fused_thin", ignore = "pins the plain thin_header layout")]
 	#[test]
 	#[cfg(not(feature = "stock_jemalloc"))]
 	fn a_slow_value_keeps_its_count_in_dram_and_its_item_on_the_slow_node() {
@@ -2493,7 +2672,7 @@ mod tests {
 
 			assert_eq!(stored, key.as_bytes(), "{tier:?}: the key's bytes");
 			assert_eq!(stored.as_ptr().addr(), item + 12, "{tier:?}: right behind the 12-byte header");
-			assert_eq!(value.item_prefix_bytes(), 56, "{tier:?}: 12 + 43, rounded up to 8");
+			assert_eq!(value.item_prefix_bytes(), 56 + COUNT_PREFIX, "{tier:?}: 12 + 43, rounded up to 8, and the count");
 			assert_eq!(value.bytes().as_ptr().addr(), item + 56, "{tier:?}: the value right after the key");
 			assert!(56 + 7 <= size, "{tier:?}: all of it inside the item's {size} bytes");
 			assert_eq!(value.bytes(), b"payload");
@@ -2545,7 +2724,7 @@ mod tests {
 					assert_eq!(value.expiry(), expiry, "{at}: the expiry did not travel");
 					assert_eq!(value.bytes(), &bytes[..], "{at}: the bytes did not travel");
 					assert_eq!(value.bytes().as_ptr().addr() % VALUE_ALIGN, 0, "{at}: the value must stay 8-aligned");
-					assert_eq!(value.item_prefix_bytes(), key_bytes_value_offset(key_len), "{at}: prefix");
+					assert_eq!(value.item_prefix_bytes(), key_bytes_value_offset(key_len) + COUNT_PREFIX, "{at}: prefix");
 				}
 			}
 		}
@@ -2681,7 +2860,9 @@ mod tests {
 		let slow = TieredValue::new_slow(key.clone(), &vec![0x5Au8; 8192], None);
 		let stored = slow.key_bytes().expect("a String key is held as bytes");
 
-		assert_eq!(node_of(slow.raw() as *const u8), numa_alloc::fast_node_physical() as i32, "the header stays in DRAM");
+		if COUNT_PREFIX == 0 {
+			assert_eq!(node_of(slow.raw() as *const u8), numa_alloc::fast_node_physical() as i32, "the header stays in DRAM");
+		}
 		assert_eq!(node_of(stored.as_ptr()), NODE_SLOW as i32, "the key's first byte is on the slow node");
 		assert_eq!(node_of(&stored[stored.len() - 1]), NODE_SLOW as i32, "and its last");
 
@@ -2808,7 +2989,8 @@ mod tests {
 				 {NODE_SLOW}'s set {slow_arenas:?}",
 			);
 
-			for (value, tier) in [(&fast, Tier::Fast), (&slow, Tier::Slow)] {
+			// `fused_thin` has no DRAM header to place.
+			for (value, tier) in [(&fast, Tier::Fast), (&slow, Tier::Slow)].into_iter().filter(|_| COUNT_PREFIX == 0) {
 				let header_arena = arena(value.raw() as *const u8);
 
 				assert!(
@@ -2819,4 +3001,39 @@ mod tests {
 			}
 		}
 	}
+
+	#[test]
+	#[cfg(feature = "fused_thin")]
+	fn fused_keeps_the_count_in_the_item_and_frees_with_the_last_handle() {
+		use crate::numa_alloc::{self, NODE_SLOW, tests::node_of};
+
+		assert!(numa_alloc::init(), "the arena pools must build");
+
+		let _guard = routing_lock();
+		let slow = TieredValue::<u64>::new_slow(7, &[3u8; 200], None);
+
+		assert_eq!(slow.strong_count(), 1);
+		assert_eq!(dram_header_bytes::<u64>(), 0);
+		assert_eq!(slow.item_prefix_bytes(), bytes_offset::<u64>() + COUNT_PREFIX);
+
+		let copy = slow.clone();
+
+		assert!(TieredValue::ptr_eq(&slow, &copy));
+		assert_eq!(slow.strong_count(), 2);
+		assert_eq!(copy.bytes(), &[3u8; 200][..]);
+
+		let count = slow.item_ptr().cast::<u8>().wrapping_sub(COUNT_PREFIX);
+
+		assert_eq!(node_of(count), NODE_SLOW as i32, "the count is on the slow node with the item");
+
+		drop(copy);
+		assert_eq!(slow.strong_count(), 1);
+		assert_eq!(slow.bytes(), &[3u8; 200][..]);
+
+		let fast = slow.migrated_to(Tier::Fast);
+
+		assert!(!TieredValue::ptr_eq(&slow, &fast));
+		assert_eq!(fast.bytes(), slow.bytes());
+	}
+
 }

@@ -71,6 +71,11 @@ stats = []
 # bytes. The metadata demotes with the value; the refcount a read bumps stays
 # local. See `src/value_thin.rs`.
 thin_header = []
+# `thin_header` with the strong count moved into the item (8 bytes in front of
+# it) and no DRAM header: the map row's handle is the item's tagged word, so a
+# lookup goes row -> item, and a read's count bump is on the item's tier.
+# See `src/value_thin.rs`, "Under fused_thin". Diagnostic.
+fused_thin = ["thin_header"]
 # Core feature to enable key and value storage in PMEM
 key_value_pmem = ["numa_jemalloc"]
 
