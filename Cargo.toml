@@ -71,6 +71,9 @@ stats = []
 # bytes. The metadata demotes with the value; the refcount a read bumps stays
 # local. See `src/value_thin.rs`.
 thin_header = []
+# Sampled per-step timing of the GET path (`src/get_stages.rs`, GETSTAGES lines):
+# diagnostic builds only. GET_STAGES_EVERY=<n> (default 16) sets the sampling.
+get_stages = []
 # `thin_header` with the strong count moved into the item (8 bytes in front of
 # it) and no DRAM header: the map row's handle is the item's tagged word, so a
 # lookup goes row -> item, and a read's count bump is on the item's tier.

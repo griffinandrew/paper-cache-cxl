@@ -56,6 +56,8 @@ static GLOBAL: numa_alloc::FastAlloc = numa_alloc::NumaAlloc;
 static GLOBAL_STOCK: numa_alloc::StockAlloc = numa_alloc::StockAlloc;
 
 pub mod numa_alloc;
+#[cfg(feature = "get_stages")]
+pub mod get_stages;
 
 // `Hybrid` is the crate-wide PMEM allocator alias: every PMEM feature routes
 // through `NODE_SLOW`-bound jemalloc arenas (`numa_alloc::SlowAlloc`).
@@ -685,6 +687,9 @@ where
 			None => None,
 		};
 
+		#[cfg(feature = "get_stages")]
+		crate::get_stages::mark(crate::get_stages::CHECK);
+
 		// The tier the hit is served from -- the snapshot's tag -- or `None`
 		// on a miss: the policy worker's heal needs it (`WorkerEvent::Get`).
 		let served = snapshot.as_ref().map(|value| value.tier());
@@ -704,7 +709,16 @@ where
 		};
 
 
+		#[cfg(feature = "get_stages")]
+		crate::get_stages::mark(crate::get_stages::COPY);
+
 		self.send_get(hashed_key, served)?;
+
+		#[cfg(feature = "get_stages")]
+		{
+			crate::get_stages::mark(crate::get_stages::EVENT);
+			crate::get_stages::finish(served);
+		}
 
 		result
 	}
@@ -746,6 +760,9 @@ where
 			None => None,
 		};
 
+		#[cfg(feature = "get_stages")]
+		crate::get_stages::mark(crate::get_stages::CHECK);
+
 		// The tier the hit is served from -- the snapshot's tag -- or `None`
 		// on a miss: the policy worker's heal needs it (`WorkerEvent::Get`).
 		let served = snapshot.as_ref().map(|value| value.tier());
@@ -765,7 +782,16 @@ where
 			},
 		};
 
+		#[cfg(feature = "get_stages")]
+		crate::get_stages::mark(crate::get_stages::COPY);
+
 		self.send_get(hashed_key, served)?;
+
+		#[cfg(feature = "get_stages")]
+		{
+			crate::get_stages::mark(crate::get_stages::EVENT);
+			crate::get_stages::finish(served);
+		}
 
 		result
 	}
@@ -1213,12 +1239,28 @@ where
 	/// assert!(cache.get_borrowed(b"other").is_err());
 	/// ```
 	pub fn get_borrowed(&self, key: &[u8]) -> Result<Vec<u8>, CacheError> {
-		self.get_hashed(self.hash_key_bytes(key), |object| object.key_matches_bytes(key))
+		#[cfg(feature = "get_stages")]
+		crate::get_stages::begin();
+
+		let hashed_key = self.hash_key_bytes(key);
+
+		#[cfg(feature = "get_stages")]
+		crate::get_stages::mark(crate::get_stages::HASH);
+
+		self.get_hashed(hashed_key, |object| object.key_matches_bytes(key))
 	}
 
 	/// [`PaperCache::get_into`] with the key given as its bytes.
 	pub fn get_into_borrowed(&self, key: &[u8], out: &mut Vec<u8>) -> Result<(), CacheError> {
-		self.get_into_hashed(self.hash_key_bytes(key), |object| object.key_matches_bytes(key), out)
+		#[cfg(feature = "get_stages")]
+		crate::get_stages::begin();
+
+		let hashed_key = self.hash_key_bytes(key);
+
+		#[cfg(feature = "get_stages")]
+		crate::get_stages::mark(crate::get_stages::HASH);
+
+		self.get_into_hashed(hashed_key, |object| object.key_matches_bytes(key), out)
 	}
 
 	/// [`PaperCache::del`] with the key given as its bytes.

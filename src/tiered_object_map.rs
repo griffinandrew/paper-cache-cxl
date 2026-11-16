@@ -840,7 +840,12 @@ impl<K, V> Shard<K, V> {
 	/// counts what it found and sets a warm row's access bit.
 	#[inline]
 	fn lookup(&self, key: HashedKey, count: bool) -> Option<(Found, &Row<K, V>)> {
-		if let Some(index) = self.fast.find_bucket_index(key, eq(key)) {
+		let fast = self.fast.find_bucket_index(key, eq(key));
+
+		#[cfg(feature = "get_stages")]
+		crate::get_stages::mark(crate::get_stages::FAST_PROBE);
+
+		if let Some(index) = fast {
 			let row = self.fast.get_bucket(index)?;
 
 			if self.warm != 0 && row.1.value().tier() == Tier::Slow {
@@ -865,7 +870,12 @@ impl<K, V> Shard<K, V> {
 			}
 		}
 
-		match self.slow.find(key, eq(key)) {
+		let slow = self.slow.find(key, eq(key));
+
+		#[cfg(feature = "get_stages")]
+		crate::get_stages::mark(crate::get_stages::SLOW_PROBE);
+
+		match slow {
 			Some(row) => {
 				if count {
 					bump(&self.counters.cold_hits);
@@ -1663,6 +1673,9 @@ impl<K, V> TieredObjectMap<K, V> {
 		let mut cold = false;
 
 		let found = RwLockReadGuard::try_map(lock.read(), |shard| {
+			#[cfg(feature = "get_stages")]
+			crate::get_stages::mark(crate::get_stages::LOCK);
+
 			shard.lookup(key, true).map(|(found, row)| {
 				cold = found == Found::Cold;
 				&row.1
