@@ -1376,3 +1376,42 @@ fn bucket_shards_move_between_dram_only_and_tiered() {
 		assert_eq!(map.split_stats().bk_check_failed, 0);
 	}
 }
+
+/// Chunked tails in the map: every object reads back, the counters are the
+/// tables' and pools' allocations, and the CXL bytes are far below an 8-slot
+/// tail per bucket for the same objects.
+#[test]
+fn chunked_tails_hold_the_same_objects_in_fewer_cxl_bytes() {
+	let plain = Map::with_config(8, SplitConfig { two_choice: true, ..SplitConfig::BUCKETS });
+	let chunked = Map::with_config(8, SplitConfig { two_choice: true, bucket_chunks: true, ..SplitConfig::BUCKETS });
+
+	for map in [&plain, &chunked] {
+		for i in 0..80_000u64 {
+			map.insert(key(i), object(key(i), if i % 3 == 0 { Tier::Fast } else { Tier::Slow }));
+		}
+
+		for i in (0..80_000u64).step_by(5) {
+			retier(map, key(i), if i % 2 == 0 { Tier::Slow } else { Tier::Fast });
+		}
+
+		for i in (0..80_000u64).step_by(7) {
+			assert!(map.take_evict(&key(i)).is_some());
+		}
+
+		assert_eq!(map.table_bytes(), map.table_bytes_by_layout());
+		let audit = map.audit();
+		assert_eq!((audit.misplaced_in_fast, audit.misplaced_in_slow), (0, 0), "{audit:?}");
+		assert_eq!(map.split_stats().bk_check_failed, 0);
+	}
+
+	for i in 0..80_000u64 {
+		let (a, b) = (plain.get_ref(&key(i)).map(|o| o.bytes()[0]), chunked.get_ref(&key(i)).map(|o| o.bytes()[0]));
+		assert_eq!(a, b, "key {i}");
+	}
+
+	assert_eq!(plain.tier_lens(), chunked.tier_lens());
+	let stats = chunked.split_stats();
+	assert!(stats.bk_chunked && stats.bk_chunks > 0);
+	println!("CHUNKED_TAILS plain_cxl={} chunked_cxl={} chunks={} segments={}", plain.table_bytes().1, chunked.table_bytes().1, stats.bk_chunks, stats.bk_chunk_segments);
+	assert!(chunked.table_bytes().1 < plain.table_bytes().1, "chunked {} vs plain {}", chunked.table_bytes().1, plain.table_bytes().1);
+}

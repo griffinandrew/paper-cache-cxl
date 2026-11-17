@@ -115,9 +115,13 @@ enum Layouts {
 }
 
 fn run(seed: u64, ops: usize, homes: u64, keyspace: usize, two: bool, layouts: Layouts) -> BucketCensus {
+	run_with(seed, ops, homes, keyspace, two, false, layouts)
+}
+
+fn run_with(seed: u64, ops: usize, homes: u64, keyspace: usize, two: bool, chunked: bool, layouts: Layouts) -> BucketCensus {
 	let live = Arc::new(AtomicI64::new(0));
 	let mut rng = Rng(seed);
-	let mut table = Table::new_in(Global, Global).with_two_choice(two).with_dram_only(layouts == Layouts::DramOnly);
+	let mut table = Table::new_in(Global, Global).with_two_choice(two).with_chunks(chunked).with_dram_only(layouts == Layouts::DramOnly);
 	let mut model: HashMap<u64, (bool, u64)> = HashMap::new();
 	let keys: Vec<u64> = (0..keyspace).map(|_| if homes == 0 { rng.next() } else { crowded_key(&mut rng, homes) }).collect();
 	let mut census = BucketCensus::default();
@@ -433,4 +437,71 @@ fn a_dram_only_table_has_no_tails_and_switches_layout_by_a_rebuild() {
 		drop(table);
 		assert_eq!(live.load(Ordering::Relaxed), 0);
 	}
+}
+
+/// Chunked tails against the map, as the plain tables: random hashes and
+/// colliding homes, in every layout (a DRAM-only table holds no chunks).
+#[test]
+fn the_chunked_table_matches_a_map() {
+	for seed in 1..=4 {
+		for layouts in [Layouts::Tiered, Layouts::DramOnly, Layouts::Switching] {
+			run_with(0x9E37_79B9_7F4A_7C15 ^ seed, 60_000, 0, 6_000, true, true, layouts);
+			run_with(0xD1B5_4A32_D192_ED03 ^ seed, 40_000, 40, 2_000, true, true, layouts);
+		}
+	}
+}
+
+/// A chunked tail takes a chunk when its bucket first needs that half and
+/// gives it back when the half empties; slow entries fill a held chunk before
+/// a new one is taken, in either candidate.
+#[test]
+fn chunks_are_taken_on_need_filled_first_and_given_back() {
+	let live = Arc::new(AtomicI64::new(0));
+	let mut table = Table::new_in(Global, Global).with_two_choice(true).with_chunks(true);
+	// Tag i, home 0, other candidate 1, in an 8-bucket table.
+	let key = |i: u64| (1..).map(|n: u64| (i << 32) | (n << 40)).find(|k| home(*k, 7) == 0 && alt(*k, 7) == 1).unwrap();
+	let chunks = |table: &Table| table.check().unwrap().chunks;
+
+	assert_eq!(table.chunk_census().0, 0);
+
+	// Four slow objects: one chunk, in bucket 0 (a tie goes home; then the
+	// held chunk's room wins).
+	for i in 1..=4 {
+		let loc = table.insert_new(key(i), Item::new(key(i), false, i, &live));
+		assert_eq!((loc.bucket, loc.in_head()), (0, false), "slow {i}");
+	}
+	assert_eq!((chunks(&table), table.chunk_census().0), (1, 1));
+
+	// The fifth: bucket 0's held chunk is full, so bucket 1 (more free tail
+	// slots) takes it in a chunk of its own; the sixth to the eighth fill that.
+	for i in 5..=8 {
+		let loc = table.insert_new(key(i), Item::new(key(i), false, i, &live));
+		assert_eq!(loc.bucket, 1, "slow {i}");
+	}
+	assert_eq!(chunks(&table), 2);
+
+	// The ninth: neither has room in a held chunk; a tie goes home, to bucket
+	// 0's second chunk.
+	let loc = table.insert_new(key(9), Item::new(key(9), false, 9, &live));
+	assert_eq!((loc.bucket, loc.pos >= HEAD_SLOTS + CHUNK_SLOTS), (0, true));
+	assert_eq!(chunks(&table), 3);
+
+	// One segment holds them all: the CXL bytes are the segment's, not a
+	// tail array's.
+	let (_, segments, segment) = table.chunk_census();
+	assert_eq!((segments, segment.size()), (1, SEG_CHUNKS * 64));
+	assert!(table.array_layouts().unwrap().1.is_none(), "no tail array");
+
+	// Bucket 0's first half empties: its chunk goes back.
+	for i in 1..=4 {
+		assert!(table.remove(key(i)).is_some());
+	}
+	assert_eq!((chunks(&table), table.chunk_census().0), (2, 2));
+
+	for i in 5..=9 {
+		assert!(table.find(key(i)).is_some());
+	}
+
+	drop(table);
+	assert_eq!(live.load(Ordering::Relaxed), 0);
 }

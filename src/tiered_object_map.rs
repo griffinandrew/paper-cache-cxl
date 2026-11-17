@@ -458,6 +458,10 @@ pub struct SplitConfig {
 	/// tails: an untiered index), the rest tiered ones. `100` = untiered.
 	/// Moved at run time by [`TieredObjectMap::set_bucket_dram_shards`].
 	pub bucket_dram_pct: Option<u8>,
+	/// `SPLIT_BUCKET_CHUNKS=1` (with `SPLIT_BUCKETS=2`): bucket tails from a
+	/// pool of 4-slot CXL chunks sized to need, not one 8-slot tail per bucket
+	/// ([`buckets`], "Chunked tails").
+	pub bucket_chunks: bool,
 }
 
 /// A CXL shard replaces a DRAM one only when its decayed access score is this
@@ -482,7 +486,7 @@ enum RowHome {
 impl SplitConfig {
 	/// Every variable unset: the original placement.
 	pub const ORIGINAL: SplitConfig =
-		SplitConfig { tags: false, warm_rows: 0, rewarm: false, all_cxl: false, index_dram_pct: None, heat_ms: None, ctrl_dram: false, buckets: false, two_choice: false, bucket_dram_pct: None };
+		SplitConfig { tags: false, warm_rows: 0, rewarm: false, all_cxl: false, index_dram_pct: None, heat_ms: None, ctrl_dram: false, buckets: false, two_choice: false, bucket_dram_pct: None, bucket_chunks: false };
 
 	/// The bucket layout, every other rule off.
 	pub const BUCKETS: SplitConfig = SplitConfig { buckets: true, ..Self::ORIGINAL };
@@ -549,10 +553,12 @@ impl SplitConfig {
 				assert!(pct <= 100 && buckets, "SPLIT_BUCKETS_DRAM_PCT: a percentage, 0 to 100, with SPLIT_BUCKETS");
 				pct
 			});
-			let mut config = SplitConfig { tags, warm_rows, rewarm, all_cxl, index_dram_pct, heat_ms, ctrl_dram, buckets, two_choice, bucket_dram_pct };
+			let bucket_chunks = var("SPLIT_BUCKET_CHUNKS").is_some_and(|v| v == "1" || v == "on");
+			assert!(!bucket_chunks || two_choice, "SPLIT_BUCKET_CHUNKS needs SPLIT_BUCKETS=2");
+			let mut config = SplitConfig { tags, warm_rows, rewarm, all_cxl, index_dram_pct, heat_ms, ctrl_dram, buckets, two_choice, bucket_dram_pct, bucket_chunks };
 
 			if config.buckets {
-				config = SplitConfig { two_choice, bucket_dram_pct, ..SplitConfig::BUCKETS };
+				config = SplitConfig { two_choice, bucket_dram_pct, bucket_chunks, ..SplitConfig::BUCKETS };
 			}
 
 			if config.whole_shards() {
@@ -900,6 +906,7 @@ impl<K, V> Shard<K, V> {
 			bucketed: config.buckets,
 			bk: BucketTable::new_in(Hinted { inner: dram.clone(), hint: hints[0].clone() }, Hinted { inner: slow, hint: hints[1].clone() })
 				.with_two_choice(config.two_choice)
+				.with_chunks(config.bucket_chunks)
 				.with_dram_only(dram_only),
 			dram,
 			counters: ShardCounters::default(),
@@ -1502,6 +1509,11 @@ pub struct SplitStats {
 	pub bk_two_choice: bool,
 	/// Shards whose bucket table is DRAM-only (heads, no tails).
 	pub bk_dram_only_shards: u64,
+	/// Chunked tails: whether on, chunks held (64 B each), and the pools'
+	/// segments (64 KiB each; their bytes are in `bk_tail_bytes`).
+	pub bk_chunked: bool,
+	pub bk_chunks: u64,
+	pub bk_chunk_segments: u64,
 	pub bk_buckets: u64,
 	pub bk_spilled: u64,
 	pub bk_max_steps: u64,
@@ -1834,7 +1846,8 @@ impl<K, V> TieredObjectMap<K, V> {
 				crate::read_path::prefetch_lines(head_base + buckets::alt(key, buckets - 1) * 64, 1);
 			}
 
-			if tail_base != 0 && (bucket + 1) * tail_bytes <= tail_len {
+			// Chunked tails: the tail's address is in the head, not computable here.
+			if !self.config.bucket_chunks && tail_base != 0 && (bucket + 1) * tail_bytes <= tail_len {
 				crate::read_path::prefetch_lines(tail_base + bucket * tail_bytes, tail_bytes.div_ceil(64) as u32);
 			}
 
@@ -2145,6 +2158,7 @@ impl<K, V> TieredObjectMap<K, V> {
 			ctrl_bind_failed: self.ctrl_split.as_ref().map_or(0, |c| c.bind_failed.load(Ordering::Relaxed)),
 			buckets: self.config.buckets,
 			bk_two_choice: self.config.two_choice,
+			bk_chunked: self.config.bucket_chunks,
 			..SplitStats::default()
 		};
 
@@ -2173,6 +2187,11 @@ impl<K, V> TieredObjectMap<K, V> {
 					stats.bk_head_bytes += crate::meta::layout_bytes(heads) as u64;
 					stats.bk_tail_bytes += tails.map_or(0, |tails| crate::meta::layout_bytes(tails) as u64);
 				}
+
+				let (chunks, segments, segment) = shard.bk.chunk_census();
+				stats.bk_chunks += chunks;
+				stats.bk_chunk_segments += segments;
+				stats.bk_tail_bytes += segments * crate::meta::layout_bytes(segment) as u64;
 
 				match shard.bk.check() {
 					Ok(census) => {
@@ -2347,6 +2366,9 @@ impl<K, V> TieredObjectMap<K, V> {
 
 			// Buckets: the heads' array is DRAM, the tails' the slow node's.
 			let (bk_heads, bk_tails) = shard.bk.array_layouts().map_or((0, 0), |(heads, tails)| (crate::meta::layout_bytes(heads) as u64, tails.map_or(0, |tails| crate::meta::layout_bytes(tails) as u64)));
+			// Chunked tails: the pool's segments, on the tails' allocator.
+			let (_, segments, segment) = shard.bk.chunk_census();
+			let bk_tails = bk_tails + segments * crate::meta::layout_bytes(segment) as u64;
 
 			(fast + crate::meta::usable(shard.fast.allocation_size(), align) + own + slow_in_dram + bk_heads, slow + slow_on_node + bk_tails)
 		})

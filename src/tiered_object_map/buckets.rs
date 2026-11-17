@@ -75,6 +75,21 @@
 //! that cannot get a head slot from 4-7% to 0.1-0.7%, and nothing overflows
 //! up to 1.1x the growth loads.
 //!
+//! # Chunked tails (`SPLIT_BUCKET_CHUNKS=1`, with two choices)
+//!
+//! [`BucketTable::with_chunks`]: the tails are not one array of 8-slot tails
+//! but 4-slot CXL CHUNKS (64 bytes, one line) from a per-table pool, a chunk
+//! taken when a bucket first needs that half of its tail and given back when it
+//! empties. The head keeps two 16-bit chunk ids where a walking table keeps its
+//! overflow count (a two-choice table has none), so a tail hit is still one CXL
+//! line, found from the head alone. A one-array tail is mostly empty (cluster19:
+//! 596 MiB of tails for about 165 MiB of slow slots); chunks are sized to need.
+//! Slow entries prefer a slot in a chunk the bucket already has, and between
+//! the two candidates the one with such a slot, so chunks fill before new ones
+//! are taken. The pool grows by 64 KiB segments (1,024 chunks) and never moves
+//! a chunk; a resize builds a new pool and frees the old one once every entry
+//! has a place.
+//!
 //! # DRAM-only tables (`SPLIT_BUCKETS_DRAM_PCT`)
 //!
 //! [`BucketTable::set_dram_only`]: the same heads and no tails at all, every
@@ -105,7 +120,14 @@ pub const TAIL_SLOTS: usize = 8;
 pub const SLOTS: usize = HEAD_SLOTS + TAIL_SLOTS;
 const TAG_BYTES: usize = 11;
 
-const _: () = assert!(SLOTS <= TAG_BYTES && TAIL_SLOTS <= 16);
+const _: () = assert!(SLOTS <= TAG_BYTES && TAIL_SLOTS <= 8 && TAIL_SLOTS == 2 * CHUNK_SLOTS);
+
+/// Slots in one CXL chunk of a chunked tail: one 64-byte line.
+pub const CHUNK_SLOTS: usize = 4;
+/// Chunks per pool segment (64 KiB), and segments per pool: chunk ids are
+/// 16-bit, 0 meaning none, so a table holds at most 65,535 chunks.
+const SEG_CHUNKS: usize = 1024;
+const MAX_SEGS: usize = 64;
 
 /// Fast objects per head slot, at most, before the table doubles.
 pub const HEAD_LOAD: (usize, usize) = (1, 2);
@@ -141,12 +163,102 @@ pub struct Slot<T> {
 #[repr(C, align(64))]
 pub struct Head<T> {
 	tags: [u8; TAG_BYTES],
-	_pad: u8,
 	/// Bit `i`: tail position `HEAD_SLOTS + i` holds a fast object.
-	fast_tail: u16,
-	/// Entries whose home is this bucket or before it and that sit past it.
-	overflow: u16,
+	fast_tail: u8,
+	/// A walking table's `aux[0]`: entries whose home is this bucket or
+	/// before it and that sit past it (the overflow count). A chunked table's
+	/// `aux[i]`: the id of the chunk holding tail positions `HEAD_SLOTS + 4i`
+	/// to `HEAD_SLOTS + 4i + 3` (0: none).
+	aux: [u16; 2],
 	slots: [Slot<T>; HEAD_SLOTS],
+}
+
+/// One chunk of a chunked tail: four slots, one CXL line.
+#[repr(C, align(64))]
+pub struct Chunk<T> {
+	slots: [Slot<T>; CHUNK_SLOTS],
+}
+
+/// A chunked table's tail chunks: segments of the slow pool, ids handed out
+/// in order and recycled from a free list (DRAM, two bytes per freed chunk;
+/// not counted). A chunk never moves while it is held.
+struct Pool<T> {
+	segs: [Option<NonNull<Chunk<T>>>; MAX_SEGS],
+	/// The next id never handed out (ids start at 1).
+	next: u32,
+	free: Vec<u16>,
+	/// Chunks held.
+	live: u32,
+}
+
+impl<T> Pool<T> {
+	const fn new() -> Self {
+		Pool { segs: [None; MAX_SEGS], next: 1, free: Vec::new(), live: 0 }
+	}
+
+	fn seg_layout() -> Layout {
+		Layout::array::<Chunk<T>>(SEG_CHUNKS).expect("segment layout")
+	}
+
+	/// The chunk with a held id.
+	#[inline]
+	fn chunk(&self, id: u16) -> *mut Chunk<T> {
+		let id = id as usize;
+		debug_assert!(id != 0 && self.segs[id / SEG_CHUNKS].is_some());
+		// SAFETY: a held id's segment is allocated and the offset in it.
+		unsafe { self.segs[id / SEG_CHUNKS].unwrap_unchecked().as_ptr().add(id % SEG_CHUNKS) }
+	}
+
+	fn alloc<A: Allocator>(&mut self, at: &A) -> u16 {
+		self.live += 1;
+
+		if let Some(id) = self.free.pop() {
+			return id;
+		}
+
+		let id = self.next as usize;
+		assert!(id < SEG_CHUNKS * MAX_SEGS, "chunk pool full: one table holds 65,535 tail chunks");
+
+		if self.segs[id / SEG_CHUNKS].is_none() {
+			let layout = Self::seg_layout();
+			let block = at.allocate(layout).unwrap_or_else(|_| std::alloc::handle_alloc_error(layout));
+			self.segs[id / SEG_CHUNKS] = Some(block.cast());
+		}
+
+		self.next += 1;
+		id as u16
+	}
+
+	fn release(&mut self, id: u16) {
+		self.live -= 1;
+		self.free.push(id);
+	}
+
+	fn segments(&self) -> usize {
+		self.segs.iter().filter(|seg| seg.is_some()).count()
+	}
+
+	/// Forgets every chunk, keeping the segments (a clear).
+	fn reset(&mut self) {
+		self.next = 1;
+		self.free.clear();
+		self.live = 0;
+	}
+
+	/// Frees every segment; nothing in them is dropped.
+	///
+	/// # Safety
+	/// `at` is the allocator the segments came from.
+	unsafe fn free_all<A: Allocator>(&mut self, at: &A) {
+		for seg in self.segs.iter_mut() {
+			if let Some(block) = seg.take() {
+				// SAFETY: allocated by `alloc` with this layout from `at`.
+				unsafe { at.deallocate(block.cast(), Self::seg_layout()) };
+			}
+		}
+
+		self.reset();
+	}
 }
 
 #[repr(C)]
@@ -255,6 +367,11 @@ pub struct BucketTable<T, AH: Allocator, AT: Allocator> {
 	/// heads and tails. `has_tails`: whether the CURRENT arrays have tails.
 	dram_only: bool,
 	has_tails: bool,
+	/// Tails from the chunk pool (two-choice tables only); `has_chunks`:
+	/// whether the CURRENT arrays use it (not a DRAM-only table).
+	chunked: bool,
+	has_chunks: bool,
+	pool: Pool<T>,
 	/// Resizes so far, and the time they held the table (the shard's write
 	/// lock): in all and the longest one, nanoseconds (diagnostics).
 	pub resizes: u64,
@@ -284,6 +401,9 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 			two: false,
 			dram_only: false,
 			has_tails: false,
+			chunked: false,
+			has_chunks: false,
+			pool: Pool::new(),
 			resizes: 0,
 			resize_ns_total: 0,
 			resize_ns_max: 0,
@@ -310,6 +430,26 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 	#[inline]
 	fn walking(&self) -> bool {
 		!self.two || self.dram_only
+	}
+
+	/// Tails from the chunk pool (`SPLIT_BUCKET_CHUNKS=1`): two-choice
+	/// tables only, chosen before the first insert.
+	pub fn with_chunks(mut self, on: bool) -> Self {
+		assert!(self.buckets == 0, "chosen before the first insert");
+		assert!(!on || self.two, "chunked tails need two choices (the head's overflow count holds the chunk ids)");
+		self.chunked = on;
+		self
+	}
+
+	#[inline]
+	pub fn chunked(&self) -> bool {
+		self.chunked
+	}
+
+	/// Chunks held, and the pool's segments with their layout (for the
+	/// accounting: the segments are on the tails' allocator).
+	pub fn chunk_census(&self) -> (u64, u64, Layout) {
+		(u64::from(self.pool.live), self.pool.segments() as u64, Pool::<T>::seg_layout())
 	}
 
 	/// Heads only, from the first insert (see [`Self::set_dram_only`]).
@@ -407,6 +547,10 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 		unsafe {
 			if loc.pos < HEAD_SLOTS {
 				(&raw mut (*self.head_ptr(loc.bucket)).slots).cast::<Slot<T>>().add(loc.pos)
+			} else if self.has_chunks {
+				let i = loc.pos - HEAD_SLOTS;
+				let id = (*self.head_ptr(loc.bucket)).aux[i / CHUNK_SLOTS];
+				(&raw mut (*self.pool.chunk(id)).slots).cast::<Slot<T>>().add(i % CHUNK_SLOTS)
 			} else {
 				(&raw mut (*self.tails.as_ptr().add(loc.bucket)).slots).cast::<Slot<T>>().add(loc.pos - HEAD_SLOTS)
 			}
@@ -512,7 +656,7 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 				probe.tail_false += 1;
 			}
 
-			if head.overflow == 0 || probe.extra_heads as usize >= mask {
+			if head.aux[0] == 0 || probe.extra_heads as usize >= mask {
 				#[cfg(feature = "get_stages")]
 				if MARK && (probe.tail_reads > 0 || probe.extra_heads > 0) {
 					crate::get_stages::mark(crate::get_stages::SLOW_PROBE);
@@ -659,9 +803,70 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 		by_head.max(by_tail).max(1).next_power_of_two().max(FLOOR_BUCKETS)
 	}
 
+	/// The tail positions of `bucket` whose chunk is held (all of them in an
+	/// unchunked table).
+	#[inline]
+	fn held_tail(&self, bucket: usize) -> u32 {
+		if !self.has_chunks {
+			return TAIL_MASK;
+		}
+
+		let aux = self.head(bucket).aux;
+		let half = (1u32 << CHUNK_SLOTS) - 1;
+
+		(if aux[0] != 0 { half << HEAD_SLOTS } else { 0 }) | (if aux[1] != 0 { half << (HEAD_SLOTS + CHUNK_SLOTS) } else { 0 })
+	}
+
+	/// A free tail position of `bucket` (`tail_free` not empty), in a chunk it
+	/// already holds if it can be.
+	#[inline]
+	fn pick_tail(&self, bucket: usize, tail_free: u32) -> usize {
+		debug_assert!(tail_free != 0);
+		let held = tail_free & self.held_tail(bucket);
+
+		if held != 0 { held.trailing_zeros() as usize } else { tail_free.trailing_zeros() as usize }
+	}
+
+	/// Before a write into tail position `pos`: its chunk, taken if missing.
+	#[inline]
+	fn ensure_chunk(&mut self, bucket: usize, pos: usize) {
+		if !self.has_chunks || pos < HEAD_SLOTS {
+			return;
+		}
+
+		let i = (pos - HEAD_SLOTS) / CHUNK_SLOTS;
+
+		if self.head(bucket).aux[i] == 0 {
+			let id = self.pool.alloc(&self.at);
+			self.head_mut(bucket).aux[i] = id;
+		}
+	}
+
+	/// After tail position `pos` emptied: its chunk given back if it holds
+	/// nothing more.
+	#[inline]
+	fn release_chunk(&mut self, bucket: usize, pos: usize) {
+		if !self.has_chunks || pos < HEAD_SLOTS {
+			return;
+		}
+
+		let i = (pos - HEAD_SLOTS) / CHUNK_SLOTS;
+		let half = ((1u32 << CHUNK_SLOTS) - 1) << (HEAD_SLOTS + i * CHUNK_SLOTS);
+
+		if self.occupied(bucket) & half == 0 {
+			let id = core::mem::replace(&mut self.head_mut(bucket).aux[i], 0);
+
+			if id != 0 {
+				self.pool.release(id);
+			}
+		}
+	}
+
 	/// Writes `(hash, item)` into the free position `pos` of `bucket`.
 	#[inline]
 	fn write(&mut self, loc: Loc, hash: u64, item: T, fast: bool) {
+		self.ensure_chunk(loc.bucket, loc.pos);
+
 		// SAFETY: a free slot of an allocated bucket.
 		unsafe { self.slot_ptr(loc).write(Slot { hash, item: MaybeUninit::new(item) }) };
 
@@ -680,6 +885,8 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 	#[inline]
 	fn shift(&mut self, from: Loc, to: Loc) {
 		debug_assert_eq!(from.bucket, to.bucket);
+
+		self.ensure_chunk(to.bucket, to.pos);
 
 		// SAFETY: `from` occupied, `to` free, distinct slots.
 		unsafe { core::ptr::copy_nonoverlapping(self.slot_ptr(from), self.slot_ptr(to), 1) };
@@ -702,6 +909,8 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 			(false, true) => self.in_tail -= 1,
 			_ => {},
 		}
+
+		self.release_chunk(from.bucket, from.pos);
 	}
 
 	/// Swaps the entries at occupied head `head_loc` and tail `tail_loc` of
@@ -746,18 +955,21 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 	/// needs (for a fast one, a free head slot or a slow head entry a free tail
 	/// slot can take), then free slots in all.
 	#[inline]
-	fn room(&self, bucket: usize, fast: bool) -> (u32, u32) {
+	fn room(&self, bucket: usize, fast: bool) -> (u32, u32, u32) {
 		let occupied = self.occupied(bucket);
 		let free = !occupied & ALL_MASK;
 		let (head_free, tail_free) = ((free & HEAD_MASK).count_ones(), (free & TAIL_MASK).count_ones());
 
 		if self.dram_only {
-			return (head_free, head_free);
+			return (0, head_free, head_free);
 		}
+
+		// A chunked table's slow entry: first a slot in a chunk already held.
+		let held = u32::from(!fast && free & self.held_tail(bucket) & TAIL_MASK != 0);
 
 		let needed = if fast { head_free + u32::from(head_free == 0 && tail_free > 0 && self.slow_in_head(bucket, occupied).is_some()) } else { tail_free };
 
-		(needed, head_free + tail_free)
+		(held, needed, head_free + tail_free)
 	}
 
 	/// A position in the part a `fast` (or slow) object needs, in `bucket`
@@ -773,7 +985,7 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 		}
 
 		if !fast {
-			return (tail_free != 0).then(|| tail_free.trailing_zeros() as usize);
+			return (tail_free != 0).then(|| self.pick_tail(bucket, tail_free));
 		}
 
 		if head_free != 0 {
@@ -782,7 +994,8 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 
 		if tail_free != 0 {
 			if let Some(pos) = self.slow_in_head(bucket, occupied) {
-				self.shift(Loc { bucket, pos }, Loc { bucket, pos: tail_free.trailing_zeros() as usize });
+				let to = self.pick_tail(bucket, tail_free);
+				self.shift(Loc { bucket, pos }, Loc { bucket, pos: to });
 				return Some(pos);
 			}
 		}
@@ -794,6 +1007,8 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 	/// two-choice migration); a head slot it frees goes to a fast tail entry.
 	fn relocate(&mut self, from: Loc, to: Loc) {
 		debug_assert!(from.bucket != to.bucket);
+
+		self.ensure_chunk(to.bucket, to.pos);
 
 		// SAFETY: `from` occupied, `to` free, distinct slots.
 		unsafe { core::ptr::copy_nonoverlapping(self.slot_ptr(from), self.slot_ptr(to), 1) };
@@ -819,6 +1034,8 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 
 		if from.in_head() {
 			self.pull_up(from.bucket, from.pos);
+		} else {
+			self.release_chunk(from.bucket, from.pos);
 		}
 	}
 
@@ -851,7 +1068,7 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 			}
 
 			if tail_free != 0 {
-				let to = tail_free.trailing_zeros() as usize;
+				let to = self.pick_tail(bucket, tail_free);
 
 				if let Some(pos) = self.slow_in_head(bucket, occupied) {
 					self.shift(Loc { bucket, pos }, Loc { bucket, pos: to });
@@ -862,7 +1079,7 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 			}
 		} else {
 			if tail_free != 0 {
-				return Some(tail_free.trailing_zeros() as usize);
+				return Some(self.pick_tail(bucket, tail_free));
 			}
 
 			if head_free != 0 {
@@ -913,12 +1130,12 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 			}
 
 			let head = self.head_mut(bucket);
-			head.overflow = head.overflow.checked_add(1).expect("overflow count");
+			head.aux[0] = head.aux[0].checked_add(1).expect("overflow count");
 		}
 
 		for step in 0..limit {
 			let bucket = (home + step) & mask;
-			self.head_mut(bucket).overflow -= 1;
+			self.head_mut(bucket).aux[0] -= 1;
 		}
 
 		Err(item)
@@ -940,6 +1157,7 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 		if !loc.in_head() {
 			head.fast_tail &= !(1 << (loc.pos - HEAD_SLOTS));
 			self.in_tail -= 1;
+			self.release_chunk(loc.bucket, loc.pos);
 		}
 
 		if self.walking() {
@@ -947,7 +1165,7 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 			let steps = loc.bucket.wrapping_sub(home) & mask;
 
 			for step in 0..steps {
-				self.head_mut((home + step) & mask).overflow -= 1;
+				self.head_mut((home + step) & mask).aux[0] -= 1;
 			}
 		}
 
@@ -1026,7 +1244,7 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 		}
 
 		let bucket = loc.bucket;
-		let bit = |pos: usize| 1u16 << (pos - HEAD_SLOTS);
+		let bit = |pos: usize| 1u8 << (pos - HEAD_SLOTS);
 		let moved = if fast && !loc.in_head() {
 			let occupied = self.occupied(bucket);
 			let head_free = !occupied & HEAD_MASK;
@@ -1056,7 +1274,7 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 				let tail_free = !self.occupied(bucket) & TAIL_MASK;
 
 				if tail_free != 0 {
-					self.shift(loc, Loc { bucket, pos: tail_free.trailing_zeros() as usize });
+					self.shift(loc, Loc { bucket, pos: self.pick_tail(bucket, tail_free) });
 					true
 				} else if let Some(to) = self.two.then(|| self.other(loc)).and_then(|other| self.choose_needed(other, false).map(|pos| Loc { bucket: other, pos })) {
 					self.relocate(loc, to);
@@ -1088,7 +1306,10 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 
 		let started = std::time::Instant::now();
 		let (old_heads, old_tails, old_buckets, old_in_tail, old_has_tails) = (self.heads, self.tails, self.buckets, self.in_tail, self.has_tails);
-		let with_tails = !self.dram_only;
+		let old_has_chunks = self.has_chunks;
+		let mut old_pool = core::mem::replace(&mut self.pool, Pool::new());
+		let with_chunks = self.chunked && !self.dram_only;
+		let with_tails = !self.dram_only && !with_chunks;
 		let mut buckets = buckets;
 
 		'attempt: loop {
@@ -1098,6 +1319,7 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 			self.tails = tails;
 			self.buckets = buckets;
 			self.has_tails = with_tails;
+			self.has_chunks = with_chunks;
 			self.in_tail = 0;
 
 			for bucket in 0..old_buckets {
@@ -1114,6 +1336,9 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 					let slot = unsafe {
 						if pos < HEAD_SLOTS {
 							core::ptr::read(&head.slots[pos])
+						} else if old_has_chunks {
+							let i = pos - HEAD_SLOTS;
+							core::ptr::read(&(*old_pool.chunk(head.aux[i / CHUNK_SLOTS])).slots[i % CHUNK_SLOTS])
 						} else {
 							core::ptr::read(&(*old_tails.as_ptr().add(bucket)).slots[pos - HEAD_SLOTS])
 						}
@@ -1124,7 +1349,10 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 					if let Err(item) = self.try_place(slot.hash, item, buckets) {
 						core::mem::forget(item);
 						// SAFETY: the new arrays hold only copies; nothing is dropped.
-						unsafe { Self::free(&self.ah, &self.at, heads, tails, buckets, with_tails) };
+						unsafe {
+							Self::free(&self.ah, &self.at, heads, tails, buckets, with_tails);
+							self.pool.free_all(&self.at);
+						}
 						buckets *= 2;
 						continue 'attempt;
 					}
@@ -1141,6 +1369,10 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 			// now live in the new arrays.
 			unsafe { Self::free(&self.ah, &self.at, old_heads, old_tails, old_buckets, old_has_tails) };
 		}
+
+		// SAFETY: the old pool's segments, from this allocator; their items
+		// now live in the new table.
+		unsafe { old_pool.free_all(&self.at) };
 
 		let _ = old_in_tail;
 		let ns = started.elapsed().as_nanos() as u64;
@@ -1203,8 +1435,12 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 
 		if self.is_empty() {
 			// SAFETY: no items; the arrays are this table's.
-			unsafe { Self::free(&self.ah, &self.at, self.heads, self.tails, self.buckets, self.has_tails) };
+			unsafe {
+				Self::free(&self.ah, &self.at, self.heads, self.tails, self.buckets, self.has_tails);
+				self.pool.free_all(&self.at);
+			}
 			self.has_tails = false;
+			self.has_chunks = false;
 			self.heads = NonNull::dangling();
 			self.tails = NonNull::dangling();
 			self.buckets = 0;
@@ -1274,12 +1510,13 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 			let head = self.head_mut(bucket);
 			head.tags = [0; TAG_BYTES];
 			head.fast_tail = 0;
-			head.overflow = 0;
+			head.aux = [0; 2];
 		}
 
 		self.fast = 0;
 		self.slow = 0;
 		self.in_tail = 0;
+		self.pool.reset();
 	}
 
 	/// Where `hash`'s home head and tail are, for a prefetch.
@@ -1290,7 +1527,9 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 
 		let bucket = home(hash, self.mask());
 
-		Some((self.head_ptr(bucket) as usize, unsafe { self.tails.as_ptr().add(bucket) } as usize))
+		let tail = if self.has_tails { (unsafe { self.tails.as_ptr().add(bucket) }) as usize } else { 0 };
+
+		Some((self.head_ptr(bucket) as usize, tail))
 	}
 
 	/// Checks every invariant against a recount; what is wrong, if anything.
@@ -1303,15 +1542,36 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 
 		let mask = self.mask();
 		let mut overflow = vec![0u32; self.buckets];
+		let mut chunk_ids = std::collections::HashSet::new();
 		let (mut fast, mut slow, mut in_tail) = (0, 0, 0);
 
 		for bucket in 0..self.buckets {
 			let head = self.head(bucket);
 			let occupied = self.occupied(bucket);
-			let mut fast_tail = 0u16;
+			let mut fast_tail = 0u8;
 			let mut fast_in_head = 0;
 
-			if !self.has_tails && occupied & TAIL_MASK != 0 {
+			if self.has_chunks {
+				for i in 0..2 {
+					let half = ((1u32 << CHUNK_SLOTS) - 1) << (HEAD_SLOTS + i * CHUNK_SLOTS);
+					let id = head.aux[i];
+
+					match (occupied & half != 0, id != 0) {
+						(true, false) => return Err(format!("bucket {bucket}: tail entries in half {i} without a chunk")),
+						(false, true) => return Err(format!("bucket {bucket}: an empty chunk {id} kept in half {i}")),
+						_ => {},
+					}
+
+					if id != 0 {
+						if !chunk_ids.insert(id) {
+							return Err(format!("bucket {bucket}: chunk {id} held twice"));
+						}
+						census.chunks += 1;
+					}
+				}
+			}
+
+			if !self.has_tails && !self.has_chunks && occupied & TAIL_MASK != 0 {
 				return Err(format!("bucket {bucket}: a tail entry in a table without tails"));
 			}
 
@@ -1378,12 +1638,18 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 				return Err(format!("bucket {bucket}: a fast object in the tail with {fast_in_head} fast in the head"));
 			}
 
-			census.overflowed += u64::from(head.overflow > 0);
+			if !self.has_chunks {
+				census.overflowed += u64::from(head.aux[0] > 0);
+			}
 		}
 
-		for (bucket, want) in overflow.iter().enumerate() {
-			if u32::from(self.head(bucket).overflow) != *want {
-				return Err(format!("bucket {bucket}: overflow {}, recounted {want}", self.head(bucket).overflow));
+		if self.has_chunks && census.chunks != u64::from(self.pool.live) {
+			return Err(format!("{} chunks held in heads, pool says {}", census.chunks, self.pool.live));
+		}
+
+		for (bucket, want) in overflow.iter().enumerate().filter(|_| !self.has_chunks) {
+			if u32::from(self.head(bucket).aux[0]) != *want {
+				return Err(format!("bucket {bucket}: overflow {}, recounted {want}", self.head(bucket).aux[0]));
 			}
 		}
 
@@ -1407,11 +1673,15 @@ pub struct BucketCensus {
 	pub overflowed: u64,
 	pub fast_in_tail: u64,
 	pub slow_in_head: u64,
+	/// Chunked tails: chunks held.
+	pub chunks: u64,
 }
 
 impl<T, AH: Allocator, AT: Allocator> Drop for BucketTable<T, AH, AT> {
 	fn drop(&mut self) {
 		if self.buckets == 0 {
+			// SAFETY: the pool's segments, from `at` (an emptied table keeps none).
+			unsafe { self.pool.free_all(&self.at) };
 			return;
 		}
 
@@ -1427,6 +1697,9 @@ impl<T, AH: Allocator, AT: Allocator> Drop for BucketTable<T, AH, AT> {
 
 					if pos < HEAD_SLOTS {
 						head.slots[pos].item.assume_init_drop();
+					} else if self.has_chunks {
+						let i = pos - HEAD_SLOTS;
+						(*self.pool.chunk(head.aux[i / CHUNK_SLOTS])).slots[i % CHUNK_SLOTS].item.assume_init_drop();
 					} else {
 						(*self.tails.as_ptr().add(bucket)).slots[pos - HEAD_SLOTS].item.assume_init_drop();
 					}
@@ -1443,6 +1716,8 @@ impl<T, AH: Allocator, AT: Allocator> Drop for BucketTable<T, AH, AT> {
 			if self.has_tails {
 				self.at.deallocate(self.tails.cast(), tails);
 			}
+
+			self.pool.free_all(&self.at);
 		}
 	}
 }
