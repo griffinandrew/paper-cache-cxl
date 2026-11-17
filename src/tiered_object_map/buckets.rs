@@ -146,6 +146,14 @@ pub enum ChunkPack {
 	Room2,
 }
 
+/// The growth diagnostics' clock: set by the first table (the map's shards
+/// are made together, with the cache).
+static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn since_start_ms() -> u64 {
+	START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
 /// Fast objects per head slot, at most, before the table doubles.
 pub const HEAD_LOAD: (usize, usize) = (1, 2);
 /// Slow objects per tail slot, at most, before the table doubles.
@@ -399,6 +407,23 @@ pub struct BucketTable<T, AH: Allocator, AT: Allocator> {
 	/// attempts that found no room and doubled again (diagnostics).
 	pub place_failures: u64,
 	pub resize_retries: u64,
+	/// What made the table grow (diagnostics): its first allocation, fast
+	/// objects past the head load, slow objects past the tail load (both may
+	/// count for one growth), entries past a DRAM-only table's load, none of
+	/// these; shrinks. The last growth's and shrink's time, ms since the first
+	/// table was made. Peak fast and slow counts, and when the fast peak last
+	/// passed a multiple of 1,024.
+	pub grow_first: u64,
+	pub grow_head: u64,
+	pub grow_tail: u64,
+	pub grow_dram: u64,
+	pub grow_other: u64,
+	pub shrinks: u64,
+	pub last_grow_ms: u64,
+	pub last_shrink_ms: u64,
+	pub fast_peak: usize,
+	pub slow_peak: usize,
+	pub fast_peak_ms: u64,
 	ah: AH,
 	at: AT,
 	_own: PhantomData<T>,
@@ -412,6 +437,7 @@ unsafe impl<T: Sync, AH: Allocator + Sync, AT: Allocator + Sync> Sync for Bucket
 impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 	pub fn new_in(ah: AH, at: AT) -> Self {
 		const { assert!(core::mem::size_of::<Head<T>>() == 64, "a head is one cache line: 16-byte slots") };
+		let _ = START.get_or_init(std::time::Instant::now);
 
 		BucketTable {
 			heads: NonNull::dangling(),
@@ -432,6 +458,17 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 			resize_ns_max: 0,
 			place_failures: 0,
 			resize_retries: 0,
+			grow_first: 0,
+			grow_head: 0,
+			grow_tail: 0,
+			grow_dram: 0,
+			grow_other: 0,
+			shrinks: 0,
+			last_grow_ms: 0,
+			last_shrink_ms: 0,
+			fast_peak: 0,
+			slow_peak: 0,
+			fast_peak_ms: 0,
 			ah,
 			at,
 			_own: PhantomData,
@@ -475,6 +512,11 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 	#[inline]
 	pub fn chunked(&self) -> bool {
 		self.chunked
+	}
+
+	/// Entries by their item's tier: (fast, slow).
+	pub fn tier_counts(&self) -> (usize, usize) {
+		(self.fast, self.slow)
 	}
 
 	/// More buckets than the loads need: doubled by a failed placement, or
@@ -804,6 +846,7 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 				Err(back) => {
 					item = back;
 					self.place_failures += 1;
+					self.last_grow_ms = since_start_ms();
 					self.resize(self.buckets * 2);
 				},
 			}
@@ -815,7 +858,49 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 			self.slow += 1;
 		}
 
+		self.note_counts();
 		loc
+	}
+
+	/// Raises the peak counts (diagnostics).
+	#[inline]
+	fn note_counts(&mut self) {
+		if self.fast > self.fast_peak {
+			self.fast_peak = self.fast;
+
+			if self.fast % 1024 == 0 {
+				self.fast_peak_ms = since_start_ms();
+			}
+		}
+
+		if self.slow > self.slow_peak {
+			self.slow_peak = self.slow;
+		}
+	}
+
+	/// Counts what makes the table grow to hold `fast` and `slow` objects
+	/// (diagnostics).
+	#[cold]
+	fn note_grow(&mut self, fast: usize, slow: usize) {
+		self.last_grow_ms = since_start_ms();
+
+		if self.buckets == 0 {
+			self.grow_first += 1;
+			return;
+		}
+
+		if self.dram_only {
+			self.grow_dram += 1;
+			return;
+		}
+
+		let by_head = (fast * HEAD_LOAD.1).div_ceil(HEAD_SLOTS * HEAD_LOAD.0).max(1).next_power_of_two();
+		let by_tail = (slow * TAIL_LOAD.1).div_ceil(TAIL_SLOTS * TAIL_LOAD.0).max(1).next_power_of_two();
+		let (head, tail) = (by_head > self.buckets, by_tail > self.buckets);
+
+		self.grow_head += u64::from(head);
+		self.grow_tail += u64::from(tail);
+		self.grow_other += u64::from(!head && !tail);
 	}
 
 	/// Grows the table if it would pass its loads with `fast` more fast and
@@ -824,6 +909,7 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 		let need = self.needed(self.fast + fast, self.slow + slow);
 
 		if need > self.buckets {
+			self.note_grow(self.fast + fast, self.slow + slow);
 			self.resize(need.max(self.buckets * 2));
 		}
 	}
@@ -1275,6 +1361,7 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 				_ => {},
 			}
 
+			self.note_counts();
 			return false;
 		}
 
@@ -1289,6 +1376,8 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 			},
 			_ => {},
 		}
+
+		self.note_counts();
 
 		let bucket = loc.bucket;
 		let bit = |pos: usize| 1u8 << (pos - HEAD_SLOTS);
@@ -1509,6 +1598,8 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 			let target = self.needed(self.fast * 4 / 3 + 1, self.slow * 4 / 3 + 1);
 
 			if target < self.buckets {
+				self.shrinks += 1;
+				self.last_shrink_ms = since_start_ms();
 				self.resize(target);
 			}
 		}

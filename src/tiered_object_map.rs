@@ -1543,6 +1543,19 @@ pub struct SplitStats {
 	pub bk_place_failures: u64,
 	pub bk_resize_retries: u64,
 	pub bk_oversized_shards: u64,
+	/// What made the shards' tables grow, summed (see
+	/// [`buckets::BucketTable`]'s `grow_*`), shrinks, and the largest and
+	/// smallest peak fast count and largest peak slow count of a shard.
+	/// `SPLIT_BUCKET_SHARD_DUMP=1` prints a `BKSHARD` line per shard.
+	pub bk_grow_first: u64,
+	pub bk_grow_head: u64,
+	pub bk_grow_tail: u64,
+	pub bk_grow_dram: u64,
+	pub bk_grow_other: u64,
+	pub bk_shrinks: u64,
+	pub bk_fast_peak_max: u64,
+	pub bk_fast_peak_min: u64,
+	pub bk_slow_peak_max: u64,
 	pub bk_extra_heads: u64,
 	pub bk_check_failed: u64,
 	pub bk_head_bytes: u64,
@@ -2183,7 +2196,7 @@ impl<K, V> TieredObjectMap<K, V> {
 
 		let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
 
-		for shard in self.shards.iter() {
+		for (index, shard) in self.shards.iter().enumerate() {
 			let shard = shard.0.lock.read();
 			let counters = &shard.counters;
 
@@ -2202,6 +2215,24 @@ impl<K, V> TieredObjectMap<K, V> {
 				stats.bk_place_failures += shard.bk.place_failures;
 				stats.bk_resize_retries += shard.bk.resize_retries;
 				stats.bk_oversized_shards += u64::from(shard.bk.oversized());
+				let bk = &shard.bk;
+				stats.bk_grow_first += bk.grow_first;
+				stats.bk_grow_head += bk.grow_head;
+				stats.bk_grow_tail += bk.grow_tail;
+				stats.bk_grow_dram += bk.grow_dram;
+				stats.bk_grow_other += bk.grow_other;
+				stats.bk_shrinks += bk.shrinks;
+				stats.bk_fast_peak_max = stats.bk_fast_peak_max.max(bk.fast_peak as u64);
+				stats.bk_fast_peak_min = if index == 0 { bk.fast_peak as u64 } else { stats.bk_fast_peak_min.min(bk.fast_peak as u64) };
+				stats.bk_slow_peak_max = stats.bk_slow_peak_max.max(bk.slow_peak as u64);
+
+				if std::env::var_os("SPLIT_BUCKET_SHARD_DUMP").is_some() {
+					let (fast, slow) = bk.tier_counts();
+					eprintln!(
+						"BKSHARD {index} buckets={} fast={fast} slow={slow} fast_peak={} fast_peak_ms={} slow_peak={} grow_first={} grow_head={} grow_tail={} grow_other={} place_failures={} resize_retries={} shrinks={} resizes={} last_grow_ms={} last_shrink_ms={} chunks={}",
+						bk.buckets(), bk.fast_peak, bk.fast_peak_ms, bk.slow_peak, bk.grow_first, bk.grow_head, bk.grow_tail, bk.grow_other, bk.place_failures, bk.resize_retries, bk.shrinks, bk.resizes, bk.last_grow_ms, bk.last_shrink_ms, bk.chunk_census().0,
+					);
+				}
 
 				stats.bk_dram_only_shards += u64::from(shard.bk.dram_only());
 

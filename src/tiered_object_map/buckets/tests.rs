@@ -543,3 +543,43 @@ fn slow_entries_pick_their_bucket_by_the_pack_rule() {
 		assert_eq!(live.load(Ordering::Relaxed), 0);
 	}
 }
+
+/// The growth diagnostics: a table that fills with fast objects grows by its
+/// head load, one filled with slow objects by its tail load, and the peaks
+/// stay after removals.
+#[test]
+fn growths_count_their_trigger_and_peaks_stay() {
+	let live = Arc::new(AtomicI64::new(0));
+	let mut rng = Rng(7);
+
+	for fast in [true, false] {
+		let mut table = Table::new_in(Global, Global).with_two_choice(true).with_chunks(true);
+		let keys: Vec<u64> = (0..5_000).map(|_| rng.next()).collect();
+
+		for (i, key) in keys.iter().enumerate() {
+			table.insert_new(*key, Item::new(*key, fast, i as u64, &live));
+		}
+
+		assert_eq!(table.grow_first, 1);
+		assert_eq!(table.grow_other, 0);
+		assert_eq!(table.place_failures, 0);
+		if fast {
+			assert!(table.grow_head > 0 && table.grow_tail == 0, "head {} tail {}", table.grow_head, table.grow_tail);
+			assert_eq!(table.fast_peak, 5_000);
+		} else {
+			assert!(table.grow_tail > 0 && table.grow_head == 0, "head {} tail {}", table.grow_head, table.grow_tail);
+			assert_eq!(table.slow_peak, 5_000);
+		}
+		assert_eq!(table.resizes, table.grow_first + table.grow_head + table.grow_tail + table.shrinks);
+
+		for key in &keys[..4_000] {
+			assert!(table.remove(*key).is_some());
+		}
+		assert!(table.shrinks > 0);
+		assert_eq!(if fast { table.fast_peak } else { table.slow_peak }, 5_000);
+		assert_eq!(table.tier_counts(), if fast { (1_000, 0) } else { (0, 1_000) });
+
+		drop(table);
+		assert_eq!(live.load(Ordering::Relaxed), 0);
+	}
+}
