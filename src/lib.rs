@@ -58,6 +58,10 @@ static GLOBAL_STOCK: numa_alloc::StockAlloc = numa_alloc::StockAlloc;
 pub mod numa_alloc;
 #[cfg(feature = "get_stages")]
 pub mod get_stages;
+#[cfg(feature = "mig_stages")]
+pub mod mig_stages;
+#[cfg(feature = "gate_wake")]
+pub mod gate_wake;
 
 // `Hybrid` is the crate-wide PMEM allocator alias: every PMEM feature routes
 // through `NODE_SLOW`-bound jemalloc arenas (`numa_alloc::SlowAlloc`).
@@ -2110,6 +2114,9 @@ where
 
 		// Annotated, and load-bearing: it pins `V` to `TieredBuffer` for the
 		// `broadcast` calls after this returns, where nothing else would.
+		#[cfg(all(feature = "gate_ts", feature = "hybrid_cache_common"))]
+		status.start_gate_ts();
+
 		let cache: Self = Self::assemble(objects, status, overhead_manager, workers, hasher);
 
 		Ok(cache)
@@ -2417,6 +2424,17 @@ where
 		let mut waiter = gate::Waiter::enqueue(gate);
 		self.status.kick_policy_worker();
 
+		// `PAPER_GATE_HANDOFF`: spin before parking; admit followers that fit.
+		let handoff = gate::handoff();
+
+		if handoff.batch {
+			waiter.describe(v, hashed);
+		}
+
+		// `gate_wake`: this wait's record, ended (admitted or not) on drop.
+		#[cfg(feature = "gate_wake")]
+		let mut record = crate::gate_wake::Record::new(gate.wake_lane_len());
+
 		loop {
 			if gate.worker_gone() {
 				return Err(CacheError::Internal);
@@ -2425,6 +2443,23 @@ where
 			// 2-3 again: the tier and the structural check can have moved while
 			// this set waited.
 			let (tier, placement) = gate::place(&self.status, &self.objects, hashed, sizes, gate.word());
+
+			// A batch grant: bytes already reserved for this set. Slow now: they
+			// go back (the reservation dropped at once).
+			if let Some(granted) = waiter.take_grant() {
+				let reservation = gate.granted_reservation(granted);
+
+				if tier == Tier::Slow {
+					drop(reservation);
+					return Ok((tier, placement, gate::Reservation::none()));
+				}
+
+				waiter.admitted();
+				#[cfg(feature = "gate_wake")]
+				record.admitted();
+				gate.grant_followers(&waiter, hashed);
+				return Ok((Tier::Fast, Placement::Normal, reservation));
+			}
 
 			if tier == Tier::Slow {
 				return Ok((tier, placement, gate::Reservation::none()));
@@ -2436,9 +2471,27 @@ where
 			// woke each other flat out, ~165,000 passes a second, for the whole
 			// wait (the critic of commit C's review). The first attempt's near
 			// kick and the kick at enqueue stay.
-			if let Bytes::Admit(reservation) = gate.admit_bytes(v, waiter.is_head(), p, || {}) {
+			let head = waiter.is_head();
+
+			#[cfg(feature = "gate_wake")]
+			record.try_as(head);
+
+			if let Bytes::Admit(reservation) = gate.admit_bytes(v, head, p, || {}) {
 				waiter.admitted();
+				#[cfg(feature = "gate_wake")]
+				record.admitted();
+
+				if handoff.batch {
+					gate.grant_followers(&waiter, hashed);
+				}
+
 				return Ok((Tier::Fast, Placement::Normal, reservation));
+			}
+
+			#[cfg(feature = "gate_wake")]
+			if head {
+				let (p, r, b) = gate.head_state();
+				crate::gate_wake::head_waited(p, r, v, b);
 			}
 
 			let config = gate.config();
@@ -2449,7 +2502,23 @@ where
 			}
 
 			match waiter.watch(&config) {
-				Watch::Park(timeout) => gate::park(gate::until(timeout, deadline)),
+				#[cfg(not(feature = "gate_wake"))]
+				Watch::Park(timeout) => match handoff.spin {
+					Some(spin) => waiter.spin_then_park(gate::until(timeout, deadline), spin, head),
+					None => gate::park(gate::until(timeout, deadline)),
+				},
+				#[cfg(feature = "gate_wake")]
+				Watch::Park(timeout) => {
+					let timeout = gate::until(timeout, deadline);
+					let parked = crate::gate_wake::tsc();
+					match handoff.spin {
+						Some(spin) => waiter.spin_then_park(timeout, spin, head),
+						None => gate::park(timeout),
+					}
+					// Only the head takes the mark: every wake but `All` is the head's.
+					let mark = if waiter.is_head() { gate.take_wake_mark() } else { 0 };
+					crate::gate_wake::returned(head, parked, crate::gate_wake::ticks(timeout), mark);
+				},
 				Watch::Stalled => return gate.on_stall(v, config.on_stall),
 			}
 		}

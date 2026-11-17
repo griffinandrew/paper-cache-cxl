@@ -796,6 +796,25 @@ impl Sharded {
 /// an admitted set's reservation is released by its own permit whatever
 /// happened in between, so it can never be released twice or into a counter
 /// that was reset under it (the liveness review).
+/// Sets admitted past the bytes lane's waiters (`PAPER_GATE_BYPASS=1`).
+pub(crate) static BYPASS_ADMITS: AtomicU64 = AtomicU64::new(0);
+
+/// `PAPER_GATE_BYPASS=1` (or `on`): see `Gate::admit_bytes`. Read once; prints
+/// `GATEBYPASS on` when set.
+fn bypass_on() -> bool {
+	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+	*ON.get_or_init(|| {
+		let on = std::env::var("PAPER_GATE_BYPASS").is_ok_and(|v| matches!(v.trim(), "1" | "on"));
+
+		if on {
+			eprintln!("GATEBYPASS on: a set behind waiters is admitted when P + reserved + v <= N");
+		}
+
+		on
+	})
+}
+
 pub(crate) struct Gate {
 	config: parking_lot::RwLock<GateConfig>,
 
@@ -1164,6 +1183,20 @@ pub(crate) struct GateStats {
 }
 
 impl Gate {
+	/// `gate_ts`: `(S, N, B, reserved, bytes waiters, metadata waiters,
+	/// gate waits so far)`, each a relaxed load.
+	#[cfg(all(feature = "gate_ts", feature = "hybrid_cache_common"))]
+	pub(crate) fn ts_fields(&self) -> (u64, u64, u64, u64, usize, usize, u64) {
+		(
+			self.band_s.load(Ordering::Relaxed),
+			self.shared.band_n.load(Ordering::Relaxed),
+			self.band_b.load(Ordering::Relaxed),
+			self.reserved.load(Ordering::Relaxed),
+			self.bytes_lane.len(),
+			self.meta_lane.len(),
+			self.gate_waits.load(Ordering::Relaxed),
+		)
+	}
 	pub(crate) fn config(&self) -> GateConfig {
 		*self.config.read()
 	}
@@ -1322,6 +1355,8 @@ impl Gate {
 		// a growth.
 		if published.eff > previous && self.waiting() {
 			self.meta_lane.wake_head();
+			#[cfg(feature = "gate_wake")]
+			self.bytes_lane.mark_wake(crate::gate_wake::Reason::EffGrew);
 			self.bytes_lane.wake_head();
 		}
 	}
@@ -1349,6 +1384,8 @@ impl Gate {
 	pub(crate) fn mark_worker_gone(&self) {
 		self.worker_gone.store(true, Ordering::Release);
 		self.meta_lane.wake_head();
+		#[cfg(feature = "gate_wake")]
+		self.bytes_lane.mark_wake(crate::gate_wake::Reason::All);
 		self.bytes_lane.wake_all();
 	}
 
@@ -1717,6 +1754,11 @@ pub(crate) struct Lane {
 	/// takes only under `queue`, so the two cannot deadlock.
 	head: parking_lot::Mutex<Option<Thread>>,
 
+	/// `gate_wake`: the first wake call pending since the head last took it,
+	/// `(tsc << 3) | reason` (0: none).
+	#[cfg(feature = "gate_wake")]
+	pub(crate) wake_mark: AtomicU64,
+
 	/// Test builds: the order waiters joined in, for the lane's tests.
 	#[cfg(test)]
 	next_id: AtomicU64,
@@ -1726,7 +1768,53 @@ pub(crate) struct LaneSlot {
 	#[cfg(test)]
 	id: u64,
 	thread: Thread,
+
+	/// Set when this slot becomes the front (a departing head) or is granted
+	/// (`PAPER_GATE_HANDOFF`): what a spinning waiter watches.
+	signal: AtomicBool,
+
+	/// Bytes reserved on this waiter's behalf by an admitted set (`batch`); 0:
+	/// none. Taken by the waiter, or released if it leaves another way.
+	granted: AtomicU64,
+
+	/// The waiter's value bytes and key (`Waiter::describe`), for a batch
+	/// grant; `v` 0 until described.
+	v: AtomicU64,
+	key: AtomicU64,
+
+	/// Set under the queue lock as the waiter leaves (`Waiter::drop`): no
+	/// grant may land after it released its own.
+	leaving: AtomicBool,
 }
+
+/// `PAPER_GATE_HANDOFF` (`spin`, `batch`, or both comma-separated; unset:
+/// neither) and `PAPER_GATE_SPIN_US` (50). Read once; prints `GATEHANDOFF`
+/// when set.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Handoff {
+	pub(crate) spin: Option<Duration>,
+	pub(crate) batch: bool,
+}
+
+pub(crate) fn handoff() -> Handoff {
+	static H: std::sync::OnceLock<Handoff> = std::sync::OnceLock::new();
+
+	*H.get_or_init(|| {
+		let modes = std::env::var("PAPER_GATE_HANDOFF").unwrap_or_default().to_ascii_lowercase();
+		let has = |m: &str| modes.split(',').any(|x| x.trim() == m);
+		let us = std::env::var("PAPER_GATE_SPIN_US").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(50);
+		let h = Handoff { spin: has("spin").then(|| Duration::from_micros(us)), batch: has("batch") };
+
+		if h.spin.is_some() || h.batch {
+			eprintln!("GATEHANDOFF spin_us={} batch={}", h.spin.map_or(0, |d| d.as_micros()), h.batch);
+		}
+
+		h
+	})
+}
+
+/// A batch grants at most this many waiters (the clients a bench runs).
+const MAX_BATCH: u32 = 8;
 
 impl Lane {
 	/// Waiters in the lane.
@@ -1753,6 +1841,11 @@ impl Lane {
 			#[cfg(test)]
 			id: self.next_id.fetch_add(1, Ordering::Relaxed),
 			thread: std::thread::current(),
+			signal: AtomicBool::new(false),
+			granted: AtomicU64::new(0),
+			v: AtomicU64::new(0),
+			key: AtomicU64::new(0),
+			leaving: AtomicBool::new(false),
 		});
 
 		let mut queue = self.queue.lock();
@@ -1761,6 +1854,11 @@ impl Lane {
 
 		if queue.len() == 1 {
 			*self.head.lock() = Some(slot.thread.clone());
+
+			#[cfg(feature = "gate_wake")]
+			if closing.is_some() {
+				self.wake_mark.store(0, Ordering::Relaxed);
+			}
 
 			if let Some((word, bit)) = closing {
 				word.fetch_or(bit, Ordering::AcqRel);
@@ -1777,6 +1875,16 @@ impl Lane {
 	pub(crate) fn wake_all(&self) {
 		for slot in self.queue.lock().iter() {
 			slot.thread.unpark();
+		}
+	}
+
+	/// `gate_wake`: a wake call for `reason`, counted and marked while anyone
+	/// waits.
+	#[cfg(feature = "gate_wake")]
+	#[inline]
+	pub(crate) fn mark_wake(&self, reason: crate::gate_wake::Reason) {
+		if self.len() > 0 {
+			crate::gate_wake::wake_call(&self.wake_mark, reason);
 		}
 	}
 
@@ -1825,7 +1933,16 @@ impl Drop for LaneGuard<'_> {
 		}
 
 		if was_front {
+			if let Some(front) = queue.front() {
+				front.signal.store(true, Ordering::Release);
+			}
+
 			let next = queue.front().map(|front| front.thread.clone());
+
+			#[cfg(feature = "gate_wake")]
+			if next.is_some() && self.closing.is_some() {
+				crate::gate_wake::wake_call(&self.lane.wake_mark, crate::gate_wake::Reason::Handoff);
+			}
 
 			if let Some(next) = &next {
 				next.unpark();
@@ -2135,6 +2252,58 @@ impl<'g> Waiter<'g> {
 		self.place.is_head()
 	}
 
+	/// Records this set's value bytes and key in its slot, for a batch grant.
+	pub(crate) fn describe(&self, v: CacheSize, key: HashedKey) {
+		self.place.slot.key.store(key, Ordering::Relaxed);
+		self.place.slot.v.store(v.max(1), Ordering::Release);
+	}
+
+	/// The bytes an admitted set reserved for this waiter (`batch`), taken:
+	/// the caller now owns them as a reservation.
+	pub(crate) fn take_grant(&self) -> Option<CacheSize> {
+		match self.place.slot.granted.swap(0, Ordering::AcqRel) {
+			0 => None,
+			v => Some(v),
+		}
+	}
+
+	/// `PAPER_GATE_HANDOFF=spin`: spins up to `spin` on this slot's flag
+	/// (becoming the front, or a grant) -- and, for the head, on a landed
+	/// demotion -- before parking for `timeout` as before.
+	pub(crate) fn spin_then_park(&self, timeout: Duration, spin: Duration, head: bool) {
+		let slot = &self.place.slot;
+		let progress = self.gate.lane_progress.load(Ordering::Relaxed);
+		let start = Instant::now();
+
+		loop {
+			for _ in 0..64 {
+				if slot.signal.swap(false, Ordering::AcqRel) || slot.granted.load(Ordering::Acquire) != 0 {
+					#[cfg(feature = "gate_wake")]
+					crate::gate_wake::spin_hit();
+					return;
+				}
+
+				core::hint::spin_loop();
+			}
+
+			if head && self.gate.lane_progress.load(Ordering::Relaxed) != progress {
+				#[cfg(feature = "gate_wake")]
+				crate::gate_wake::spin_hit();
+				return;
+			}
+
+			if start.elapsed() >= spin.min(timeout) {
+				break;
+			}
+		}
+
+		#[cfg(feature = "gate_wake")]
+		crate::gate_wake::spin_park();
+
+		park(timeout.saturating_sub(start.elapsed()));
+		slot.signal.store(false, Ordering::Relaxed);
+	}
+
 	/// Admitted: the lane moved -- progress for whoever is behind.
 	pub(crate) fn admitted(&self) {
 		self.gate.lane_progress.fetch_add(1, Ordering::Relaxed);
@@ -2222,6 +2391,20 @@ impl<'g> Waiter<'g> {
 
 impl Drop for Waiter<'_> {
 	fn drop(&mut self) {
+		// A grant this waiter never took (it left another way): its bytes go
+		// back. First the slot is marked leaving under the queue lock, which
+		// grant_followers holds, so no grant can land after this release.
+		{
+			let _queue = self.gate.bytes_lane.queue.lock();
+			self.place.slot.leaving.store(true, Ordering::Release);
+		}
+
+		let granted = self.place.slot.granted.swap(0, Ordering::AcqRel);
+
+		if granted != 0 {
+			self.gate.release(granted);
+		}
+
 		self.gate.record_wait(self.started.elapsed());
 	}
 }
@@ -2397,7 +2580,107 @@ impl Gate {
 			phys::watch_freed(false);
 		}
 
+		#[cfg(feature = "gate_wake")]
+		self.bytes_lane.mark_wake(crate::gate_wake::Reason::All);
 		self.bytes_lane.wake_all();
+	}
+
+	/// `gate_wake`: the bytes lane's waiters.
+	#[cfg(feature = "gate_wake")]
+	pub(crate) fn wake_lane_len(&self) -> usize {
+		self.bytes_lane.len()
+	}
+
+	/// `gate_wake`: takes the bytes lane's pending wake mark (0: none).
+	#[cfg(feature = "gate_wake")]
+	pub(crate) fn take_wake_mark(&self) -> u64 {
+		self.bytes_lane.wake_mark.swap(0, Ordering::Relaxed)
+	}
+
+	/// `gate_wake`: `(P, R, B)` now, for a head told to wait.
+	#[cfg(feature = "gate_wake")]
+	pub(crate) fn head_state(&self) -> (u64, u64, u64) {
+		(phys::fast_bytes_signed().max(0) as u64, self.reserved.load(Ordering::Acquire), self.bands().b)
+	}
+
+	/// `PAPER_GATE_HANDOFF=batch`: after `me` was admitted out of the bytes
+	/// lane, admits the waiters that fit, in queue order from the front: each
+	/// one's bytes reserved for it and its slot flagged and unparked. Stops at
+	/// the first that does not fit (`P + R + v > B`, P read once), at a key
+	/// already granted in this batch (or `me`'s), at a waiter not yet
+	/// described, or after `MAX_BATCH`. Waiters granted.
+	pub(crate) fn grant_followers(&self, me: &Waiter<'_>, my_key: HashedKey) -> u32 {
+		let queue = self.bytes_lane.queue.lock();
+		let bands = self.bands();
+		let b = bands.b;
+		let p = phys::fast_bytes_signed().max(0) as CacheSize;
+		let mut keys = [my_key; MAX_BATCH as usize + 1];
+		let mut granted = 0u32;
+		#[allow(unused_assignments, unused_mut)]
+		let mut stop = 0u8;
+
+		for slot in queue.iter() {
+			if Arc::ptr_eq(slot, &me.place.slot) || slot.granted.load(Ordering::Acquire) != 0 || slot.leaving.load(Ordering::Acquire) {
+				continue;
+			}
+
+			let v = slot.v.load(Ordering::Acquire);
+
+			if v == 0 {
+				stop = 1;
+				break;
+			}
+
+			// OVERSIZE (larger than B - S): only its own exact path admits it,
+			// on a settled tier with nothing reserved; the batch stops there.
+			if v > b.saturating_sub(bands.s) {
+				stop = 3;
+				break;
+			}
+
+			let key = slot.key.load(Ordering::Relaxed);
+
+			if keys[..=granted as usize].contains(&key) {
+				stop = 2;
+				break;
+			}
+
+			let r = self.reserved.load(Ordering::Acquire);
+
+			if p.saturating_add(r).saturating_add(v) > b {
+				stop = 3;
+				break;
+			}
+
+			self.reserved.fetch_add(v, Ordering::AcqRel);
+			slot.granted.store(v, Ordering::Release);
+			slot.signal.store(true, Ordering::Release);
+			slot.thread.unpark();
+			granted += 1;
+			keys[granted as usize] = key;
+
+			if granted >= MAX_BATCH {
+				stop = 4;
+				break;
+			}
+		}
+
+		drop(queue);
+
+		if granted > 0 {
+			self.lane_progress.fetch_add(1, Ordering::Relaxed);
+		}
+
+		#[cfg(feature = "gate_wake")]
+		crate::gate_wake::batch(granted, stop);
+
+		granted
+	}
+
+	/// The reservation for bytes an admitted set already reserved on this
+	/// set's behalf (`grant_followers`).
+	pub(crate) fn granted_reservation(&self, bytes: CacheSize) -> Reservation<'_> {
+		Reservation::held(self, bytes)
 	}
 
 	/// Step 4 of a fast set's admission, one attempt with no waiting (design
@@ -2430,7 +2713,23 @@ impl Gate {
 		stat!(self.gate_slow_paths.incr(););
 
 		if word & CLOSED != 0 && !head {
-			return Bytes::Wait;
+			// `PAPER_GATE_BYPASS=1`: behind waiters, a set is admitted at once
+			// when the tier has room below the near level -- strict FIFO only
+			// while the tier is near its budget. Off: every newcomer queues.
+			if !bypass_on() {
+				return Bytes::Wait;
+			}
+
+			let p = p().max(0) as CacheSize;
+			let r = self.reserved.load(Ordering::Acquire);
+
+			if p.saturating_add(r).saturating_add(v) > self.bands().n {
+				return Bytes::Wait;
+			}
+
+			BYPASS_ADMITS.fetch_add(1, Ordering::Relaxed);
+
+			return Bytes::Admit(Reservation::none());
 		}
 
 		let p = p().max(0) as CacheSize;
@@ -2515,6 +2814,8 @@ impl Gate {
 		}
 
 		if self.bytes_lane.len() > 0 {
+			#[cfg(feature = "gate_wake")]
+			self.bytes_lane.mark_wake(crate::gate_wake::Reason::Reservation);
 			self.bytes_lane.wake_head();
 		}
 	}
@@ -2644,6 +2945,8 @@ impl Gate {
 	pub(crate) fn note_demotion(&self) {
 		if self.bytes_lane.len() > 0 {
 			self.lane_progress.fetch_add(1, Ordering::Relaxed);
+			#[cfg(feature = "gate_wake")]
+			self.bytes_lane.mark_wake(crate::gate_wake::Reason::Demotion);
 			self.bytes_lane.wake_head();
 		}
 	}
@@ -2657,6 +2960,8 @@ impl Gate {
 	/// Every waiter, in both lanes, re-checks now: the worker's wipe.
 	pub(crate) fn wake_waiters(&self) {
 		self.meta_lane.wake_head();
+		#[cfg(feature = "gate_wake")]
+		self.bytes_lane.mark_wake(crate::gate_wake::Reason::All);
 		self.bytes_lane.wake_all();
 	}
 
@@ -2675,6 +2980,8 @@ impl Gate {
 		if !self.stalled.swap(true, Ordering::AcqRel) {
 			phys::watch_freed(true);
 			stat!(self.gate_stalls.fetch_add(1, Ordering::Relaxed););
+			#[cfg(feature = "gate_wake")]
+			self.bytes_lane.mark_wake(crate::gate_wake::Reason::All);
 			self.bytes_lane.wake_all();
 		}
 	}
@@ -2742,6 +3049,8 @@ impl Gate {
 			let notify = true;
 
 			if notify {
+				#[cfg(feature = "gate_wake")]
+				self.bytes_lane.mark_wake(crate::gate_wake::Reason::Pass);
 				self.bytes_lane.wake_head();
 			}
 		}

@@ -430,7 +430,63 @@ impl Status {
 
 /// This struct holds the basic statistical information about `PaperCache`
 /// and allows for atomic updates of its fields.
+/// `gate_ts`: the policy worker's parks between polls, and their time.
+#[cfg(all(feature = "gate_ts", feature = "hybrid_cache_common"))]
+pub(crate) static WORKER_PARKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(all(feature = "gate_ts", feature = "hybrid_cache_common"))]
+pub(crate) static WORKER_PARK_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(all(feature = "gate_ts", feature = "hybrid_cache_common"))]
+pub(crate) fn note_worker_park(parked: std::time::Duration) {
+	WORKER_PARKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+	WORKER_PARK_NS.fetch_add(parked.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl AtomicStatus {
+	/// `gate_ts` (diagnostic): with `GATE_TS_MS=<ms>` set, a thread `gate-ts`
+	/// prints one `GATETS` line every `<ms>` milliseconds until the cache is
+	/// dropped (it holds the only other handle then). Relaxed loads only;
+	/// nothing on a cache path changes.
+	#[cfg(all(feature = "gate_ts", feature = "hybrid_cache_common"))]
+	pub(crate) fn start_gate_ts(self: &Arc<Self>) {
+		let Some(ms) = std::env::var("GATE_TS_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&ms| ms > 0) else {
+			return;
+		};
+		let status = Arc::clone(self);
+
+		let _ = std::thread::Builder::new().name("gate-ts".into()).spawn(move || {
+			let start = std::time::Instant::now();
+
+			eprintln!("GATETS every_ms={ms} (P = physical fast bytes, F = the stack's fast bytes, S/N/B = the gate's settle, near and budget levels; gate_waits, capacity_passes, promotions, demotions cumulative)");
+
+			while Arc::strong_count(&status) > 1 {
+				std::thread::sleep(std::time::Duration::from_millis(ms));
+				eprintln!("{}", status.gate_ts_line(start.elapsed().as_millis()));
+			}
+		});
+	}
+
+	#[cfg(all(feature = "gate_ts", feature = "hybrid_cache_common"))]
+	fn gate_ts_line(&self, t_ms: u128) -> String {
+		use std::sync::atomic::Ordering::Relaxed;
+
+		let (s, n, b, reserved, bytes_waiters, meta_waiters, gate_waits) = self.gate().ts_fields();
+		let mig = self.migstats();
+
+		format!(
+			"GATETS t_ms={t_ms} P={} F={} S={s} N={n} B={b} reserved={reserved} bytes_waiters={bytes_waiters} meta_waiters={meta_waiters} gate_waits={gate_waits} capacity_passes={} promotions={} demotions={} pending_demote={} pending_promote={} worker_parks={} worker_park_ms={} bypass_admits={}",
+			crate::phys::fast_bytes(),
+			self.hybrid_fast_bytes_used.load(Relaxed),
+			self.hybrid_capacity_passes.load(Relaxed),
+			self.hybrid_promotions.load(Relaxed),
+			self.hybrid_demotions.load(Relaxed),
+			mig.pending_demote.load(Relaxed),
+			mig.pending_promote.load(Relaxed),
+			WORKER_PARKS.load(Relaxed),
+			WORKER_PARK_NS.load(Relaxed) / 1_000_000,
+			crate::gate::BYPASS_ADMITS.load(Relaxed),
+		)
+	}
 	pub fn new(
 		max_size: CacheSize,
 		policies: &[PaperPolicy],

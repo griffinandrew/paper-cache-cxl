@@ -763,6 +763,9 @@ pub mod migration_queue {
 		stats: &MigStats,
 		gate: Option<&crate::gate::Gate>,
 	) -> bool {
+		#[cfg(feature = "mig_stages")]
+		crate::mig_stages::begin();
+
 		// The snapshot is a STRONG REFERENCE, and it is what makes every step
 		// below sound. It replaces the epoch pin this function used to take,
 		// and it is strictly simpler because the proof is the handle itself
@@ -780,8 +783,13 @@ pub mod migration_queue {
 		//     different value and must be rejected.
 		let Some(old_value) = objects.get_ref(&key).map(|object| object.snapshot()) else {
 			stat!(stats.mig_gone.fetch_add(1, Ordering::Relaxed););
+			#[cfg(feature = "mig_stages")]
+			crate::mig_stages::finish(crate::mig_stages::NOT_APPLIED);
 			return false;
 		};
+
+		#[cfg(feature = "mig_stages")]
+		crate::mig_stages::mark(crate::mig_stages::RFIND);
 
 		// Declined: already in the requested tier, nothing to move.
 		//
@@ -793,6 +801,8 @@ pub mod migration_queue {
 		// expiry, so the whole plumbing collapses to these four lines.
 		if old_value.tier() == tier {
 			stat!(stats.mig_declined.fetch_add(1, Ordering::Relaxed););
+			#[cfg(feature = "mig_stages")]
+			crate::mig_stages::finish(crate::mig_stages::NOT_APPLIED);
 			return false;
 		}
 
@@ -801,6 +811,8 @@ pub mod migration_queue {
 		// charges nothing) and before the copy (nothing to free, no CXL read).
 		if let Some(gate) = gate {
 			if tier == Tier::Fast && !gate.promotion_admit(key, old_value.fast_charge()) {
+				#[cfg(feature = "mig_stages")]
+				crate::mig_stages::finish(crate::mig_stages::NOT_APPLIED);
 				return false;
 			}
 		}
@@ -816,6 +828,9 @@ pub mod migration_queue {
 		// the swap below only has to compare. `new_value` is private to this
 		// thread, so this cannot change before the swap.
 		let copied_expiry = new_value.expiry();
+
+		#[cfg(feature = "mig_stages")]
+		crate::mig_stages::mark(crate::mig_stages::COPY);
 
 		#[cfg(test)]
 		after_copy::arrive(key);
@@ -857,6 +872,9 @@ pub mod migration_queue {
 
 				let superseded = object.set_data(new_value);
 
+				#[cfg(feature = "mig_stages")]
+				crate::mig_stages::mark(crate::mig_stages::SWAP);
+
 				// Unpublished under the write guard. Dropping the handle is
 				// the whole retirement: if a reader lifted this value out a
 				// moment ago it still holds a reference and the free waits
@@ -867,11 +885,19 @@ pub mod migration_queue {
 				// advance to run.
 				drop(superseded);
 
+				#[cfg(feature = "mig_stages")]
+				crate::mig_stages::mark(crate::mig_stages::FREE);
+
 			}
 		});
 
+		#[cfg(feature = "mig_stages")]
+		crate::mig_stages::mark(crate::mig_stages::UNLOCK);
+
 		if let crate::removal::Swap::Swapped(()) = swapped {
 			stat!(stats.mig_applied.fetch_add(1, Ordering::Relaxed););
+			#[cfg(feature = "mig_stages")]
+			crate::mig_stages::finish(if tier == Tier::Fast { crate::mig_stages::PROMOTE } else { crate::mig_stages::DEMOTE });
 			return true;
 		}
 
@@ -881,6 +907,8 @@ pub mod migration_queue {
 		drop(new_value);
 
 		stat!(stats.mig_superseded.fetch_add(1, Ordering::Relaxed););
+		#[cfg(feature = "mig_stages")]
+		crate::mig_stages::finish(crate::mig_stages::NOT_APPLIED);
 
 		#[cfg(not(feature = "stats"))]
 		let _ = stats;
@@ -5414,7 +5442,11 @@ where
 			fence(Ordering::SeqCst);
 
 			if self.listener.is_empty() && !gate.waiting() {
+				#[cfg(all(feature = "gate_ts", feature = "hybrid_cache_common"))]
+				let parked_at = std::time::Instant::now();
 				thread::park_timeout(delay);
+				#[cfg(all(feature = "gate_ts", feature = "hybrid_cache_common"))]
+				crate::status::note_worker_park(parked_at.elapsed());
 			}
 
 			gate.worker_idle.store(false, Ordering::Relaxed);
@@ -5422,7 +5454,11 @@ where
 			return;
 		}
 
+		#[cfg(all(feature = "gate_ts", feature = "hybrid_cache_common"))]
+		let parked_at = std::time::Instant::now();
 		thread::park_timeout(delay);
+		#[cfg(all(feature = "gate_ts", feature = "hybrid_cache_common"))]
+		crate::status::note_worker_park(parked_at.elapsed());
 	}
 }
 
