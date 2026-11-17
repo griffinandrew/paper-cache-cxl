@@ -122,7 +122,7 @@ use crate::{
 impl<K, S> PaperCache<K, TieredBuffer, S>
 where
 	K: 'static + Eq + Hash + TypeSize + Clone + Send + Sync,
-	S: Default + Clone + BuildHasher,
+	S: Default + Clone + BuildHasher + Send + Sync + 'static,
 {
 	/// Admits a set before its value is read: everything [`PaperCache::set`]
 	/// decides from the key, the value's LENGTH `len` and its `ttl` -- the size
@@ -215,7 +215,7 @@ where
 impl<K, S> PaperCache<K, TieredBuffer, S>
 where
 	K: KeyBytes,
-	S: Default + Clone + BuildHasher,
+	S: Default + Clone + BuildHasher + Send + Sync + 'static,
 {
 	/// [`PaperCache::reserve_set`] with the key given as its bytes: for a cache
 	/// keyed by `Box<[u8]>`, `Vec<u8>` or `String`. See the [module
@@ -262,7 +262,7 @@ pub(crate) enum PermitKey<'k, K> {
 impl<'c, K, S> SetPermit<'c, K, S>
 where
 	K: 'static + Eq + Hash + TypeSize + Clone + Send + Sync,
-	S: Default + Clone + BuildHasher,
+	S: Default + Clone + BuildHasher + Send + Sync + 'static,
 {
 	/// The value's length in bytes, as reserved.
 	#[must_use]
@@ -322,7 +322,7 @@ pub struct PendingSet<'c, K, S> {
 impl<K, S> PendingSet<'_, K, S>
 where
 	K: 'static + Eq + Hash + TypeSize + Clone + Send + Sync,
-	S: Default + Clone + BuildHasher,
+	S: Default + Clone + BuildHasher + Send + Sync + 'static,
 {
 	/// The value's length in bytes, as reserved.
 	#[must_use]

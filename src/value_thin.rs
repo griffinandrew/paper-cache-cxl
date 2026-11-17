@@ -1406,6 +1406,13 @@ impl<K> TieredValue<K> {
 		crate::read_path::prefetch_lines(self.inner.item_addr().addr(), knobs.lines_for(self.inner.item_lines()));
 	}
 
+	/// Prefetches the item's first line, where its key starts: what a rehash
+	/// reads (`tiered_object_map::f14`'s resizes).
+	#[inline]
+	pub(crate) fn prefetch_key(&self) {
+		crate::read_path::prefetch_lines(self.inner.item_addr().addr(), 1);
+	}
+
 	/// What P charges for this value's bytes in the FAST tier: the figure a
 	/// promotion's copy will charge (`migrated_to` builds it through the same
 	/// allocation), asked before it is built. Equal to `phys::value_charge_for`

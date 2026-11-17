@@ -578,7 +578,7 @@ impl<K, V, S> PaperCache<K, V, S>
 where
 	K: 'static + Eq + Hash + TypeSize + Clone + Send + Sync,
 	V: CacheShape,
-	S: Default + Clone + BuildHasher,
+	S: Default + Clone + BuildHasher + Send + Sync + 'static,
 {
 
 	/// Returns the current cache version.
@@ -1215,7 +1215,7 @@ impl<K, V, S> PaperCache<K, V, S>
 where
 	K: KeyBytes,
 	V: CacheShape,
-	S: Default + Clone + BuildHasher,
+	S: Default + Clone + BuildHasher + Send + Sync + 'static,
 {
 	/// [`PaperCache::get`] with the key given as its bytes: nothing is built
 	/// to look it up. A key no cache of this type can hold (a `String` cache,
@@ -1306,7 +1306,7 @@ impl<K, V, S> PaperCache<K, V, S>
 where
 	K: 'static + Eq + Hash + TypeSize + Clone + Send + Sync,
 	V: ValueShape,
-	S: Default + Clone + BuildHasher,
+	S: Default + Clone + BuildHasher + Send + Sync + 'static,
 {
 	/// Creates an empty `PaperCache` with maximum size `max_size` and
 	/// eviction policy `policy`. If the maximum size is zero, a
@@ -1737,6 +1737,32 @@ unsafe impl<K, V, S> Sync for PaperCache<K, V, S> {}
 /// Builds the object map every hybrid-cache design stores its objects in. The
 /// return type (`ObjectMapRef<K, V>`) is picked by the cfg that selects it
 /// crate-wide -- this just has to build a matching value.
+/// `SPLIT_F14`: the cache's own key hash, for the map's F14 tables (see
+/// `tiered_object_map::RehashKey`).
+#[cfg(feature = "tiered_object_map")]
+struct CacheRehash<S>(S);
+
+#[cfg(feature = "tiered_object_map")]
+impl<K: 'static + Hash, V, S: BuildHasher + Send + Sync> crate::tiered_object_map::RehashKey<K, V> for CacheRehash<S> {
+	fn rehash(&self, object: &Object<K, V>) -> HashedKey {
+		// An item that holds its key as bytes: `KeyBytes` is sealed, and its
+		// `Box<[u8]>` and `Vec<u8>` hash as their slice, a `String` as its
+		// `str` (`KeyBytes::hash_key_bytes`).
+		#[cfg(feature = "thin_header")]
+		if let Some(bytes) = object.value().key_bytes() {
+			if core::any::TypeId::of::<K>() == core::any::TypeId::of::<String>() {
+				if let Ok(key) = core::str::from_utf8(bytes) {
+					return self.0.hash_one(key);
+				}
+			}
+
+			return self.0.hash_one(bytes);
+		}
+
+		self.0.hash_one(object.key())
+	}
+}
+
 #[cfg(feature = "hybrid_cache_common")]
 fn new_hybrid_object_map<K, V>() -> ObjectMapRef<K, V> {
 	#[cfg(not(any(feature = "merged_object_store", feature = "tiered_object_map")))]
@@ -1939,7 +1965,7 @@ fn s3_fifo_queue_budgets(policy: PaperPolicy) -> Option<(f64, bool)> {
 impl<K, S> PaperCache<K, TieredBuffer, S>
 where
 	K: 'static + Eq + Hash + TypeSize + Clone + Send + Sync,
-	S: Default + Clone + BuildHasher,
+	S: Default + Clone + BuildHasher + Send + Sync + 'static,
 {
 	/// Creates an empty tiered cache running the given hybrid `policy`, with
 	/// overall byte budget `max_size` and initial fast-tier budget
@@ -2030,6 +2056,11 @@ where
 		let policies = [policy];
 
 		let objects = new_hybrid_object_map();
+
+		// SPLIT_F14: the map's tables store no hash and rehash keys as the
+		// cache does (a map without them ignores this).
+		#[cfg(feature = "tiered_object_map")]
+		objects.set_rehash(Arc::new(CacheRehash(hasher.clone())));
 
 		// Whole-shard heat ranking (SPLIT_SHARD_HEAT_MS): the map ranks its
 		// shards on a thread of its own, apart from the policy worker.
@@ -2763,7 +2794,7 @@ where
 impl<K, S> PaperCache<K, TieredBuffer, S>
 where
 	K: KeyBytes,
-	S: Default + Clone + BuildHasher,
+	S: Default + Clone + BuildHasher + Send + Sync + 'static,
 {
 	/// [`PaperCache::set`] with the key given as its bytes. Under `thin_header`
 	/// they are copied from `key` into the item, once, and no `K` is built --
@@ -2842,7 +2873,7 @@ pub(crate) struct KeyFigures {
 impl<K, S> PaperCache<K, TieredBuffer, S>
 where
 	K: 'static + Eq + Hash + TypeSize + Clone + Send + Sync,
-	S: Default + Clone + BuildHasher,
+	S: Default + Clone + BuildHasher + Send + Sync + 'static,
 {
 	/// Creates an empty `PaperCache` running
 	/// `PaperPolicy::LruSizedCompactHybrid`, with the given overall `max_size`

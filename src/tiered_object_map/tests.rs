@@ -1415,3 +1415,63 @@ fn chunked_tails_hold_the_same_objects_in_fewer_cxl_bytes() {
 	println!("CHUNKED_TAILS plain_cxl={} chunked_cxl={} chunks={} segments={}", plain.table_bytes().1, chunked.table_bytes().1, stats.bk_chunks, stats.bk_chunk_segments);
 	assert!(chunked.table_bytes().1 < plain.table_bytes().1, "chunked {} vs plain {}", chunked.table_bytes().1, plain.table_bytes().1);
 }
+
+/// `SPLIT_F14`: the split map's tables as F14 chunk tables. Rows follow their
+/// objects across tiers, the audit and the accounting hold, and the tables
+/// take less memory than hashbrown's for the same rows.
+#[test]
+fn f14_tables_hold_the_split_rows_in_fewer_bytes() {
+	let plain = Map::with_config(8, SplitConfig::ORIGINAL);
+	let f14 = Map::with_config(8, SplitConfig { f14: true, ..SplitConfig::ORIGINAL });
+
+	for map in [&plain, &f14] {
+		for i in 0..60_000 {
+			let tier = if i % 3 == 0 { Tier::Fast } else { Tier::Slow };
+			assert!(map.insert(key(i), object(key(i), tier)).is_none());
+		}
+
+		// Overwrites in the other tier move rows; evictions remove them.
+		for i in 0..6_000 {
+			let tier = if i % 3 == 0 { Tier::Slow } else { Tier::Fast };
+			assert!(map.insert(key(i), object(key(i), tier)).is_some());
+		}
+
+		for i in 50_000..60_000 {
+			assert!(map.take_evict(&key(i)).is_some());
+		}
+
+		let audit = assert_placed(map);
+		assert_eq!((audit.fast_rows + audit.slow_rows) as usize, 50_000);
+		assert_eq!(map.table_bytes(), map.table_bytes_by_layout());
+		assert!(map.first_key().is_some_and(|k| map.contains_key(&k)));
+
+		let mut seen = 0;
+		map.for_each_value(|k, tier, _| {
+			assert_eq!(map.table_of(&k), Some(tier));
+			seen += 1;
+		});
+		assert_eq!(seen, 50_000);
+
+		for i in 0..50_000 {
+			assert!(map.get_ref(&key(i)).is_some_and(|object| *object.key() == key(i)), "key {i}");
+		}
+
+		for i in 50_000..60_000 {
+			assert!(map.get_ref(&key(i)).is_none());
+		}
+	}
+
+	assert_eq!(plain.tier_lens(), f14.tier_lens());
+	let stats = f14.split_stats();
+	assert!(stats.f14 && stats.f14_fast_chunks > 0 && stats.f14_slow_chunks > 0);
+	println!(
+		"F14_TABLES plain_dram={} plain_cxl={} f14_dram={} f14_cxl={} fast_chunks={} slow_chunks={} false_tags={} extra_chunks={}",
+		plain.table_bytes().0, plain.table_bytes().1, f14.table_bytes().0, f14.table_bytes().1,
+		stats.f14_fast_chunks, stats.f14_slow_chunks, stats.f14_false_tags, stats.f14_extra_chunks,
+	);
+	assert!(f14.table_bytes().0 < plain.table_bytes().0 && f14.table_bytes().1 < plain.table_bytes().1);
+
+	let cleared = f14.clear_counted(|_| 1);
+	assert_eq!(cleared.objects, 50_000);
+	assert!(f14.is_empty());
+}
