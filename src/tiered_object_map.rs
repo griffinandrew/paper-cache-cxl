@@ -462,6 +462,10 @@ pub struct SplitConfig {
 	/// pool of 4-slot CXL chunks sized to need, not one 8-slot tail per bucket
 	/// ([`buckets`], "Chunked tails").
 	pub bucket_chunks: bool,
+	/// `SPLIT_BUCKET_CHUNK_PACK=held|room|room2` (with chunked tails; `room`
+	/// if unset): how a slow entry picks between its two buckets
+	/// ([`buckets::ChunkPack`]).
+	pub bucket_pack: buckets::ChunkPack,
 }
 
 /// A CXL shard replaces a DRAM one only when its decayed access score is this
@@ -486,7 +490,7 @@ enum RowHome {
 impl SplitConfig {
 	/// Every variable unset: the original placement.
 	pub const ORIGINAL: SplitConfig =
-		SplitConfig { tags: false, warm_rows: 0, rewarm: false, all_cxl: false, index_dram_pct: None, heat_ms: None, ctrl_dram: false, buckets: false, two_choice: false, bucket_dram_pct: None, bucket_chunks: false };
+		SplitConfig { tags: false, warm_rows: 0, rewarm: false, all_cxl: false, index_dram_pct: None, heat_ms: None, ctrl_dram: false, buckets: false, two_choice: false, bucket_dram_pct: None, bucket_chunks: false, bucket_pack: buckets::ChunkPack::Room };
 
 	/// The bucket layout, every other rule off.
 	pub const BUCKETS: SplitConfig = SplitConfig { buckets: true, ..Self::ORIGINAL };
@@ -555,10 +559,18 @@ impl SplitConfig {
 			});
 			let bucket_chunks = var("SPLIT_BUCKET_CHUNKS").is_some_and(|v| v == "1" || v == "on");
 			assert!(!bucket_chunks || two_choice, "SPLIT_BUCKET_CHUNKS needs SPLIT_BUCKETS=2");
-			let mut config = SplitConfig { tags, warm_rows, rewarm, all_cxl, index_dram_pct, heat_ms, ctrl_dram, buckets, two_choice, bucket_dram_pct, bucket_chunks };
+			let pack = var("SPLIT_BUCKET_CHUNK_PACK");
+			assert!(pack.is_none() || bucket_chunks, "SPLIT_BUCKET_CHUNK_PACK needs SPLIT_BUCKET_CHUNKS=1");
+			let bucket_pack = match pack.as_deref() {
+				None | Some("room") => buckets::ChunkPack::Room,
+				Some("held") => buckets::ChunkPack::Held,
+				Some("room2") => buckets::ChunkPack::Room2,
+				Some(other) => panic!("SPLIT_BUCKET_CHUNK_PACK: held, room or room2, not {other}"),
+			};
+			let mut config = SplitConfig { tags, warm_rows, rewarm, all_cxl, index_dram_pct, heat_ms, ctrl_dram, buckets, two_choice, bucket_dram_pct, bucket_chunks, bucket_pack };
 
 			if config.buckets {
-				config = SplitConfig { two_choice, bucket_dram_pct, bucket_chunks, ..SplitConfig::BUCKETS };
+				config = SplitConfig { two_choice, bucket_dram_pct, bucket_chunks, bucket_pack, ..SplitConfig::BUCKETS };
 			}
 
 			if config.whole_shards() {
@@ -907,6 +919,7 @@ impl<K, V> Shard<K, V> {
 			bk: BucketTable::new_in(Hinted { inner: dram.clone(), hint: hints[0].clone() }, Hinted { inner: slow, hint: hints[1].clone() })
 				.with_two_choice(config.two_choice)
 				.with_chunks(config.bucket_chunks)
+				.with_chunk_pack(config.bucket_pack)
 				.with_dram_only(dram_only),
 			dram,
 			counters: ShardCounters::default(),
@@ -1524,6 +1537,12 @@ pub struct SplitStats {
 	/// Time resizes held a shard's write lock: in all, and the longest (ns).
 	pub bk_resize_ns_total: u64,
 	pub bk_resize_ns_max: u64,
+	/// Inserts that found no room in either candidate (or in reach) and
+	/// doubled the table, resize attempts that did so again, and shards whose
+	/// table has more buckets than its loads need.
+	pub bk_place_failures: u64,
+	pub bk_resize_retries: u64,
+	pub bk_oversized_shards: u64,
 	pub bk_extra_heads: u64,
 	pub bk_check_failed: u64,
 	pub bk_head_bytes: u64,
@@ -2180,6 +2199,9 @@ impl<K, V> TieredObjectMap<K, V> {
 				stats.bk_resizes += shard.bk.resizes;
 				stats.bk_resize_ns_total += shard.bk.resize_ns_total;
 				stats.bk_resize_ns_max = stats.bk_resize_ns_max.max(shard.bk.resize_ns_max);
+				stats.bk_place_failures += shard.bk.place_failures;
+				stats.bk_resize_retries += shard.bk.resize_retries;
+				stats.bk_oversized_shards += u64::from(shard.bk.oversized());
 
 				stats.bk_dram_only_shards += u64::from(shard.bk.dram_only());
 

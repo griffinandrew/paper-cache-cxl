@@ -119,9 +119,14 @@ fn run(seed: u64, ops: usize, homes: u64, keyspace: usize, two: bool, layouts: L
 }
 
 fn run_with(seed: u64, ops: usize, homes: u64, keyspace: usize, two: bool, chunked: bool, layouts: Layouts) -> BucketCensus {
+	run_packed(seed, ops, homes, keyspace, two, chunked, layouts, ChunkPack::default())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_packed(seed: u64, ops: usize, homes: u64, keyspace: usize, two: bool, chunked: bool, layouts: Layouts, pack: ChunkPack) -> BucketCensus {
 	let live = Arc::new(AtomicI64::new(0));
 	let mut rng = Rng(seed);
-	let mut table = Table::new_in(Global, Global).with_two_choice(two).with_chunks(chunked).with_dram_only(layouts == Layouts::DramOnly);
+	let mut table = Table::new_in(Global, Global).with_two_choice(two).with_chunks(chunked).with_chunk_pack(pack).with_dram_only(layouts == Layouts::DramOnly);
 	let mut model: HashMap<u64, (bool, u64)> = HashMap::new();
 	let keys: Vec<u64> = (0..keyspace).map(|_| if homes == 0 { rng.next() } else { crowded_key(&mut rng, homes) }).collect();
 	let mut census = BucketCensus::default();
@@ -445,8 +450,10 @@ fn a_dram_only_table_has_no_tails_and_switches_layout_by_a_rebuild() {
 fn the_chunked_table_matches_a_map() {
 	for seed in 1..=4 {
 		for layouts in [Layouts::Tiered, Layouts::DramOnly, Layouts::Switching] {
-			run_with(0x9E37_79B9_7F4A_7C15 ^ seed, 60_000, 0, 6_000, true, true, layouts);
-			run_with(0xD1B5_4A32_D192_ED03 ^ seed, 40_000, 40, 2_000, true, true, layouts);
+			for pack in [ChunkPack::Held, ChunkPack::Room, ChunkPack::Room2] {
+				run_packed(0x9E37_79B9_7F4A_7C15 ^ seed, 60_000, 0, 6_000, true, true, layouts, pack);
+				run_packed(0xD1B5_4A32_D192_ED03 ^ seed, 40_000, 40, 2_000, true, true, layouts, pack);
+			}
 		}
 	}
 }
@@ -457,7 +464,7 @@ fn the_chunked_table_matches_a_map() {
 #[test]
 fn chunks_are_taken_on_need_filled_first_and_given_back() {
 	let live = Arc::new(AtomicI64::new(0));
-	let mut table = Table::new_in(Global, Global).with_two_choice(true).with_chunks(true);
+	let mut table = Table::new_in(Global, Global).with_two_choice(true).with_chunks(true).with_chunk_pack(ChunkPack::Held);
 	// Tag i, home 0, other candidate 1, in an 8-bucket table.
 	let key = |i: u64| (1..).map(|n: u64| (i << 32) | (n << 40)).find(|k| home(*k, 7) == 0 && alt(*k, 7) == 1).unwrap();
 	let chunks = |table: &Table| table.check().unwrap().chunks;
@@ -504,4 +511,35 @@ fn chunks_are_taken_on_need_filled_first_and_given_back() {
 
 	drop(table);
 	assert_eq!(live.load(Ordering::Relaxed), 0);
+}
+
+/// Which candidate slow entries take under each [`ChunkPack`], for keys with
+/// home 0 and other candidate 1: `Held` fills a held chunk before anything
+/// else; `Room` alternates (the roomier bucket wins, ties go home); `Room2`
+/// fills a held chunk until it would leave fewer than two free tail slots.
+#[test]
+fn slow_entries_pick_their_bucket_by_the_pack_rule() {
+	let key = |i: u64| (1..).map(|n: u64| (i << 32) | (n << 40)).find(|k| home(*k, 7) == 0 && alt(*k, 7) == 1).unwrap();
+	let cases: [(ChunkPack, &[usize], u64); 3] = [
+		(ChunkPack::Held, &[0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0], 3),
+		(ChunkPack::Room, &[0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0], 4),
+		(ChunkPack::Room2, &[0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 1], 4),
+	];
+
+	for (pack, want, chunks) in cases {
+		let live = Arc::new(AtomicI64::new(0));
+		let mut table = Table::new_in(Global, Global).with_two_choice(true).with_chunks(true).with_chunk_pack(pack);
+		let got: Vec<usize> = (1..=want.len() as u64).map(|i| table.insert_new(key(i), Item::new(key(i), false, i, &live)).bucket).collect();
+
+		assert_eq!(got, want, "{pack:?}");
+		assert_eq!(table.check().unwrap().chunks, chunks, "{pack:?}");
+		assert_eq!(table.place_failures, 0);
+
+		for i in 1..=want.len() as u64 {
+			assert!(table.find(key(i)).is_some(), "{pack:?} key {i}");
+		}
+
+		drop(table);
+		assert_eq!(live.load(Ordering::Relaxed), 0);
+	}
 }

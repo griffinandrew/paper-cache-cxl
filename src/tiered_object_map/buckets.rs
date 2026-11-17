@@ -129,6 +129,23 @@ pub const CHUNK_SLOTS: usize = 4;
 const SEG_CHUNKS: usize = 1024;
 const MAX_SEGS: usize = 64;
 
+/// How a chunked two-choice table weighs a slow entry's two candidate
+/// buckets (`SPLIT_BUCKET_CHUNK_PACK`). "Held room" is a free tail slot in a
+/// chunk the bucket already holds (no new chunk taken).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChunkPack {
+	/// Held room wins over any number of free tail slots (674213f): packs
+	/// buckets full, so both candidates are full more often and the table
+	/// doubles.
+	Held,
+	/// More free tail slots win; held room only breaks ties.
+	#[default]
+	Room,
+	/// Held room wins while it leaves the bucket at least two free tail
+	/// slots; otherwise more free tail slots win.
+	Room2,
+}
+
 /// Fast objects per head slot, at most, before the table doubles.
 pub const HEAD_LOAD: (usize, usize) = (1, 2);
 /// Slow objects per tail slot, at most, before the table doubles.
@@ -371,12 +388,17 @@ pub struct BucketTable<T, AH: Allocator, AT: Allocator> {
 	/// whether the CURRENT arrays use it (not a DRAM-only table).
 	chunked: bool,
 	has_chunks: bool,
+	pack: ChunkPack,
 	pool: Pool<T>,
 	/// Resizes so far, and the time they held the table (the shard's write
 	/// lock): in all and the longest one, nanoseconds (diagnostics).
 	pub resizes: u64,
 	pub resize_ns_total: u64,
 	pub resize_ns_max: u64,
+	/// Inserts that found no room in reach and doubled the table, and resize
+	/// attempts that found no room and doubled again (diagnostics).
+	pub place_failures: u64,
+	pub resize_retries: u64,
 	ah: AH,
 	at: AT,
 	_own: PhantomData<T>,
@@ -403,10 +425,13 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 			has_tails: false,
 			chunked: false,
 			has_chunks: false,
+			pack: ChunkPack::Room,
 			pool: Pool::new(),
 			resizes: 0,
 			resize_ns_total: 0,
 			resize_ns_max: 0,
+			place_failures: 0,
+			resize_retries: 0,
 			ah,
 			at,
 			_own: PhantomData,
@@ -441,9 +466,21 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 		self
 	}
 
+	/// How a chunked table weighs a slow entry's candidates ([`ChunkPack`]).
+	pub fn with_chunk_pack(mut self, pack: ChunkPack) -> Self {
+		self.pack = pack;
+		self
+	}
+
 	#[inline]
 	pub fn chunked(&self) -> bool {
 		self.chunked
+	}
+
+	/// More buckets than the loads need: doubled by a failed placement, or
+	/// not yet sparse enough to shrink.
+	pub fn oversized(&self) -> bool {
+		self.buckets > 0 && self.buckets > self.needed(self.fast, self.slow)
 	}
 
 	/// Chunks held, and the pool's segments with their layout (for the
@@ -766,6 +803,7 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 				Ok(loc) => break loc,
 				Err(back) => {
 					item = back;
+					self.place_failures += 1;
 					self.resize(self.buckets * 2);
 				},
 			}
@@ -951,25 +989,34 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 		None
 	}
 
-	/// `bucket`'s room for a `fast` (or slow) object: slots in the part it
-	/// needs (for a fast one, a free head slot or a slow head entry a free tail
-	/// slot can take), then free slots in all.
+	/// `bucket`'s room for a `fast` (or slow) object, compared as a tuple:
+	/// slots in the part it needs (for a fast one, a free head slot or a slow
+	/// head entry a free tail slot can take), then free slots in all; for a
+	/// chunked table's slow entry, held room weighed by [`ChunkPack`].
 	#[inline]
-	fn room(&self, bucket: usize, fast: bool) -> (u32, u32, u32) {
+	fn room(&self, bucket: usize, fast: bool) -> (u32, u32, u32, u32) {
 		let occupied = self.occupied(bucket);
 		let free = !occupied & ALL_MASK;
 		let (head_free, tail_free) = ((free & HEAD_MASK).count_ones(), (free & TAIL_MASK).count_ones());
 
 		if self.dram_only {
-			return (0, head_free, head_free);
+			return (0, head_free, 0, head_free);
 		}
 
-		// A chunked table's slow entry: first a slot in a chunk already held.
-		let held = u32::from(!fast && free & self.held_tail(bucket) & TAIL_MASK != 0);
-
 		let needed = if fast { head_free + u32::from(head_free == 0 && tail_free > 0 && self.slow_in_head(bucket, occupied).is_some()) } else { tail_free };
+		let total = head_free + tail_free;
 
-		(held, needed, head_free + tail_free)
+		if fast || !self.has_chunks {
+			return (0, needed, 0, total);
+		}
+
+		let held = u32::from(free & self.held_tail(bucket) & TAIL_MASK != 0);
+
+		match self.pack {
+			ChunkPack::Held => (held, needed, 0, total),
+			ChunkPack::Room => (0, needed, held, total),
+			ChunkPack::Room2 => (held & u32::from(tail_free >= 3), needed, held, total),
+		}
 	}
 
 	/// A position in the part a `fast` (or slow) object needs, in `bucket`
@@ -1353,6 +1400,7 @@ impl<T: Placed, AH: Allocator, AT: Allocator> BucketTable<T, AH, AT> {
 							Self::free(&self.ah, &self.at, heads, tails, buckets, with_tails);
 							self.pool.free_all(&self.at);
 						}
+						self.resize_retries += 1;
 						buckets *= 2;
 						continue 'attempt;
 					}
