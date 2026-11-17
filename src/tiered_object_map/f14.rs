@@ -20,10 +20,16 @@
 //! [`SHRINK_BELOW`] a chunk (1/3) it shrinks to [`SHRINK_TO`] a chunk (2/3).
 //! 16-bit tags make a false match (an item read, a CXL read in the slow table)
 //! about 1 in 5,000 lookups at full load, where 8-bit ones would be 1 in 15.
+//!
+//! A mirrored table ([`F14Table::with_mirror`], `SPLIT_F14_DRAM_TAGS=1` for
+//! the slow one) keeps an exact copy of every chunk's header (tags and
+//! overflow count) in an array of its own, on the mirror's allocator (DRAM):
+//! lookups read the copy, so a miss reads no CXL and a hit reads the CXL slot
+//! and item only. Both copies are written together.
 
 use core::{marker::PhantomData, mem::MaybeUninit, ptr::NonNull};
 
-use allocator_api2::alloc::{Allocator, Layout};
+use allocator_api2::alloc::{Allocator, Global, Layout};
 
 /// Slots a chunk holds.
 pub const SLOTS: usize = 12;
@@ -51,13 +57,21 @@ pub trait F14Item {
 	fn prefetch_key(&self) {}
 }
 
-#[repr(C, align(64))]
-struct Chunk<T> {
+/// A chunk's header: its tags (0 = free) and its overflow count: entries
+/// whose insert passed this chunk full (F14's outbound overflow count).
+#[repr(C, align(32))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Header {
 	tags: [u16; SLOTS],
-	/// Entries whose insert passed this chunk full (F14's outbound overflow
-	/// count).
 	overflow: u32,
 	_pad: u32,
+}
+
+const EMPTY: Header = Header { tags: [0; SLOTS], overflow: 0, _pad: 0 };
+
+#[repr(C, align(64))]
+struct Chunk<T> {
+	header: Header,
 	slots: [MaybeUninit<T>; SLOTS],
 }
 
@@ -129,20 +143,19 @@ pub fn next_prime(n: usize) -> usize {
 	n
 }
 
-/// The slots of the chunk at `chunk` whose tag is `tag` (0: the free ones),
-/// one bit each.
+/// The slots of the header at `header` whose tag is `tag` (0: the free
+/// ones), one bit each.
 ///
 /// # Safety
-/// `chunk` points to a chunk (its 32-byte header is read).
+/// `header` points to a header.
 #[cfg(target_arch = "x86_64")]
 #[inline]
-unsafe fn tag_bits<T>(chunk: *const Chunk<T>, tag: u16) -> u32 {
+unsafe fn tag_bits(header: *const Header, tag: u16) -> u32 {
 	use core::arch::x86_64::{__m128i, _mm_cmpeq_epi16, _mm_load_si128, _mm_movemask_epi8, _mm_set1_epi16};
 
-	// SAFETY: SSE2 is baseline on x86_64; the header is 32 bytes at the
-	// chunk's 64-byte-aligned start.
+	// SAFETY: SSE2 is baseline on x86_64; a header is 32 bytes, 32-aligned.
 	unsafe {
-		let header = chunk.cast::<__m128i>();
+		let header = header.cast::<__m128i>();
 		let needle = _mm_set1_epi16(tag as i16);
 		let low = _mm_movemask_epi8(_mm_cmpeq_epi16(_mm_load_si128(header), needle)) as u32;
 		let high = _mm_movemask_epi8(_mm_cmpeq_epi16(_mm_load_si128(header.add(1)), needle)) as u32;
@@ -155,9 +168,9 @@ unsafe fn tag_bits<T>(chunk: *const Chunk<T>, tag: u16) -> u32 {
 
 #[cfg(not(target_arch = "x86_64"))]
 #[inline]
-unsafe fn tag_bits<T>(chunk: *const Chunk<T>, tag: u16) -> u32 {
+unsafe fn tag_bits(header: *const Header, tag: u16) -> u32 {
 	// SAFETY: the caller's.
-	let tags = unsafe { &(*chunk).tags };
+	let tags = unsafe { &(*header).tags };
 	tags.iter().enumerate().fold(0, |bits, (i, &t)| bits | (u32::from(t == tag) << i))
 }
 
@@ -185,8 +198,11 @@ fn prefetch(p: *const u8) {
 
 /// The table. `hash` arguments hash an entry's key as the caller's keys are
 /// hashed; an entry is found by `key` when its hash is `key`.
-pub struct F14Table<T, A: Allocator> {
+pub struct F14Table<T, A: Allocator, M: Allocator = Global> {
 	chunks: NonNull<Chunk<T>>,
+	/// The headers' copy, if mirrored (`mirror_alloc`): `n` of them.
+	mirror: NonNull<Header>,
+	mirror_alloc: Option<M>,
 	/// Chunks: 0 (nothing allocated) or a prime.
 	n: usize,
 	len: usize,
@@ -202,18 +218,53 @@ pub struct F14Table<T, A: Allocator> {
 }
 
 // SAFETY: the table owns its items as a `Box<[T]>` would.
-unsafe impl<T: Send, A: Allocator + Send> Send for F14Table<T, A> {}
+unsafe impl<T: Send, A: Allocator + Send, M: Allocator + Send> Send for F14Table<T, A, M> {}
 // SAFETY: `&self` only reads.
-unsafe impl<T: Sync, A: Allocator + Sync> Sync for F14Table<T, A> {}
+unsafe impl<T: Sync, A: Allocator + Sync, M: Allocator + Sync> Sync for F14Table<T, A, M> {}
 
-impl<T: F14Item, A: Allocator> F14Table<T, A> {
+impl<T: F14Item, A: Allocator, M: Allocator> F14Table<T, A, M> {
 	pub fn new_in(alloc: A) -> Self {
 		const {
 			assert!(core::mem::size_of::<T>() == 8, "a slot is an 8-byte handle");
 			assert!(core::mem::size_of::<Chunk<T>>() == 128, "a chunk is two cache lines");
 		};
 
-		F14Table { chunks: NonNull::dangling(), n: 0, len: 0, alloc, grows: 0, shrinks: 0, resize_ns_total: 0, resize_ns_max: 0, peak_len: 0, _own: PhantomData }
+		F14Table {
+			chunks: NonNull::dangling(),
+			mirror: NonNull::dangling(),
+			mirror_alloc: None,
+			n: 0,
+			len: 0,
+			alloc,
+			grows: 0,
+			shrinks: 0,
+			resize_ns_total: 0,
+			resize_ns_max: 0,
+			peak_len: 0,
+			_own: PhantomData,
+		}
+	}
+
+	/// Keeps a copy of the chunk headers on `mirror` (chosen before the first
+	/// insert): lookups read it instead of the chunks' own.
+	pub fn with_mirror(mut self, mirror: M) -> Self {
+		assert!(self.n == 0, "chosen before the first insert");
+		self.mirror_alloc = Some(mirror);
+		self
+	}
+
+	#[inline]
+	pub fn mirrored(&self) -> bool {
+		self.mirror_alloc.is_some()
+	}
+
+	fn mirror_layout(n: usize) -> Layout {
+		Layout::array::<Header>(n).expect("header copy layout")
+	}
+
+	/// The header copy's layout, if one is allocated.
+	pub fn mirror_array_layout(&self) -> Option<Layout> {
+		(self.n != 0 && self.mirrored()).then(|| Self::mirror_layout(self.n))
 	}
 
 	#[inline]
@@ -251,6 +302,58 @@ impl<T: F14Item, A: Allocator> F14Table<T, A> {
 		unsafe { self.chunks.as_ptr().add(i) }
 	}
 
+	/// The header lookups read: the copy's if mirrored, else the chunk's.
+	#[inline]
+	fn head(&self, i: usize) -> *mut Header {
+		debug_assert!(i < self.n);
+
+		if self.mirror_alloc.is_some() {
+			// SAFETY: in the copy.
+			unsafe { self.mirror.as_ptr().add(i) }
+		} else {
+			// SAFETY: in the array.
+			unsafe { &raw mut (*self.chunk_ptr(i)).header }
+		}
+	}
+
+	/// Sets slot `s` of chunk `i`'s tag, in both headers.
+	#[inline]
+	fn set_tag(&mut self, i: usize, s: usize, tag: u16) {
+		// SAFETY: chunk `i` of the array (and of the copy).
+		unsafe {
+			(*self.chunk_ptr(i)).header.tags[s] = tag;
+
+			if self.mirror_alloc.is_some() {
+				(*self.mirror.as_ptr().add(i)).tags[s] = tag;
+			}
+		}
+	}
+
+	/// Adds `delta` to chunk `i`'s overflow count, in both headers.
+	#[inline]
+	fn add_overflow(&mut self, i: usize, delta: i32) {
+		// SAFETY: chunk `i` of the array (and of the copy).
+		unsafe {
+			let count = &mut (*self.chunk_ptr(i)).header.overflow;
+			*count = count.wrapping_add_signed(delta);
+
+			if self.mirror_alloc.is_some() {
+				let count = &mut (*self.mirror.as_ptr().add(i)).overflow;
+				*count = count.wrapping_add_signed(delta);
+			}
+		}
+	}
+
+	/// Starts loading the header `key`'s lookup reads first, if it is a
+	/// mirrored one (a DRAM line; a chunk's own would be a CXL read the
+	/// lookup may not need).
+	#[inline]
+	pub fn prefetch_home(&self, key: u64) {
+		if self.n != 0 && self.mirror_alloc.is_some() {
+			prefetch(self.head(home_of(mix(key), self.n)).cast());
+		}
+	}
+
 	/// Where `key`'s entry is (chunk, slot), and what finding out cost.
 	#[inline]
 	fn locate(&self, key: u64, hash: &dyn Fn(&T) -> u64) -> (Option<(usize, usize)>, Probe) {
@@ -265,15 +368,19 @@ impl<T: F14Item, A: Allocator> F14Table<T, A> {
 		let mut i = home_of(m, self.n);
 		let mut step = 0;
 
-		// A hit's slot is on the second line two times in three.
-		prefetch(self.chunk_ptr(i).cast::<u8>().wrapping_add(64));
+		// A hit's slot is on the chunk's second line two times in three (a
+		// mirrored table reads the slot only on a match).
+		if self.mirror_alloc.is_none() {
+			prefetch(self.chunk_ptr(i).cast::<u8>().wrapping_add(64));
+		}
 
 		for _ in 0..self.n {
 			probe.chunks += 1;
 
 			let chunk = self.chunk_ptr(i);
-			// SAFETY: a chunk of the array.
-			let mut bits = unsafe { tag_bits(chunk, tag) };
+			let head = self.head(i);
+			// SAFETY: a header of the table.
+			let mut bits = unsafe { tag_bits(head, tag) };
 
 			while bits != 0 {
 				let s = bits.trailing_zeros() as usize;
@@ -290,7 +397,7 @@ impl<T: F14Item, A: Allocator> F14Table<T, A> {
 			}
 
 			// SAFETY: as above.
-			if unsafe { (*chunk).overflow } == 0 {
+			if unsafe { (*head).overflow } == 0 {
 				break;
 			}
 
@@ -345,23 +452,20 @@ impl<T: F14Item, A: Allocator> F14Table<T, A> {
 
 		loop {
 			let chunk = self.chunk_ptr(i);
-			// SAFETY: a chunk of the array.
-			let free = unsafe { tag_bits(chunk, 0) };
+			// SAFETY: a header of the table.
+			let free = unsafe { tag_bits(self.head(i), 0) };
 
 			if free != 0 {
 				let s = free.trailing_zeros() as usize;
 
 				// SAFETY: a free slot of this table's array.
-				unsafe {
-					(*chunk).tags[s] = tag;
-					(*chunk).slots[s].write(item);
-				}
+				unsafe { (*chunk).slots[s].write(item) };
+				self.set_tag(i, s, tag);
 
 				return;
 			}
 
-			// SAFETY: as above.
-			unsafe { (*chunk).overflow += 1 };
+			self.add_overflow(i, 1);
 
 			if step == 0 {
 				step = step_of(m, self.n);
@@ -382,8 +486,8 @@ impl<T: F14Item, A: Allocator> F14Table<T, A> {
 		let mut step = 0;
 
 		while j != i {
-			// SAFETY: a chunk of the array, counted by this entry's insert.
-			unsafe { (*self.chunk_ptr(j)).overflow -= 1 };
+			// Counted by this entry's insert.
+			self.add_overflow(j, -1);
 
 			if step == 0 {
 				step = step_of(m, self.n);
@@ -391,12 +495,9 @@ impl<T: F14Item, A: Allocator> F14Table<T, A> {
 			j = next(j, step, self.n);
 		}
 
-		let chunk = self.chunk_ptr(i);
 		// SAFETY: occupied; the tag is cleared, so it is read once.
-		let item = unsafe {
-			(*chunk).tags[s] = 0;
-			(*chunk).slots[s].assume_init_read()
-		};
+		let item = unsafe { (*self.chunk_ptr(i)).slots[s].assume_init_read() };
+		self.set_tag(i, s, 0);
 		self.len -= 1;
 
 		if self.n > SHRINK_FLOOR && self.len < self.n * SHRINK_BELOW {
@@ -417,13 +518,13 @@ impl<T: F14Item, A: Allocator> F14Table<T, A> {
 		debug_assert!(is_prime(n) && self.len < n * SLOTS);
 
 		let started = std::time::Instant::now();
-		let (old, old_n) = (self.chunks, self.n);
+		let (old, old_n, old_mirror) = (self.chunks, self.n, self.mirror);
 		let mut items: Vec<T> = Vec::with_capacity(self.len);
 
 		for i in 0..old_n {
 			// SAFETY: a chunk of the old array.
 			let chunk = unsafe { old.as_ptr().add(i) };
-			let mut bits = FULL & !unsafe { tag_bits(chunk, 0) };
+			let mut bits = FULL & !unsafe { tag_bits(&raw const (*chunk).header, 0) };
 
 			while bits != 0 {
 				let s = bits.trailing_zeros() as usize;
@@ -434,13 +535,25 @@ impl<T: F14Item, A: Allocator> F14Table<T, A> {
 		}
 
 		if old_n != 0 {
-			// SAFETY: allocated by `resize` with this layout; its items moved out.
-			unsafe { self.alloc.deallocate(old.cast(), Self::layout(old_n)) };
+			// SAFETY: allocated by `resize` with these layouts; its items moved out.
+			unsafe {
+				self.alloc.deallocate(old.cast(), Self::layout(old_n));
+
+				if let Some(mirror) = &self.mirror_alloc {
+					mirror.deallocate(old_mirror.cast(), Self::mirror_layout(old_n));
+				}
+			}
 		}
 
 		let layout = Self::layout(n);
 		let block = self.alloc.allocate_zeroed(layout).unwrap_or_else(|_| std::alloc::handle_alloc_error(layout));
 		self.chunks = block.cast();
+
+		if let Some(mirror) = &self.mirror_alloc {
+			let layout = Self::mirror_layout(n);
+			self.mirror = mirror.allocate_zeroed(layout).unwrap_or_else(|_| std::alloc::handle_alloc_error(layout)).cast();
+		}
+
 		self.n = n;
 
 		for item in items.iter().take(RESIZE_AHEAD) {
@@ -476,7 +589,7 @@ impl<T: F14Item, A: Allocator> F14Table<T, A> {
 		for i in 0..self.n {
 			let chunk = self.chunk_ptr(i);
 			// SAFETY: a chunk of the array.
-			let mut bits = FULL & !unsafe { tag_bits(chunk, 0) };
+			let mut bits = FULL & !unsafe { tag_bits(&raw const (*chunk).header, 0) };
 
 			while bits != 0 {
 				let s = bits.trailing_zeros() as usize;
@@ -492,7 +605,7 @@ impl<T: F14Item, A: Allocator> F14Table<T, A> {
 		for i in 0..self.n {
 			let chunk = self.chunk_ptr(i);
 			// SAFETY: a chunk of the array.
-			let bits = FULL & !unsafe { tag_bits(chunk, 0) };
+			let bits = FULL & !unsafe { tag_bits(&raw const (*chunk).header, 0) };
 
 			if bits != 0 {
 				// SAFETY: occupied.
@@ -508,7 +621,7 @@ impl<T: F14Item, A: Allocator> F14Table<T, A> {
 		for i in 0..self.n {
 			let chunk = self.chunk_ptr(i);
 			// SAFETY: a chunk of the array.
-			let mut bits = FULL & !unsafe { tag_bits(chunk, 0) };
+			let mut bits = FULL & !unsafe { tag_bits(&raw const (*chunk).header, 0) };
 
 			while bits != 0 {
 				let s = bits.trailing_zeros() as usize;
@@ -521,10 +634,13 @@ impl<T: F14Item, A: Allocator> F14Table<T, A> {
 				}
 			}
 
-			// SAFETY: as above.
+			// SAFETY: as above (and the copy's header `i`).
 			unsafe {
-				(*chunk).tags = [0; SLOTS];
-				(*chunk).overflow = 0;
+				(*chunk).header = EMPTY;
+
+				if self.mirror_alloc.is_some() {
+					*self.mirror.as_ptr().add(i) = EMPTY;
+				}
 			}
 		}
 
@@ -549,7 +665,7 @@ impl<T: F14Item, A: Allocator> F14Table<T, A> {
 		for i in 0..self.n {
 			let chunk = self.chunk_ptr(i);
 			// SAFETY: a chunk of the array.
-			let mut bits = FULL & !unsafe { tag_bits(chunk, 0) };
+			let mut bits = FULL & !unsafe { tag_bits(&raw const (*chunk).header, 0) };
 
 			while bits != 0 {
 				let s = bits.trailing_zeros() as usize;
@@ -561,7 +677,7 @@ impl<T: F14Item, A: Allocator> F14Table<T, A> {
 				let m = mix(key);
 
 				// SAFETY: as above.
-				if unsafe { (*chunk).tags[s] } != tag_of(m) {
+				if unsafe { (*chunk).header.tags[s] } != tag_of(m) {
 					return Err(format!("chunk {i} slot {s}: tag is not its entry's"));
 				}
 
@@ -590,10 +706,15 @@ impl<T: F14Item, A: Allocator> F14Table<T, A> {
 
 		for (i, &want) in overflow.iter().enumerate() {
 			// SAFETY: a chunk of the array.
-			let have = unsafe { (*self.chunk_ptr(i)).overflow };
+			let have = unsafe { (*self.chunk_ptr(i)).header.overflow };
 
 			if have != want {
 				return Err(format!("chunk {i}: overflow count {have}, recounted {want}"));
+			}
+
+			// SAFETY: as above, and the copy's header `i`.
+			if self.mirror_alloc.is_some() && unsafe { *self.mirror.as_ptr().add(i) != (*self.chunk_ptr(i)).header } {
+				return Err(format!("chunk {i}: the header copy differs"));
 			}
 		}
 
@@ -601,7 +722,7 @@ impl<T: F14Item, A: Allocator> F14Table<T, A> {
 	}
 }
 
-impl<T, A: Allocator> Drop for F14Table<T, A> {
+impl<T, A: Allocator, M: Allocator> Drop for F14Table<T, A, M> {
 	fn drop(&mut self) {
 		if self.n == 0 {
 			return;
@@ -610,7 +731,7 @@ impl<T, A: Allocator> Drop for F14Table<T, A> {
 		for i in 0..self.n {
 			// SAFETY: a chunk of the array.
 			let chunk = unsafe { self.chunks.as_ptr().add(i) };
-			let mut bits = FULL & !unsafe { tag_bits(chunk, 0) };
+			let mut bits = FULL & !unsafe { tag_bits(&raw const (*chunk).header, 0) };
 
 			while bits != 0 {
 				let s = bits.trailing_zeros() as usize;
@@ -620,8 +741,14 @@ impl<T, A: Allocator> Drop for F14Table<T, A> {
 			}
 		}
 
-		// SAFETY: allocated by `resize` with this layout.
-		unsafe { self.alloc.deallocate(self.chunks.cast(), Layout::array::<Chunk<T>>(self.n).expect("chunk array layout")) };
+		// SAFETY: allocated by `resize` with these layouts.
+		unsafe {
+			self.alloc.deallocate(self.chunks.cast(), Layout::array::<Chunk<T>>(self.n).expect("chunk array layout"));
+
+			if let Some(mirror) = &self.mirror_alloc {
+				mirror.deallocate(self.mirror.cast(), Layout::array::<Header>(self.n).expect("header copy layout"));
+			}
+		}
 	}
 }
 

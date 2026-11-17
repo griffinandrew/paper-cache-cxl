@@ -124,6 +124,7 @@ type Row<K, V> = (HashedKey, Object<K, V>);
 
 pub mod buckets;
 pub mod f14;
+pub mod buckets8;
 
 use buckets::{BucketTable, Placed};
 
@@ -164,7 +165,14 @@ impl<K, V> f14::F14Item for Object<K, V> {
 /// DRAM metadata, the slow one on the slow pool; and the rehash.
 struct F14Pair<K, V> {
 	fast: f14::F14Table<Object<K, V>, Counted<Global>>,
-	slow: f14::F14Table<Object<K, V>, SlowAlloc>,
+	slow: f14::F14Table<Object<K, V>, SlowAlloc, Counted<Global>>,
+	rehash: Option<Rehash<K, V>>,
+}
+
+/// A shard's 8-byte-slot bucket table (`SplitConfig::bucket_slots`): heads
+/// counted as DRAM metadata, tail chunks on the slow pool; and the rehash.
+struct B8Pair<K, V> {
+	table: buckets8::BucketTable8<Object<K, V>, Counted<Global>, SlowAlloc>,
 	rehash: Option<Rehash<K, V>>,
 }
 
@@ -513,6 +521,15 @@ pub struct SplitConfig {
 	/// object. Needs the map's rehash ([`TieredObjectMap::set_rehash`]).
 	/// Forces every other rule off.
 	pub f14: bool,
+	/// `SPLIT_F14_DRAM_TAGS=1` (with `f14`): the slow table keeps a DRAM copy
+	/// of its chunk headers (tags and overflow counts), charged as DRAM
+	/// metadata, so a miss reads no CXL ([`f14::F14Table::with_mirror`]).
+	pub f14_dram_tags: bool,
+	/// `SPLIT_BUCKET_SLOTS=6` or `5`: one two-choice bucket table per shard
+	/// with 8-byte slots and no stored hash ([`buckets8`]): six head slots
+	/// with 8-bit tags, or five with 16-bit tail tags. Needs the map's rehash;
+	/// forces every other rule off.
+	pub bucket_slots: Option<u8>,
 }
 
 /// A CXL shard replaces a DRAM one only when its decayed access score is this
@@ -537,7 +554,7 @@ enum RowHome {
 impl SplitConfig {
 	/// Every variable unset: the original placement.
 	pub const ORIGINAL: SplitConfig =
-		SplitConfig { tags: false, warm_rows: 0, rewarm: false, all_cxl: false, index_dram_pct: None, heat_ms: None, ctrl_dram: false, buckets: false, two_choice: false, bucket_dram_pct: None, bucket_chunks: false, bucket_pack: buckets::ChunkPack::Room, f14: false };
+		SplitConfig { tags: false, warm_rows: 0, rewarm: false, all_cxl: false, index_dram_pct: None, heat_ms: None, ctrl_dram: false, buckets: false, two_choice: false, bucket_dram_pct: None, bucket_chunks: false, bucket_pack: buckets::ChunkPack::Room, f14: false, f14_dram_tags: false, bucket_slots: None };
 
 	/// The bucket layout, every other rule off.
 	pub const BUCKETS: SplitConfig = SplitConfig { buckets: true, ..Self::ORIGINAL };
@@ -610,20 +627,32 @@ impl SplitConfig {
 			assert!(pack.is_none() || bucket_chunks, "SPLIT_BUCKET_CHUNK_PACK needs SPLIT_BUCKET_CHUNKS=1");
 			let f14 = var("SPLIT_F14").is_some_and(|v| v == "1" || v == "on");
 			assert!(!(f14 && buckets), "SPLIT_F14 and SPLIT_BUCKETS are two different maps");
+			let f14_dram_tags = var("SPLIT_F14_DRAM_TAGS").is_some_and(|v| v == "1" || v == "on");
+			assert!(!f14_dram_tags || f14, "SPLIT_F14_DRAM_TAGS needs SPLIT_F14=1");
+			let bucket_slots = var("SPLIT_BUCKET_SLOTS").map(|v| match v.as_str() {
+				"6" => 6u8,
+				"5" => 5,
+				other => panic!("SPLIT_BUCKET_SLOTS: 6 or 5, not {other}"),
+			});
+			assert!(bucket_slots.is_none() || !(f14 || buckets), "SPLIT_BUCKET_SLOTS is a map of its own (not with SPLIT_F14 or SPLIT_BUCKETS)");
 			let bucket_pack = match pack.as_deref() {
 				None | Some("room") => buckets::ChunkPack::Room,
 				Some("held") => buckets::ChunkPack::Held,
 				Some("room2") => buckets::ChunkPack::Room2,
 				Some(other) => panic!("SPLIT_BUCKET_CHUNK_PACK: held, room or room2, not {other}"),
 			};
-			let mut config = SplitConfig { tags, warm_rows, rewarm, all_cxl, index_dram_pct, heat_ms, ctrl_dram, buckets, two_choice, bucket_dram_pct, bucket_chunks, bucket_pack, f14 };
+			let mut config = SplitConfig { tags, warm_rows, rewarm, all_cxl, index_dram_pct, heat_ms, ctrl_dram, buckets, two_choice, bucket_dram_pct, bucket_chunks, bucket_pack, f14, f14_dram_tags, bucket_slots };
 
 			if config.buckets {
 				config = SplitConfig { two_choice, bucket_dram_pct, bucket_chunks, bucket_pack, ..SplitConfig::BUCKETS };
 			}
 
 			if config.f14 {
-				config = SplitConfig { f14: true, ..SplitConfig::ORIGINAL };
+				config = SplitConfig { f14: true, f14_dram_tags, ..SplitConfig::ORIGINAL };
+			}
+
+			if config.bucket_slots.is_some() {
+				config = SplitConfig { bucket_slots, ..SplitConfig::ORIGINAL };
 			}
 
 			if config.whole_shards() {
@@ -855,6 +884,12 @@ struct ShardCounters {
 	/// and chunks lookups read past their home one.
 	f14_false_tags: AtomicU64,
 	f14_extra_chunks: AtomicU64,
+	/// 8-byte buckets: false tag matches in heads and tails, tails read (a
+	/// CXL chunk), and fast entries found in a tail.
+	b8_false_head: AtomicU64,
+	b8_false_tail: AtomicU64,
+	b8_tail_reads: AtomicU64,
+	b8_fast_tail_hits: AtomicU64,
 }
 
 #[inline]
@@ -913,6 +948,11 @@ pub struct Shard<K, V> {
 	/// `SplitConfig::f14`: the shard's two tables (the hashbrown ones stay
 	/// empty and allocate nothing).
 	f14: Option<F14Pair<K, V>>,
+	/// The hashbrown tables' resizes and in-place rehashes (diagnostics).
+	hb_fast: HbResizes,
+	hb_slow: HbResizes,
+	/// `SplitConfig::bucket_slots`: the shard's one table.
+	b8: Option<B8Pair<K, V>>,
 }
 
 /// The most buckets one sweep visits beyond four per row it must spill.
@@ -930,6 +970,64 @@ fn rehash<K, V>(row: &Row<K, V>) -> u64 {
 
 /// A table this small is never shrunk.
 const SHRINK_FLOOR: usize = 128;
+
+/// One hashbrown table's resizes under the shard's write lock (diagnostics):
+/// an insert with no growth left either rehashes in place (its tombstones
+/// reclaimed: the same buckets, room again) or grows; a sparse table shrinks.
+/// Counts and time, in all and the longest (ns).
+#[derive(Clone, Copy, Debug, Default)]
+struct HbResizes {
+	in_place: u64,
+	in_place_ns: u64,
+	in_place_max: u64,
+	grows: u64,
+	grow_ns: u64,
+	grow_max: u64,
+	shrinks: u64,
+	shrink_ns: u64,
+	shrink_max: u64,
+}
+
+/// `table.insert_unique` of `row`, counting a rehash or growth it does.
+#[inline]
+fn hb_insert<K, V, A: Allocator>(table: &mut HashTable<Row<K, V>, A>, stats: &mut HbResizes, row: Row<K, V>) {
+	if table.len() < table.capacity() {
+		table.insert_unique(row.0, row, rehash);
+		return;
+	}
+
+	// No growth left: a free slot rehashes or grows the table, a tombstone
+	// takes the row as it is.
+	let buckets = table.num_buckets();
+	let started = std::time::Instant::now();
+	table.insert_unique(row.0, row, rehash);
+	let ns = started.elapsed().as_nanos() as u64;
+
+	if table.num_buckets() != buckets {
+		stats.grows += 1;
+		stats.grow_ns += ns;
+		stats.grow_max = stats.grow_max.max(ns);
+	} else if table.capacity() > table.len() {
+		stats.in_place += 1;
+		stats.in_place_ns += ns;
+		stats.in_place_max = stats.in_place_max.max(ns);
+	}
+}
+
+/// [`shrink_if_sparse`], timed.
+#[inline]
+fn shrink_timed<K, V, A: Allocator>(table: &mut HashTable<Row<K, V>, A>, stats: &mut HbResizes) {
+	let capacity = table.capacity();
+
+	if capacity > SHRINK_FLOOR && table.len() * 8 < capacity * 3 {
+		let started = std::time::Instant::now();
+		shrink_if_sparse(table);
+		let ns = started.elapsed().as_nanos() as u64;
+		stats.shrinks += 1;
+		stats.shrink_ns += ns;
+		stats.shrink_max = stats.shrink_max.max(ns);
+	}
+}
 
 /// Shrinks `table` to fit its rows when they fill under 3/8 of its capacity.
 ///
@@ -975,7 +1073,18 @@ impl<K, V> Shard<K, V> {
 			warm: 0,
 			touched: DramVec::new_in(dram.clone()),
 			hand: 0,
-			f14: config.f14.then(|| F14Pair { fast: f14::F14Table::new_in(dram.clone()), slow: f14::F14Table::new_in(slow.clone()), rehash: None }),
+			f14: config.f14.then(|| {
+				let table = f14::F14Table::new_in(slow.clone());
+				let slow = if config.f14_dram_tags { table.with_mirror(dram.clone()) } else { table };
+
+				F14Pair { fast: f14::F14Table::new_in(dram.clone()), slow, rehash: None }
+			}),
+			hb_fast: HbResizes::default(),
+			hb_slow: HbResizes::default(),
+			b8: config.bucket_slots.map(|slots| B8Pair {
+				table: buckets8::BucketTable8::new_in(if slots == 5 { buckets8::Shape::FIVE } else { buckets8::Shape::SIX }, dram.clone(), slow.clone()),
+				rehash: None,
+			}),
 			bucketed: config.buckets,
 			bk: BucketTable::new_in(Hinted { inner: dram.clone(), hint: hints[0].clone() }, Hinted { inner: slow, hint: hints[1].clone() })
 				.with_two_choice(config.two_choice)
@@ -1070,6 +1179,39 @@ impl<K, V> Shard<K, V> {
 		}
 	}
 
+	/// `SplitConfig::bucket_slots`: a read's lookup of `key`'s object, counted.
+	#[inline]
+	fn b8_lookup(&self, key: HashedKey) -> Option<&Object<K, V>> {
+		let pair = self.b8.as_ref()?;
+		let rk = pair.rehash.as_deref()?;
+		let (loc, probe) = pair.table.probe::<true>(key, &|object: &Object<K, V>| rk.rehash(object));
+
+		if probe.false_head != 0 {
+			self.counters.b8_false_head.fetch_add(u64::from(probe.false_head), Ordering::Relaxed);
+		}
+		if probe.false_tail != 0 {
+			self.counters.b8_false_tail.fetch_add(u64::from(probe.false_tail), Ordering::Relaxed);
+		}
+		if probe.tails != 0 {
+			self.counters.b8_tail_reads.fetch_add(u64::from(probe.tails), Ordering::Relaxed);
+		}
+
+		let loc = loc?;
+		let object = pair.table.get(loc);
+
+		if !loc.in_head() {
+			bump(&self.counters.cold_hits);
+
+			if object.is_fast() {
+				bump(&self.counters.b8_fast_tail_hits);
+			}
+		} else if !object.is_fast() {
+			bump(&self.counters.warm_hits);
+		}
+
+		Some(object)
+	}
+
 	/// `SplitConfig::f14`: where `key`'s object is, and the object. `count`:
 	/// a read's own lookup, which counts a slow hit.
 	#[inline]
@@ -1078,6 +1220,10 @@ impl<K, V> Shard<K, V> {
 		// No rehash yet: no entry yet.
 		let rk = pair.rehash.as_deref()?;
 		let hash = |object: &Object<K, V>| rk.rehash(object);
+
+		// A mirrored slow table: its DRAM header loads while the fast table
+		// is probed (a hit there wastes one DRAM line).
+		pair.slow.prefetch_home(key);
 
 		let (fast, probe) = pair.fast.find(key, &hash);
 		self.note_f14(probe);
@@ -1118,6 +1264,12 @@ impl<K, V> Shard<K, V> {
 	/// The table `key` is in (buckets: its slot's part), and its object.
 	#[inline]
 	fn find(&self, key: HashedKey) -> Option<(Tier, &Object<K, V>)> {
+		if let Some(pair) = self.b8.as_ref() {
+			let rk = pair.rehash.as_deref()?;
+			let loc = pair.table.find(key, &|object: &Object<K, V>| rk.rehash(object))?;
+			return Some((tier_of(loc.in_head()), pair.table.get(loc)));
+		}
+
 		if self.f14.is_some() {
 			return self.f14_lookup(key, false).map(|(found, object)| (found.table(), object));
 		}
@@ -1139,6 +1291,12 @@ impl<K, V> Shard<K, V> {
 	/// caller holds this shard exclusively and changes neither table.
 	#[inline]
 	fn find_ptr(&mut self, key: HashedKey) -> Option<(Tier, NonNull<Object<K, V>>)> {
+		if let Some(pair) = self.b8.as_ref() {
+			let rk = pair.rehash.as_deref()?;
+			let loc = pair.table.find(key, &|object: &Object<K, V>| rk.rehash(object))?;
+			return Some((tier_of(loc.in_head()), pair.table.item_ptr(loc)));
+		}
+
 		if let Some(pair) = self.f14.as_mut() {
 			let rk = pair.rehash.as_deref()?;
 			let hash = |object: &Object<K, V>| rk.rehash(object);
@@ -1186,7 +1344,7 @@ impl<K, V> Shard<K, V> {
 		match tier {
 			Tier::Fast => {
 				let row = self.fast.find_entry(key, eq(key)).ok().map(|entry| entry.remove().0);
-				shrink_if_sparse(&mut self.fast);
+				shrink_timed(&mut self.fast, &mut self.hb_fast);
 				row
 			},
 			Tier::Slow => {
@@ -1195,7 +1353,7 @@ impl<K, V> Shard<K, V> {
 				}
 
 				let row = self.slow.find_entry(key, eq(key)).ok().map(|entry| entry.remove().0);
-				shrink_if_sparse(&mut self.slow);
+				shrink_timed(&mut self.slow, &mut self.hb_slow);
 
 				if row.is_some() {
 					self.untag(key);
@@ -1224,7 +1382,7 @@ impl<K, V> Shard<K, V> {
 		match self.home {
 			RowHome::Cxl => return self.put_slow(row),
 			RowHome::Dram => {
-				self.fast.insert_unique(row.0, row, rehash);
+				hb_insert(&mut self.fast, &mut self.hb_fast, row);
 				return;
 			},
 			RowHome::Object => {},
@@ -1232,10 +1390,10 @@ impl<K, V> Shard<K, V> {
 
 		match row.1.value().tier() {
 			Tier::Fast => {
-				self.fast.insert_unique(row.0, row, rehash);
+				hb_insert(&mut self.fast, &mut self.hb_fast, row);
 			},
 			Tier::Slow if share > 0 => {
-				self.fast.insert_unique(row.0, row, rehash);
+				hb_insert(&mut self.fast, &mut self.hb_fast, row);
 				self.warm += 1;
 			},
 			Tier::Slow => self.put_slow(row),
@@ -1253,7 +1411,7 @@ impl<K, V> Shard<K, V> {
 
 		let key = row.0;
 
-		self.slow.insert_unique(key, row, rehash);
+		hb_insert(&mut self.slow, &mut self.hb_slow, row);
 		self.tag(key);
 	}
 
@@ -1266,7 +1424,7 @@ impl<K, V> Shard<K, V> {
 			return;
 		}
 
-		self.fast.insert_unique(row.0, row, rehash);
+		hb_insert(&mut self.fast, &mut self.hb_fast, row);
 	}
 
 	/// Tags `key`, whose row the slow table now holds.
@@ -1317,6 +1475,15 @@ impl<K, V> Shard<K, V> {
 	/// Re-files `key`'s row after its value went from tier `old` to `new`
 	/// while the row sat in the `table` table; whether the row changed tables.
 	fn refile(&mut self, key: HashedKey, table: Tier, old: Tier, new: Tier, share: u64) -> bool {
+		if let Some(pair) = self.b8.as_mut() {
+			// The slot moves between the head and the tail (or to the other bucket).
+			let _ = (table, new, share);
+			let rk = pair.rehash.as_deref().expect(NO_REHASH);
+			let hash = |object: &Object<K, V>| rk.rehash(object);
+			let loc = pair.table.find(key, &hash).expect("the entry the guard names");
+			return pair.table.retier(loc, old == Tier::Fast, &hash);
+		}
+
 		if self.bucketed {
 			// The slot moves between the head and the tail of its bucket.
 			let loc = self.bk.find(key).expect("the entry the guard names");
@@ -1436,7 +1603,7 @@ impl<K, V> Shard<K, V> {
 		}
 
 		self.counters.sweep_visits.fetch_add(visits as u64, Ordering::Relaxed);
-		shrink_if_sparse(&mut self.fast);
+		shrink_timed(&mut self.fast, &mut self.hb_fast);
 	}
 
 	/// A read found `key`'s row in the slow table: back to the fast table as
@@ -1447,7 +1614,7 @@ impl<K, V> Shard<K, V> {
 
 		debug_assert_eq!(row.1.value().tier(), Tier::Slow);
 
-		self.fast.insert_unique(key, row, rehash);
+		hb_insert(&mut self.fast, &mut self.hb_fast, row);
 		self.warm += 1;
 		bump(&self.counters.rewarms);
 
@@ -1467,6 +1634,18 @@ impl<K, V> Shard<K, V> {
 	/// The row's own removal, from whichever table holds it, if `pred` holds
 	/// of it: the check and the removal under the caller's write lock.
 	fn take_if(&mut self, key: HashedKey, pred: impl FnOnce(&Object<K, V>) -> bool) -> Option<Object<K, V>> {
+		if let Some(pair) = self.b8.as_mut() {
+			let rk = pair.rehash.as_deref()?;
+			let hash = |object: &Object<K, V>| rk.rehash(object);
+			let loc = pair.table.find(key, &hash)?;
+
+			if !pred(pair.table.get(loc)) {
+				return None;
+			}
+
+			return Some(pair.table.remove_at(loc, &hash));
+		}
+
 		if self.bucketed {
 			let loc = self.bk.find(key)?;
 
@@ -1508,7 +1687,7 @@ impl<K, V> Shard<K, V> {
 				self.fast.reserve(self.slow.len(), rehash);
 
 				for row in self.slow.drain() {
-					self.fast.insert_unique(row.0, row, rehash);
+					hb_insert(&mut self.fast, &mut self.hb_fast, row);
 				}
 
 				self.slow.shrink_to(0, rehash);
@@ -1517,7 +1696,7 @@ impl<K, V> Shard<K, V> {
 				self.slow.reserve(self.fast.len(), rehash);
 
 				for row in self.fast.drain() {
-					self.slow.insert_unique(row.0, row, rehash);
+					hb_insert(&mut self.slow, &mut self.hb_slow, row);
 				}
 
 				self.fast.shrink_to(0, rehash);
@@ -1628,6 +1807,7 @@ pub struct MapAudit {
 /// in M); `slow_map_bytes` the slow tables.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SplitStats {
+	// (see `SplitStats::without_times`)
 	pub tags: bool,
 	pub rewarm: bool,
 	pub warm_budget: u64,
@@ -1735,10 +1915,78 @@ pub struct SplitStats {
 	pub f14_slow_resize_ns_max: u64,
 	pub f14_false_tags: u64,
 	pub f14_extra_chunks: u64,
+	/// `f14_dram_tags`: on, and the header copies' bytes (DRAM, in `dram_map_bytes`).
+	pub f14_dram_tags: bool,
+	pub f14_tag_copy_bytes: u64,
+	/// `SplitConfig::bucket_slots`: its head slots (0: off); buckets, tail
+	/// chunks held and pool segments, head and tail bytes; growths, shrinks,
+	/// inserts that found both candidates full, resize time (in all, the
+	/// longest: ns); peak fast and slow entries summed over shards; false tag
+	/// matches (heads, tails), tails read, fast entries found in a tail; fast
+	/// entries in tails and slow ones in heads at the end.
+	pub b8_slots: u64,
+	pub b8_buckets: u64,
+	pub b8_chunks: u64,
+	pub b8_chunk_segments: u64,
+	pub b8_head_bytes: u64,
+	pub b8_tail_bytes: u64,
+	pub b8_grows: u64,
+	pub b8_shrinks: u64,
+	pub b8_place_failures: u64,
+	pub b8_resize_ns_total: u64,
+	pub b8_resize_ns_max: u64,
+	pub b8_fast_peak: u64,
+	pub b8_slow_peak: u64,
+	pub b8_false_head: u64,
+	pub b8_false_tail: u64,
+	pub b8_tail_reads: u64,
+	pub b8_fast_tail_hits: u64,
+	pub b8_fast_in_tail: u64,
+	pub b8_slow_in_head: u64,
+	pub b8_check_failed: u64,
+	/// The hashbrown tables (fast, slow): in-place rehashes (tombstones),
+	/// growths and shrinks, with their write-lock time in all and the longest
+	/// (ns).
+	pub hb_fast_in_place: u64,
+	pub hb_fast_in_place_ns: u64,
+	pub hb_fast_in_place_max: u64,
+	pub hb_fast_grows: u64,
+	pub hb_fast_grow_ns: u64,
+	pub hb_fast_grow_max: u64,
+	pub hb_fast_shrinks: u64,
+	pub hb_fast_shrink_ns: u64,
+	pub hb_fast_shrink_max: u64,
+	pub hb_slow_in_place: u64,
+	pub hb_slow_in_place_ns: u64,
+	pub hb_slow_in_place_max: u64,
+	pub hb_slow_grows: u64,
+	pub hb_slow_grow_ns: u64,
+	pub hb_slow_grow_max: u64,
+	pub hb_slow_shrinks: u64,
+	pub hb_slow_shrink_ns: u64,
+	pub hb_slow_shrink_max: u64,
 	pub bk_extra_heads: u64,
 	pub bk_check_failed: u64,
 	pub bk_head_bytes: u64,
 	pub bk_tail_bytes: u64,
+}
+
+impl SplitStats {
+	/// These stats with every timing zeroed (resize and rehash lock times):
+	/// what two runs of one workload agree on.
+	pub fn without_times(mut self) -> Self {
+		for ns in [
+			&mut self.bk_resize_ns_total, &mut self.bk_resize_ns_max,
+			&mut self.f14_fast_resize_ns_total, &mut self.f14_fast_resize_ns_max, &mut self.f14_slow_resize_ns_total, &mut self.f14_slow_resize_ns_max,
+			&mut self.b8_resize_ns_total, &mut self.b8_resize_ns_max,
+			&mut self.hb_fast_in_place_ns, &mut self.hb_fast_in_place_max, &mut self.hb_fast_grow_ns, &mut self.hb_fast_grow_max, &mut self.hb_fast_shrink_ns, &mut self.hb_fast_shrink_max,
+			&mut self.hb_slow_in_place_ns, &mut self.hb_slow_in_place_max, &mut self.hb_slow_grow_ns, &mut self.hb_slow_grow_max, &mut self.hb_slow_shrink_ns, &mut self.hb_slow_shrink_max,
+		] {
+			*ns = 0;
+		}
+
+		self
+	}
 }
 
 /// DashMap's default shard count: four per CPU, rounded up to a power of two
@@ -1801,7 +2049,7 @@ impl<K, V> TieredObjectMap<K, V> {
 			shards,
 			shift: 64 - amount.trailing_zeros(),
 			heat: Mutex::new(heat),
-			prefetch_slow: prefetch_slow_env() && !config.whole_shards() && !config.buckets && !config.f14,
+			prefetch_slow: prefetch_slow_env() && !config.whole_shards() && !config.buckets && !config.f14 && config.bucket_slots.is_none(),
 			ctrl_split: ctrl,
 			fast_bytes,
 			slow_bytes,
@@ -1811,7 +2059,7 @@ impl<K, V> TieredObjectMap<K, V> {
 		};
 
 		#[cfg(test)]
-		if config.f14 && core::any::type_name::<K>() == "u64" {
+		if (config.f14 || config.bucket_slots.is_some()) && core::any::type_name::<K>() == "u64" {
 			map.set_rehash(Arc::new(KeyIsHash));
 		}
 
@@ -1827,7 +2075,13 @@ impl<K, V> TieredObjectMap<K, V> {
 	/// map without F14 tables ignores it.
 	pub fn set_rehash(&self, rehash: Rehash<K, V>) {
 		for slot in self.shards.iter() {
-			if let Some(pair) = slot.0.lock.write().f14.as_mut() {
+			let mut shard = slot.0.lock.write();
+
+			if let Some(pair) = shard.f14.as_mut() {
+				pair.rehash = Some(rehash.clone());
+			}
+
+			if let Some(pair) = shard.b8.as_mut() {
 				pair.rehash = Some(rehash.clone());
 			}
 		}
@@ -2108,6 +2362,16 @@ impl<K, V> TieredObjectMap<K, V> {
 		let key = *key;
 		let lock = self.shard(key);
 
+		if self.config.bucket_slots.is_some() {
+			return RwLockReadGuard::try_map(lock.read(), |shard| {
+				#[cfg(feature = "get_stages")]
+				crate::get_stages::mark(crate::get_stages::LOCK);
+
+				shard.b8_lookup(key)
+			})
+			.ok();
+		}
+
 		if self.config.f14 {
 			return RwLockReadGuard::try_map(lock.read(), |shard| {
 				#[cfg(feature = "get_stages")]
@@ -2195,6 +2459,25 @@ impl<K, V> TieredObjectMap<K, V> {
 		let share = self.warm_share();
 		let mut shard = self.shard(key).write();
 
+		if let Some(pair) = shard.b8.as_mut() {
+			let rk = pair.rehash.as_deref().expect(NO_REHASH);
+			let hash = |object: &Object<K, V>| rk.rehash(object);
+			let _ = (new, share);
+
+			let Some(loc) = pair.table.find(key, &hash) else {
+				pair.table.insert_new(key, object, &hash);
+				return None;
+			};
+			let was_fast = pair.table.get(loc).is_fast();
+			let old = std::mem::replace(pair.table.get_mut(loc), object);
+
+			if pair.table.retier(loc, was_fast, &hash) {
+				stat!(self.moves.fetch_add(1, Ordering::Relaxed););
+			}
+
+			return Some(old);
+		}
+
 		if shard.f14.is_some() {
 			let Some((table, object_ptr)) = shard.find_ptr(key) else {
 				shard.place((key, object), 0);
@@ -2254,7 +2537,8 @@ impl<K, V> TieredObjectMap<K, V> {
 
 				if new == Tier::Fast && shard.home == RowHome::Object {
 					let row = shard.remove_from(Tier::Slow, key).expect("the row just replaced");
-					shard.fast.insert_unique(key, row, rehash);
+					let shard = &mut *shard;
+					hb_insert(&mut shard.fast, &mut shard.hb_fast, row);
 					stat!(self.moves.fetch_add(1, Ordering::Relaxed););
 				}
 
@@ -2307,6 +2591,14 @@ impl<K, V> TieredObjectMap<K, V> {
 		for shard in self.shards.iter() {
 			let shard = shard.0.lock.read();
 
+			if let Some(pair) = shard.b8.as_ref() {
+				if let Some(object) = pair.table.first() {
+					return Some(pair.rehash.as_deref().expect(NO_REHASH).rehash(object));
+				}
+
+				continue;
+			}
+
 			if let Some(pair) = shard.f14.as_ref() {
 				if let Some(object) = pair.fast.first().or_else(|| pair.slow.first()) {
 					return Some(pair.rehash.as_deref().expect(NO_REHASH).rehash(object));
@@ -2334,7 +2626,7 @@ impl<K, V> TieredObjectMap<K, V> {
 	pub fn len(&self) -> usize {
 		self.shards.iter().map(|shard| {
 			let shard = shard.0.lock.read();
-			shard.fast.len() + shard.slow.len() + shard.bk.len() + shard.f14.as_ref().map_or(0, |pair| pair.fast.len() + pair.slow.len())
+			shard.fast.len() + shard.slow.len() + shard.bk.len() + shard.f14.as_ref().map_or(0, |pair| pair.fast.len() + pair.slow.len()) + shard.b8.as_ref().map_or(0, |pair| pair.table.len())
 		}).sum()
 	}
 
@@ -2348,7 +2640,8 @@ impl<K, V> TieredObjectMap<K, V> {
 			let shard = shard.0.lock.read();
 			let (head, tail) = shard.bk.location_lens();
 			let (f14_fast, f14_slow) = shard.f14.as_ref().map_or((0, 0), |pair| (pair.fast.len(), pair.slow.len()));
-			(fast + shard.fast.len() + head + f14_fast, slow + shard.slow.len() + tail + f14_slow)
+			let (b8_head, b8_tail) = shard.b8.as_ref().map_or((0, 0), |pair| pair.table.location_lens());
+			(fast + shard.fast.len() + head + f14_fast + b8_head, slow + shard.slow.len() + tail + f14_slow + b8_tail)
 		})
 	}
 
@@ -2358,6 +2651,29 @@ impl<K, V> TieredObjectMap<K, V> {
 
 		for shard in self.shards.iter() {
 			let shard = shard.0.lock.read();
+
+			if let Some(pair) = shard.b8.as_ref() {
+				// Heads are the fast "table", tails the slow one; a fast entry in a
+				// tail or a slow one in a head is counted apart (no misplacement).
+				let (head, tail) = pair.table.location_lens();
+				audit.fast_rows += head as u64;
+				audit.slow_rows += tail as u64;
+
+				if let Some(rk) = pair.rehash.as_deref() {
+					match pair.table.check(&|object: &Object<K, V>| rk.rehash(object)) {
+						Ok(census) => {
+							audit.bucket_fast_in_tail += census.fast_in_tail;
+							audit.bucket_slow_in_head += census.slow_in_head;
+						},
+						Err(error) => {
+							log::error!("8-byte bucket table: {error}");
+							audit.misplaced_in_slow += 1;
+						},
+					}
+				}
+
+				continue;
+			}
 
 			if let Some(pair) = shard.f14.as_ref() {
 				audit.fast_rows += pair.fast.len() as u64;
@@ -2433,6 +2749,10 @@ impl<K, V> TieredObjectMap<K, V> {
 
 	/// The warm-row and tag counters, read-locking each shard in turn.
 	pub fn split_stats(&self) -> SplitStats {
+		self.split_stats_timed()
+	}
+
+	fn split_stats_timed(&self) -> SplitStats {
 		let (dram_map_bytes, slow_map_bytes) = self.table_bytes();
 
 		let mut stats = SplitStats {
@@ -2449,6 +2769,8 @@ impl<K, V> TieredObjectMap<K, V> {
 			bk_two_choice: self.config.two_choice,
 			bk_chunked: self.config.bucket_chunks,
 			f14: self.config.f14,
+			f14_dram_tags: self.config.f14_dram_tags,
+			b8_slots: u64::from(self.config.bucket_slots.unwrap_or(0)),
 			..SplitStats::default()
 		};
 
@@ -2463,6 +2785,43 @@ impl<K, V> TieredObjectMap<K, V> {
 			stats.slow_rows += shard.slow.len() as u64;
 			stats.bk_extra_heads += get(&counters.extra_heads);
 			stats.f14_false_tags += get(&counters.f14_false_tags);
+			stats.b8_false_head += get(&counters.b8_false_head);
+			stats.b8_false_tail += get(&counters.b8_false_tail);
+			stats.b8_tail_reads += get(&counters.b8_tail_reads);
+			stats.b8_fast_tail_hits += get(&counters.b8_fast_tail_hits);
+
+			if let Some(pair) = shard.b8.as_ref() {
+				let table = &pair.table;
+				let (head, tail) = table.location_lens();
+				stats.fast_rows += head as u64;
+				stats.slow_rows += tail as u64;
+				stats.b8_buckets += table.buckets() as u64;
+				let (chunks, segments, segment) = table.chunk_census();
+				stats.b8_chunks += chunks;
+				stats.b8_chunk_segments += segments;
+				stats.b8_head_bytes += table.head_array_layout().map_or(0, |layout| crate::meta::layout_bytes(layout) as u64);
+				stats.b8_tail_bytes += segments * crate::meta::layout_bytes(segment) as u64;
+				stats.b8_grows += table.grows;
+				stats.b8_shrinks += table.shrinks;
+				stats.b8_place_failures += table.place_failures;
+				stats.b8_resize_ns_total += table.resize_ns_total;
+				stats.b8_resize_ns_max = stats.b8_resize_ns_max.max(table.resize_ns_max);
+				stats.b8_fast_peak += table.fast_peak as u64;
+				stats.b8_slow_peak += table.slow_peak as u64;
+
+				if let Some(rk) = pair.rehash.as_deref() {
+					match table.check(&|object: &Object<K, V>| rk.rehash(object)) {
+						Ok(census) => {
+							stats.b8_fast_in_tail += census.fast_in_tail;
+							stats.b8_slow_in_head += census.slow_in_head;
+						},
+						Err(error) => {
+							eprintln!("B8CHECK failed: {error}");
+							stats.b8_check_failed += 1;
+						},
+					}
+				}
+			}
 			stats.f14_extra_chunks += get(&counters.f14_extra_chunks);
 
 			if let Some(pair) = shard.f14.as_ref() {
@@ -2480,7 +2839,30 @@ impl<K, V> TieredObjectMap<K, V> {
 				stats.f14_fast_resize_ns_max = stats.f14_fast_resize_ns_max.max(pair.fast.resize_ns_max);
 				stats.f14_slow_resize_ns_total += pair.slow.resize_ns_total;
 				stats.f14_slow_resize_ns_max = stats.f14_slow_resize_ns_max.max(pair.slow.resize_ns_max);
+				stats.f14_tag_copy_bytes += pair.slow.mirror_array_layout().map_or(0, |layout| crate::meta::layout_bytes(layout) as u64);
 			}
+
+			let hb = &shard.hb_fast;
+			stats.hb_fast_in_place += hb.in_place;
+			stats.hb_fast_in_place_ns += hb.in_place_ns;
+			stats.hb_fast_in_place_max = stats.hb_fast_in_place_max.max(hb.in_place_max);
+			stats.hb_fast_grows += hb.grows;
+			stats.hb_fast_grow_ns += hb.grow_ns;
+			stats.hb_fast_grow_max = stats.hb_fast_grow_max.max(hb.grow_max);
+			stats.hb_fast_shrinks += hb.shrinks;
+			stats.hb_fast_shrink_ns += hb.shrink_ns;
+			stats.hb_fast_shrink_max = stats.hb_fast_shrink_max.max(hb.shrink_max);
+
+			let hb = &shard.hb_slow;
+			stats.hb_slow_in_place += hb.in_place;
+			stats.hb_slow_in_place_ns += hb.in_place_ns;
+			stats.hb_slow_in_place_max = stats.hb_slow_in_place_max.max(hb.in_place_max);
+			stats.hb_slow_grows += hb.grows;
+			stats.hb_slow_grow_ns += hb.grow_ns;
+			stats.hb_slow_grow_max = stats.hb_slow_grow_max.max(hb.grow_max);
+			stats.hb_slow_shrinks += hb.shrinks;
+			stats.hb_slow_shrink_ns += hb.shrink_ns;
+			stats.hb_slow_shrink_max = stats.hb_slow_shrink_max.max(hb.shrink_max);
 
 			if shard.bucketed {
 				let (head, tail) = shard.bk.location_lens();
@@ -2614,6 +2996,13 @@ impl<K, V> TieredObjectMap<K, V> {
 			shard.fast.retain(&mut count);
 			shard.slow.retain(&mut count);
 
+			if let Some(pair) = shard.b8.as_mut() {
+				pair.table.clear_with(|object| {
+					cleared.objects += 1;
+					cleared.base_bytes += base_size(object) as CacheSize;
+				});
+			}
+
 			if let Some(pair) = shard.f14.as_mut() {
 				let mut count_object = |object: &Object<K, V>| {
 					cleared.objects += 1;
@@ -2655,6 +3044,12 @@ impl<K, V> TieredObjectMap<K, V> {
 			}
 
 			shard.bk.for_each(|key, object, _| f(key, object.value().tier(), crate::object::overhead::resident_item_bytes(object)));
+
+			if let Some(pair) = shard.b8.as_ref() {
+				if let Some(rk) = pair.rehash.as_deref() {
+					pair.table.for_each(|object, _| f(rk.rehash(object), object.value().tier(), crate::object::overhead::resident_item_bytes(object)));
+				}
+			}
 
 			if let Some(pair) = shard.f14.as_ref() {
 				if let Some(rk) = pair.rehash.as_deref() {
@@ -2720,9 +3115,15 @@ impl<K, V> TieredObjectMap<K, V> {
 
 			// F14: each table's chunk array, on its table's allocator.
 			let bytes = |layout: Option<Layout>| layout.map_or(0, |layout| crate::meta::layout_bytes(layout) as u64);
-			let (f14_fast, f14_slow) = shard.f14.as_ref().map_or((0, 0), |pair| (bytes(pair.fast.array_layout()), bytes(pair.slow.array_layout())));
+			let (f14_fast, f14_slow) = shard.f14.as_ref().map_or((0, 0), |pair| (bytes(pair.fast.array_layout()) + bytes(pair.slow.mirror_array_layout()), bytes(pair.slow.array_layout())));
 
-			(fast + crate::meta::usable(shard.fast.allocation_size(), align) + own + slow_in_dram + bk_heads + f14_fast, slow + slow_on_node + bk_tails + f14_slow)
+			// 8-byte buckets: heads DRAM, the pool's segments on the slow node.
+			let (b8_heads, b8_tails) = shard.b8.as_ref().map_or((0, 0), |pair| {
+				let (_, segments, segment) = pair.table.chunk_census();
+				(bytes(pair.table.head_array_layout()), segments * crate::meta::layout_bytes(segment) as u64)
+			});
+
+			(fast + crate::meta::usable(shard.fast.allocation_size(), align) + own + slow_in_dram + bk_heads + f14_fast + b8_heads, slow + slow_on_node + bk_tails + f14_slow + b8_tails)
 		})
 	}
 }

@@ -1163,14 +1163,14 @@ fn prefetching_rows_and_values_changes_nothing() {
 			assert!(map.insert(key(i), object(key(i), tier)).is_none());
 		}
 
-		let before = (map.audit(), map.split_stats());
+		let before = (map.audit(), map.split_stats().without_times());
 
 		for i in 0..20_000 {
 			map.prefetch_rows(key(i));
 			map.prefetch_value(key(i));
 		}
 
-		assert_eq!((map.audit(), map.split_stats()), before);
+		assert_eq!((map.audit(), map.split_stats().without_times()), before);
 
 		for i in 0..10_000 {
 			let got = map.get_ref(&key(i)).expect("present");
@@ -1209,7 +1209,7 @@ fn prefetching_the_slow_table_before_every_lookup_changes_nothing() {
 				}
 			}
 
-			(assert_consistent(&map), map.split_stats())
+			(assert_consistent(&map), map.split_stats().without_times())
 		};
 
 		assert_eq!(run(false), run(true));
@@ -1423,8 +1423,9 @@ fn chunked_tails_hold_the_same_objects_in_fewer_cxl_bytes() {
 fn f14_tables_hold_the_split_rows_in_fewer_bytes() {
 	let plain = Map::with_config(8, SplitConfig::ORIGINAL);
 	let f14 = Map::with_config(8, SplitConfig { f14: true, ..SplitConfig::ORIGINAL });
+	let tagged = Map::with_config(8, SplitConfig { f14: true, f14_dram_tags: true, ..SplitConfig::ORIGINAL });
 
-	for map in [&plain, &f14] {
+	for map in [&plain, &f14, &tagged] {
 		for i in 0..60_000 {
 			let tier = if i % 3 == 0 { Tier::Fast } else { Tier::Slow };
 			assert!(map.insert(key(i), object(key(i), tier)).is_none());
@@ -1471,7 +1472,78 @@ fn f14_tables_hold_the_split_rows_in_fewer_bytes() {
 	);
 	assert!(f14.table_bytes().0 < plain.table_bytes().0 && f14.table_bytes().1 < plain.table_bytes().1);
 
+	// The header copy: DRAM only, 32 bytes a slow chunk.
+	let tags = tagged.split_stats();
+	assert!(tags.f14_dram_tags && tags.f14_tag_copy_bytes > 0);
+	assert_eq!(tagged.table_bytes().1, f14.table_bytes().1);
+	assert_eq!(tagged.table_bytes().0, f14.table_bytes().0 + tags.f14_tag_copy_bytes);
+	println!("F14_TAG_COPY bytes={} slow_chunks={}", tags.f14_tag_copy_bytes, tags.f14_slow_chunks);
+
+	// The split map's own tables count their resizes.
+	let hb = plain.split_stats();
+	assert!(hb.hb_fast_grows > 0 && hb.hb_slow_grows > 0);
+
 	let cleared = f14.clear_counted(|_| 1);
 	assert_eq!(cleared.objects, 50_000);
 	assert!(f14.is_empty());
+}
+
+/// `SPLIT_BUCKET_SLOTS`: one two-choice bucket table of 8-byte slots per
+/// shard, either shape. Entries follow their objects between heads and tails,
+/// the audit and the accounting hold, and the tables take less memory than
+/// the 16-byte-slot two-choice buckets.
+#[test]
+fn eight_byte_buckets_hold_the_rows_in_fewer_bytes() {
+	let wide = Map::with_config(8, SplitConfig { two_choice: true, bucket_chunks: true, ..SplitConfig::BUCKETS });
+	let six = Map::with_config(8, SplitConfig { bucket_slots: Some(6), ..SplitConfig::ORIGINAL });
+	let five = Map::with_config(8, SplitConfig { bucket_slots: Some(5), ..SplitConfig::ORIGINAL });
+
+	for map in [&wide, &six, &five] {
+		for i in 0..60_000 {
+			let tier = if i % 3 == 0 { Tier::Fast } else { Tier::Slow };
+			assert!(map.insert(key(i), object(key(i), tier)).is_none());
+		}
+
+		for i in 0..6_000 {
+			let tier = if i % 3 == 0 { Tier::Slow } else { Tier::Fast };
+			assert!(map.insert(key(i), object(key(i), tier)).is_some());
+		}
+
+		for i in 50_000..60_000 {
+			assert!(map.take_evict(&key(i)).is_some());
+		}
+
+		let audit = assert_placed(map);
+		assert_eq!((audit.fast_rows + audit.slow_rows) as usize, 50_000);
+		assert_eq!(map.table_bytes(), map.table_bytes_by_layout());
+		assert!(map.first_key().is_some_and(|k| map.contains_key(&k)));
+
+		let mut seen = 0;
+		map.for_each_value(|_, _, _| seen += 1);
+		assert_eq!(seen, 50_000);
+
+		for i in 0..50_000 {
+			assert!(map.get_ref(&key(i)).is_some_and(|object| *object.key() == key(i)), "key {i}");
+		}
+
+		for i in 50_000..60_000 {
+			assert!(map.get_ref(&key(i)).is_none());
+		}
+	}
+
+	for map in [&six, &five] {
+		let stats = map.split_stats();
+		assert!(stats.b8_slots > 0 && stats.b8_buckets > 0 && stats.b8_chunks > 0 && stats.b8_check_failed == 0);
+		assert!(stats.b8_fast_in_tail * 100 <= stats.fast_rows + 100, "{} fast entries in tails", stats.b8_fast_in_tail);
+		println!(
+			"B8_TABLES slots={} dram={} cxl={} buckets={} chunks={} false_head={} false_tail={} tail_reads={} fast_in_tail={} wide_dram={} wide_cxl={}",
+			stats.b8_slots, map.table_bytes().0, map.table_bytes().1, stats.b8_buckets, stats.b8_chunks, stats.b8_false_head, stats.b8_false_tail,
+			stats.b8_tail_reads, stats.b8_fast_in_tail, wide.table_bytes().0, wide.table_bytes().1,
+		);
+		assert!(map.table_bytes().0 < wide.table_bytes().0 && map.table_bytes().1 < wide.table_bytes().1);
+
+		let cleared = map.clear_counted(|_| 1);
+		assert_eq!(cleared.objects, 50_000);
+		assert!(map.is_empty());
+	}
 }

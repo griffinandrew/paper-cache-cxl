@@ -67,7 +67,8 @@ fn the_table_matches_a_map() {
 	for seed in 1..=6u64 {
 		let live = Arc::new(AtomicI64::new(0));
 		let mut rng = Rng(seed);
-		let mut table = Table::new_in(Global);
+		// Even seeds keep a copy of the headers (rechecked by `check`).
+		let mut table = if seed % 2 == 0 { Table::new_in(Global).with_mirror(Global) } else { Table::new_in(Global) };
 		let mut model: HashMap<u64, u64> = HashMap::new();
 		let keyspace = [500usize, 5_000, 40_000][seed as usize % 3];
 		let keys: Vec<u64> = (0..keyspace).map(|_| rng.next()).collect();
