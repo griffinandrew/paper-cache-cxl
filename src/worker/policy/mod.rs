@@ -3525,6 +3525,11 @@ pub struct PolicyWorker<K, V> {
 	#[cfg(feature = "hybrid_cache_common")]
 	fixed_stats: crate::worker_fixed::Stats,
 
+	/// rtp phase 2: the stack-driven row movers (`crate::row_mover`), when the map runs `SPLIT_ROW_POLICY=stack` in
+	/// the worker-fixed mode; `None` otherwise.
+	#[cfg(feature = "hybrid_cache_common")]
+	row_mover: Option<crate::row_mover::RowMover>,
+
 	/// Test builds flush the migration consumers after every batch, so a test
 	/// sees a migration land when the call that queued it returns. A test
 	/// that parks a consumer and keeps driving the worker turns this off.
@@ -3774,6 +3779,12 @@ where
 						#[cfg(feature = "hybrid_cache_common")]
 						if self.fixed {
 							eprintln!("{}", self.fixed_stats.line(self.policy_stack.len(), self.status.live_num_objects()));
+						}
+
+						// rtp phase 2: the row movers drained, and how far behind they got.
+						#[cfg(feature = "hybrid_cache_common")]
+						if let Some(mover) = self.row_mover.take() {
+							eprintln!("{}", mover.finish());
 						}
 
 						#[cfg(feature = "hybrid_cache_common")]
@@ -4033,6 +4044,9 @@ where
 			fixed_stats: Default::default(),
 
 			#[cfg(feature = "hybrid_cache_common")]
+			row_mover: None,
+
+			#[cfg(feature = "hybrid_cache_common")]
 			migration_queue: None,
 
 			#[cfg(feature = "hybrid_cache_common")]
@@ -4134,6 +4148,9 @@ where
 			),
 		};
 
+		// rtp phase 2: the stack-driven rows' movers (`crate::row_mover`), in the mode only.
+		let row_mover = if fixed { Self::row_mover_for(&objects, policy) } else { None };
+
 		// The status's snapshot: the one the client's size check reads.
 		let eviction_watermarks = status.eviction_watermarks();
 
@@ -4154,6 +4171,8 @@ where
 			fixed,
 
 			fixed_stats: Default::default(),
+
+			row_mover,
 
 			#[cfg(feature = "hybrid_cache_common")]
 			migration_queue,
@@ -4199,7 +4218,13 @@ where
 
 		// wf: the stack's fast budget unlimited from the start (`handle_resize_fast_tier` keeps it so), and the line.
 		if fixed {
-			worker.policy_stack.resize_fast_tier(crate::worker_fixed::UNLIMITED);
+			let budget = worker.fixed_fast_budget();
+			worker.policy_stack.resize_fast_tier(budget);
+
+			// rtp phase 2: the stack's budget is rows alone: no metadata reservation out of it.
+			if worker.row_mover.is_some() {
+				worker.policy_stack.set_dram_metadata(Some(0));
+			}
 
 			let max_size = worker.status.max_size();
 			let (trigger, drain) = worker.eviction_watermarks.bytes(max_size);
@@ -4209,6 +4234,18 @@ where
 				&format!("{:?} trigger={trigger} drain_to={drain} max_size={max_size}", worker.eviction_watermarks),
 				worker.status.read_rings().is_some(),
 			);
+
+			if let Some(mover) = &worker.row_mover {
+				eprintln!(
+					"ROWSTACK on: policy={policy} rows={} row_unit={} stack_fast_capacity={budget} drain_target={} movers={} queue={} sample_every={} (the stack's fast part is the rows kept in DRAM, objects static; its moves go to the row movers)",
+					mover.rows(),
+					crate::row_mover::ROW_UNIT,
+					policy_stack::drain_target::ratio(),
+					mover.movers(),
+					crate::row_mover::QUEUE,
+					crate::row_mover::SAMPLE_EVERY,
+				);
+			}
 		}
 		worker.publish_metadata(true);
 		worker.publish_gate();
@@ -4221,6 +4258,17 @@ where
 
 	/// `served` is the tier a hit's value was served from, `None` on a miss.
 	fn handle_get(&mut self, key: HashedKey, served: Option<Tier>) {
+		// rtp phase 2: one GET hit in `SAMPLE_EVERY`: where the stack wants its row (before it hears this hit)
+		// against the table the row is in.
+		#[cfg(feature = "hybrid_cache_common")]
+		if served.is_some() {
+			if let Some(mover) = &self.row_mover {
+				if mover.sample_due() {
+					mover.sample(key, self.policy_stack.placement_of(key));
+				}
+			}
+		}
+
 		self.policy_stack.record_access(key, served.is_some());
 
 		// An LFU slow hit settles, and a settle can latch.
@@ -4375,7 +4423,23 @@ where
 			false => placement,
 		};
 
+		// rtp phase 2: stack-driven rows (`crate::row_mover`): every key costs the stack one row, whatever its size.
+		#[cfg(feature = "hybrid_cache_common")]
+		let (size, dram_resident) = if self.row_mover.is_some() { (crate::row_mover::ROW_UNIT, 0) } else { (size, dram_resident) };
+
+		// rtp phase 2: LFU's shut admission latch files a new key slow and pushes nothing (the client is meant to
+		// have built it slow, the reconcile fixing the rest); the map filed its row in DRAM, so its move is queued here.
+		#[cfg(feature = "hybrid_cache_common")]
+		let latched = self.row_mover.is_some() && fresh && self.policy_stack.admission_latched();
+
 		let applied = self.policy_stack.insert_placed(key, size, dram_resident, event, placement);
+
+		#[cfg(feature = "hybrid_cache_common")]
+		if latched && self.policy_stack.placement_of(key) == Some(Tier::Slow) {
+			if let Some(mover) = &self.row_mover {
+				mover.submit_unpushed(key, Tier::Slow);
+			}
+		}
 
 		#[cfg(feature = "hybrid_cache_common")]
 		if applied == Placement::Structural && placement != Placement::Structural {
@@ -4485,11 +4549,49 @@ where
 	/// design's stack; a no-op for every non-hybrid one. May itself trigger
 	/// demotions, drained by `apply_tier_migrations` on the next pass through
 	/// the event loop.
+	/// wf: the stack's fast budget in the worker-fixed mode: unlimited; or (rtp phase 2, stack-driven rows) the
+	/// budget's rows at `ROW_UNIT` each, over the drain target, so the settle holds the fast part at those rows.
+	#[cfg(feature = "hybrid_cache_common")]
+	fn fixed_fast_budget(&self) -> CacheSize {
+		match &self.row_mover {
+			Some(mover) => ((mover.rows() * crate::row_mover::ROW_UNIT as u64) as f64 / policy_stack::drain_target::ratio()).ceil() as CacheSize,
+			None => crate::worker_fixed::UNLIMITED,
+		}
+	}
+
+	/// rtp phase 2: the row movers, when the map runs the stack-driven row policy and `policy` is a stack this can
+	/// use (LRU, LFU); else `None` (a `ROWSTACK refused` line when the map asked for them).
+	#[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
+	fn row_mover_for(objects: &ObjectMapRef<K, V>, policy: PaperPolicy) -> Option<crate::row_mover::RowMover> {
+		let rows = objects.row_stack_rows()?;
+
+		if !matches!(policy, PaperPolicy::LruCompactHybrid | PaperPolicy::LfuCompactHybrid | PaperPolicy::LfuGlobalCompactHybrid) {
+			eprintln!("ROWSTACK refused: policy={policy}: the stack-driven rows need lru-compact-hybrid or lfu(-global)-compact-hybrid; every row stays in DRAM");
+			return None;
+		}
+
+		let (apply, probe) = (objects.clone(), objects.clone());
+
+		Some(crate::row_mover::RowMover::spawn(
+			rows,
+			crate::row_mover::movers(),
+			std::sync::Arc::new(move |key: HashedKey, tier: Tier| apply.move_row(key, tier)),
+			std::sync::Arc::new(move |key: HashedKey| probe.table_of(&key)),
+		))
+	}
+
+	/// rtp phase 2: no row movers without the per-tier map.
+	#[cfg(all(feature = "hybrid_cache_common", not(feature = "tiered_object_map")))]
+	fn row_mover_for(objects: &ObjectMapRef<K, V>, policy: PaperPolicy) -> Option<crate::row_mover::RowMover> {
+		let _ = (objects, policy);
+		None
+	}
+
 	fn handle_resize_fast_tier(&mut self, size: CacheSize) {
 		// wf: fixed placement + worker eviction (`crate::worker_fixed`): the stack's fast budget is unlimited, so it
 		// books every key fast, never settles and queues no move; its order is all it is used for.
 		#[cfg(feature = "hybrid_cache_common")]
-		let size = if self.fixed { crate::worker_fixed::UNLIMITED } else { size };
+		let size = if self.fixed { self.fixed_fast_budget() } else { size };
 
 		self.policy_stack.resize_fast_tier(size);
 
@@ -4587,7 +4689,13 @@ where
 		// budget is unlimited) and what the events observed -- the reconcile's and the heal's input -- are dropped
 		// unread: no placement probe, no corrective, no retry of declined promotions.
 		if self.fixed {
-			self.fixed_stats.dropped(self.policy_stack.drain_tagged_migrations().len() as u64);
+			let drained = self.policy_stack.drain_tagged_migrations();
+
+			// rtp phase 2: stack-driven rows: the stack's moves are the rows' (`crate::row_mover`).
+			match &self.row_mover {
+				Some(mover) => drained.iter().for_each(|m| mover.submit(m.0, m.1)),
+				None => self.fixed_stats.dropped(drained.len() as u64),
+			}
 			self.observed.clear();
 
 			let _ = self.policy_stack.drain_demotions();
@@ -4801,7 +4909,11 @@ where
 
 		// wf: fixed placement + worker eviction (`crate::worker_fixed`): nothing moves, whoever asks.
 		if self.fixed {
-			self.fixed_stats.dropped(migrations.len() as u64);
+			// rtp phase 2: stack-driven rows: the moves are the rows' (`crate::row_mover`).
+			match &self.row_mover {
+				Some(mover) => migrations.iter().for_each(|m| mover.submit(m.key(), m.tier())),
+				None => self.fixed_stats.dropped(migrations.len() as u64),
+			}
 
 			return;
 		}
@@ -5145,13 +5257,15 @@ where
 		let status = &self.status;
 		let pass = &mut self.gate_pass;
 
+		// rtp phase 2: stack-driven rows keep the stack's reservation at 0 (`fixed_fast_budget`).
+		let row_stack = self.row_mover.is_some();
 		let stack = &mut self.policy_stack;
 
 		let fast_before = (stack.fast_bytes_used(), stack.fast_object_count());
 		let l_pub = status.live_num_objects();
 
 		if pass.model != Some(model) {
-			if model == MetadataModel::PerObject && pass.pushed.take().is_some() {
+			if model == MetadataModel::PerObject && !row_stack && pass.pushed.take().is_some() {
 				stack.set_dram_metadata(None);
 			}
 
@@ -5168,7 +5282,7 @@ where
 		#[cfg(test)]
 		let m_model = gate::test_hooks::m_override().unwrap_or(m_model) + gate::test_hooks::m_offset();
 
-		if model == MetadataModel::Measured && pass.pushed != Some(m_model) {
+		if model == MetadataModel::Measured && !row_stack && pass.pushed != Some(m_model) {
 			stack.set_dram_metadata(Some(m_model));
 			pass.pushed = Some(m_model);
 		}

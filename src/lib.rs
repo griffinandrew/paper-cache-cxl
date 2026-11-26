@@ -218,6 +218,10 @@ pub mod sampled;
 #[cfg(feature = "hybrid_cache_common")]
 pub mod worker_fixed;
 
+// SCRATCH (bp-promoload, rtp phase 2): stack-driven row movers (off unless SPLIT_ROW_POLICY=stack).
+#[allow(dead_code)]
+pub(crate) mod row_mover;
+
 // SCRATCH (bp-promoload, mr): sampled tiering's room off the set path.
 #[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
 pub(crate) mod sampled_room;

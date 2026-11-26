@@ -126,6 +126,10 @@ pub mod buckets;
 pub mod f14;
 pub mod buckets8;
 
+// rtp: row tiering policies (`SPLIT_ROW_POLICY`).
+pub mod row_policy;
+pub use row_policy::RowPolicyKind;
+
 use buckets::{BucketTable, Placed};
 
 /// How the cache hashes an object's key (`SplitConfig::f14`): the F14
@@ -549,6 +553,8 @@ enum RowHome {
 	Dram,
 	/// Every row in the slow table (CXL).
 	Cxl,
+	/// rtp: by the shard's row policy (`row_policy`), whatever the value's tier.
+	Policy,
 }
 
 impl SplitConfig {
@@ -1009,6 +1015,22 @@ struct ShardCounters {
 	copy_evictions: AtomicU64,
 	copy_invalidations: AtomicU64,
 	copy_fill_skips: AtomicU64,
+	/// rtp: the row policy's moves (`row_policy`): rows to DRAM and to CXL; CXL reads the policy declined (LFU);
+	/// promotions skipped because the write lock was taken, or whose row had moved by then; ghost hits (S3-FIFO);
+	/// DRAM-table rebuilds and their write-lock time; queue entries skipped as stale and queue compactions
+	/// (S3-FIFO); sketch halvings (LFU); evictions that found no live queue entry (S3-FIFO).
+	row_promotions: AtomicU64,
+	row_demotions: AtomicU64,
+	admit_declines: AtomicU64,
+	promote_skips: AtomicU64,
+	promote_raced: AtomicU64,
+	ghost_hits: AtomicU64,
+	row_rebuilds: AtomicU64,
+	row_rebuild_ns: AtomicU64,
+	stale_skips: AtomicU64,
+	s3_compactions: AtomicU64,
+	lfu_halvings: AtomicU64,
+	rp_fallbacks: AtomicU64,
 }
 
 #[inline]
@@ -1078,6 +1100,8 @@ pub struct Shard<K, V> {
 	copy_bits: u32,
 	/// cpc: random eviction's generator, advanced under the write lock.
 	copy_rng: u64,
+	/// rtp: the row policy (`row_policy`; `None`: off).
+	rp: Option<Box<row_policy::RowPolicy>>,
 }
 
 /// The most buckets one sweep visits beyond four per row it must spill.
@@ -1225,6 +1249,7 @@ impl<K, V> Shard<K, V> {
 			dram,
 			counters: ShardCounters::default(),
 			home,
+			rp: None,
 		}
 	}
 
@@ -1365,6 +1390,11 @@ impl<K, V> Shard<K, V> {
 				return Some((Found::Warm, row));
 			}
 
+			// rtp: a row policy's DRAM hit: its access bit, or LFU's count.
+			if count && self.rp.is_some() {
+				self.rp_hit(index, key);
+			}
+
 			return Some((Found::Fast, row));
 		}
 
@@ -1387,6 +1417,11 @@ impl<K, V> Shard<K, V> {
 			Some(row) => {
 				if count {
 					bump(&self.counters.cold_hits);
+
+					// rtp: LFU counts a CXL hit too.
+					if self.rp.is_some() {
+						self.rp_cold(key);
+					}
 				}
 
 				Some((Found::Cold, row))
@@ -1567,6 +1602,11 @@ impl<K, V> Shard<K, V> {
 
 		match tier {
 			Tier::Fast => {
+				// rtp: an inline row policy's DRAM table: its bits with the row, and never shrunk.
+				if self.rp.as_deref().is_some_and(|rp| rp.kind.inline()) {
+					return self.rp_remove_fast(key);
+				}
+
 				let row = self.fast.find_entry(key, eq(key)).ok().map(|entry| entry.remove().0);
 				shrink_timed(&mut self.fast, &mut self.hb_fast);
 				row
@@ -1609,6 +1649,7 @@ impl<K, V> Shard<K, V> {
 				hb_insert(&mut self.fast, &mut self.hb_fast, row);
 				return;
 			},
+			RowHome::Policy => return self.rp_place(row),
 			RowHome::Object => {},
 		}
 
@@ -1927,7 +1968,7 @@ impl<K, V> Shard<K, V> {
 
 				self.fast.shrink_to(0, rehash);
 			},
-			RowHome::Object => unreachable!("whole-shard moves only"),
+			RowHome::Object | RowHome::Policy => unreachable!("whole-shard moves only"),
 		}
 
 		self.home = home;
@@ -2009,6 +2050,9 @@ pub struct TieredObjectMap<K, V> {
 	/// cpc: copy lines a shard (0: no copy cache), and their log2.
 	copy_lines: usize,
 	copy_bits: u32,
+	/// rtp: the row policy (`row_policy`; `None`: off) and its budget's rows, all shards together.
+	rp_kind: Option<RowPolicyKind>,
+	rp_rows: u64,
 }
 
 /// What [`TieredObjectMap::audit`] found: rows per table, and the rows filed
@@ -2210,6 +2254,26 @@ pub struct SplitStats {
 	pub bk_check_failed: u64,
 	pub bk_head_bytes: u64,
 	pub bk_tail_bytes: u64,
+	/// rtp: the row policy (`row_policy`): 0 off, 1 lru, 2 lfu, 3 s3fifo, 4 stack; the shards' DRAM-row caps
+	/// summed; DRAM rows now; the moves and their counters (see `ShardCounters`); the policy's own DRAM (sketch,
+	/// queues, main bits, ghost; the access bits are `touched_bytes`); ghost entries now.
+	pub row_policy: u64,
+	pub row_cap: u64,
+	pub dram_rows: u64,
+	pub row_promotions: u64,
+	pub row_demotions: u64,
+	pub admit_declines: u64,
+	pub promote_skips: u64,
+	pub promote_raced: u64,
+	pub ghost_hits: u64,
+	pub row_rebuilds: u64,
+	pub row_rebuild_ns: u64,
+	pub stale_skips: u64,
+	pub s3_compactions: u64,
+	pub lfu_halvings: u64,
+	pub rp_fallbacks: u64,
+	pub row_policy_bytes: u64,
+	pub ghost_len: u64,
 }
 
 impl SplitStats {
@@ -2222,6 +2286,7 @@ impl SplitStats {
 			&mut self.b8_resize_ns_total, &mut self.b8_resize_ns_max,
 			&mut self.hb_fast_in_place_ns, &mut self.hb_fast_in_place_max, &mut self.hb_fast_grow_ns, &mut self.hb_fast_grow_max, &mut self.hb_fast_shrink_ns, &mut self.hb_fast_shrink_max,
 			&mut self.hb_slow_in_place_ns, &mut self.hb_slow_in_place_max, &mut self.hb_slow_grow_ns, &mut self.hb_slow_grow_max, &mut self.hb_slow_shrink_ns, &mut self.hb_slow_shrink_max,
+			&mut self.row_rebuild_ns,
 		] {
 			*ns = 0;
 		}
@@ -2252,7 +2317,8 @@ impl<K, V> TieredObjectMap<K, V> {
 	/// `amount` shards: a power of two, at least 2. The placement rules from
 	/// the environment ([`SplitConfig::from_env`]).
 	pub fn with_shard_amount(amount: usize) -> Self {
-		Self::with_config(amount, SplitConfig::from_env())
+		// rtp: the row policy from the environment (`SPLIT_ROW_POLICY`) is the env-built map's only.
+		Self::with_parts(amount, SplitConfig::from_env(), copy_cache_env_bytes(), row_policy::row_policy_env(), true)
 	}
 
 	/// `amount` shards (a power of two, at least 2) under `config`.
@@ -2263,8 +2329,15 @@ impl<K, V> TieredObjectMap<K, V> {
 	/// cpc: [`Self::with_config`] with a DRAM copy cache of `copy_bytes` in all (0: none; refused unless
 	/// `config.all_cxl` on hashbrown tables).
 	pub fn with_config_copy(amount: usize, config: SplitConfig, copy_bytes: u64) -> Self {
+		Self::with_parts(amount, config, copy_bytes, None, false)
+	}
+
+	/// rtp: the constructor. `rp_asked`: a row policy and its budget's rows (`row_policy`, refused unless the
+	/// config allows one); `env`: asked by the environment.
+	fn with_parts(amount: usize, config: SplitConfig, copy_bytes: u64, rp_asked: Option<(RowPolicyKind, u64)>, env: bool) -> Self {
 		assert!(amount >= 2 && amount.is_power_of_two(), "shard amount must be a power of two >= 2");
 		let copy_lines = copy_lines_for::<K, V>(&config, amount, copy_bytes);
+		let rp = row_policy::row_policy_for(&config, copy_lines, amount, rp_asked, env);
 
 		let fast_bytes = Arc::new(AtomicI64::new(0));
 		let slow_bytes = Arc::new(AtomicI64::new(0));
@@ -2275,7 +2348,12 @@ impl<K, V> TieredObjectMap<K, V> {
 				let home = config.home(index, amount);
 				let hints = [Arc::new(TableHint::default()), Arc::new(TableHint::default())];
 				let dram_only = config.buckets && config.bucket_dram_pct.is_some_and(|pct| index < dram_shard_count(pct, amount));
-				let shard = Shard::new(&fast_bytes, &slow_bytes, config, home, &hints, &ctrl, dram_only, copy_lines, index as u64);
+				let mut shard = Shard::new(&fast_bytes, &slow_bytes, config, home, &hints, &ctrl, dram_only, copy_lines, index as u64);
+
+				if let Some((kind, _, cap)) = rp {
+					shard.rp_install(kind, cap);
+				}
+
 				let copy_base = if copy_lines == 0 { 0 } else { shard.copy.as_ptr() as usize };
 
 				Padded(Slot { heat: AtomicU64::new(0), lock: RwLock::new(shard), hints, copy_base })
@@ -2307,11 +2385,17 @@ impl<K, V> TieredObjectMap<K, V> {
 			warm_budget: AtomicU64::new(config.warm_rows),
 			copy_lines,
 			copy_bits: copy_lines.max(1).trailing_zeros(),
+			rp_kind: rp.map(|(kind, _, _)| kind),
+			rp_rows: rp.map_or(0, |(_, rows, _)| rows),
 		};
 
 		#[cfg(test)]
 		if (config.f14 || config.bucket_slots.is_some()) && core::any::type_name::<K>() == "u64" {
 			map.set_rehash(Arc::new(KeyIsHash));
+		}
+
+		if let Some((kind, rows, cap)) = rp {
+			row_policy::announce(&map, kind, rows, cap);
 		}
 
 		map
@@ -2963,6 +3047,9 @@ impl<K, V> TieredObjectMap<K, V> {
 		// cpc: the DRAM copy cache first; a copy is always its row's current object (`Shard::copy_find`).
 		let copy_on = self.copy_lines != 0;
 		let mut copied = false;
+		// rtp: a row policy: whether a CXL row is to be promoted, decided under the read lock.
+		let rp_on = self.rp_kind.is_some();
+		let mut want: Option<row_policy::Want> = None;
 
 		let found = RwLockReadGuard::try_map(lock.read(), |shard| {
 			#[cfg(feature = "get_stages")]
@@ -2982,10 +3069,37 @@ impl<K, V> TieredObjectMap<K, V> {
 
 			shard.lookup(key, true).map(|(found, row)| {
 				cold = found == Found::Cold;
+
+				if cold && rp_on {
+					want = shard.rp_wants(key);
+				}
+
 				&row.1
 			})
 		})
 		.ok()?;
+
+		// rtp: a row policy (`row_policy`): a CXL row it promotes moves to DRAM now, under the write lock if that is
+		// free at once (else `promote_skips`: it stays), then the read again under the downgraded lock.
+		if rp_on {
+			let Some(want) = want else { return Some(found) };
+
+			drop(found);
+
+			let guard = match lock.try_write() {
+				Some(mut shard) => {
+					shard.rp_promote(key, want);
+					RwLockWriteGuard::downgrade(shard)
+				},
+				None => {
+					let shard = lock.read();
+					bump(&shard.counters.promote_skips);
+					shard
+				},
+			};
+
+			return RwLockReadGuard::try_map(guard, |shard| shard.find(key).map(|(_, object)| object)).ok();
+		}
 
 		if copy_on {
 			if copied || !cold {
@@ -3069,6 +3183,11 @@ impl<K, V> TieredObjectMap<K, V> {
 		// cfi: a fresh key has no copy; only a replaced row's copy is cleared (below, same write lock).
 		if copy_forget_all_env() {
 			shard.copy_forget(key);
+		}
+
+		// rtp: a set counts for the row policy (LFU's sketch; a DRAM row's access bit).
+		if shard.rp.is_some() {
+			shard.rp_note_set(key);
 		}
 
 		if let Some(pair) = shard.b8.as_mut() {
@@ -3349,6 +3468,8 @@ impl<K, V> TieredObjectMap<K, V> {
 				// Every row belongs in the shard's one table, whatever its value's tier.
 				RowHome::Cxl => audit.misplaced_in_fast += shard.fast.len() as u64,
 				RowHome::Dram => audit.misplaced_in_slow += shard.slow.len() as u64,
+				// rtp: a row policy files any row in either table.
+				RowHome::Policy => {},
 				RowHome::Object => {
 					audit.misplaced_in_fast += slow_in_fast.abs_diff(shard.warm);
 					audit.misplaced_in_slow += shard.slow.iter().filter(|row| row.1.value().tier() != Tier::Slow).count() as u64;
@@ -3558,6 +3679,28 @@ impl<K, V> TieredObjectMap<K, V> {
 			stats.tag_bytes += shard.tags.as_ref().map_or(0, TagFilter::bytes);
 
 			stats.touched_bytes += vec_bytes(&shard.touched);
+
+			// rtp: the row policy.
+			if let Some(rp) = shard.rp.as_deref() {
+				stats.row_policy = rp.kind.code();
+				stats.row_cap += rp.cap as u64;
+				stats.dram_rows += shard.fast.len() as u64;
+				stats.row_policy_bytes += shard.rp_bytes();
+				stats.ghost_len += rp.ghost_len() as u64;
+			}
+
+			stats.row_promotions += get(&counters.row_promotions);
+			stats.row_demotions += get(&counters.row_demotions);
+			stats.admit_declines += get(&counters.admit_declines);
+			stats.promote_skips += get(&counters.promote_skips);
+			stats.promote_raced += get(&counters.promote_raced);
+			stats.ghost_hits += get(&counters.ghost_hits);
+			stats.row_rebuilds += get(&counters.row_rebuilds);
+			stats.row_rebuild_ns += get(&counters.row_rebuild_ns);
+			stats.stale_skips += get(&counters.stale_skips);
+			stats.s3_compactions += get(&counters.s3_compactions);
+			stats.lfu_halvings += get(&counters.lfu_halvings);
+			stats.rp_fallbacks += get(&counters.rp_fallbacks);
 		}
 
 		if self.config.heat_ms.is_some() {
@@ -3649,6 +3792,7 @@ impl<K, V> TieredObjectMap<K, V> {
 			// Like the tables, the tags and bits keep their allocations.
 			shard.warm = 0;
 			shard.hand = 0;
+			shard.rp_clear();
 			shard.touched.iter().for_each(|word| word.store(0, Ordering::Relaxed));
 
 			if let Some(tags) = shard.tags.as_mut() {
@@ -3722,7 +3866,7 @@ impl<K, V> TieredObjectMap<K, V> {
 			let shard = shard.0.lock.read();
 			// The fast side's counter also carries the shard's tags and access
 			// bits (DRAM metadata like the fast table).
-			let own = shard.tags.as_ref().map_or(0, TagFilter::bytes) + vec_bytes(&shard.touched) + vec_bytes(&shard.copy);
+			let own = shard.tags.as_ref().map_or(0, TagFilter::bytes) + vec_bytes(&shard.touched) + vec_bytes(&shard.copy) + shard.rp_bytes();
 
 			// A slow table split by `SplitConfig::ctrl_dram` ([`SlowAlloc`]): its
 			// control pages are DRAM, its row pages the slow node's.
