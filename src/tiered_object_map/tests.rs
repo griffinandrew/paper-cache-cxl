@@ -1619,3 +1619,45 @@ fn sample_each_hands_over_the_rows_and_peek_reads_tier_and_stamp() {
 	assert_eq!(Map::with_shard_amount(4).sample_each(Tier::Fast, 8, 1, |_, _| any = true), 0);
 	assert!(!any);
 }
+
+/// fx: the F14 tables (with and without the DRAM header copy) are sampled as the hashbrown ones: the best-ranked row
+/// of the tier asked for among the shard's rows it read (all of them when `n` is past the shard's count), and
+/// `sample_each` hands over rows whose keys, hashed again, find them.
+#[test]
+fn f14_tables_are_sampled_like_the_hashbrown_ones() {
+	let now = 5_000u32;
+
+	for config in [SplitConfig { f14: true, ..SplitConfig::ORIGINAL }, SplitConfig { f14: true, f14_dram_tags: true, ..SplitConfig::ORIGINAL }] {
+		let map = Map::with_config(4, config);
+		let rows: Vec<(HashedKey, Tier, u32)> = (0..256u64)
+			.map(|i| (key(i), if i % 3 == 0 { Tier::Slow } else { Tier::Fast }, 100 + ((i * 7919) % 1000) as u32))
+			.collect();
+
+		for &(k, tier, stamp) in &rows {
+			let o = object(k, tier);
+
+			o.value().set_stamp(stamp);
+			assert!(map.insert(k, o).is_none());
+		}
+
+		for (tier, seed) in [(Tier::Fast, 1u64), (Tier::Slow, 2), (Tier::Fast, 0xdead_beef), (Tier::Slow, 0x1234_5678_9abc)] {
+			let (k, age, read) = map.sample_oldest(tier, usize::MAX >> 1, seed, now).expect("every shard has rows of each tier");
+			let shard = map.shard_index(k);
+			let in_shard: Vec<_> = rows.iter().filter(|r| r.1 == tier && map.shard_index(r.0) == shard).collect();
+
+			assert_eq!(rows.iter().find(|r| r.0 == k).map(|r| r.1), Some(tier));
+			assert_eq!(age, in_shard.iter().map(|r| now - r.2).max().unwrap());
+			assert_eq!(read, in_shard.len(), "n past the shard's rows reads them all");
+
+			let mut seen = Vec::new();
+
+			assert_eq!(map.sample_each(tier, 5, seed, |k, s| seen.push((k, s))), 5);
+
+			for &(k, s) in &seen {
+				assert_eq!(map.sampled_peek(k), Some((tier, s)));
+			}
+
+			assert_eq!(crate::sampled::oldest(now, &seen), map.sample_oldest(tier, 5, seed, now).map(|(k, a, _)| (k, a)));
+		}
+	}
+}

@@ -2265,7 +2265,7 @@ impl<K, V> TieredObjectMap<K, V> {
 	pub fn sample_oldest(&self, tier: Tier, n: usize, rand: u64, now: u32) -> Option<(HashedKey, u32, usize)> {
 		let c = &self.config;
 
-		if c.whole_shards() || c.buckets || c.f14 || c.all_cxl || c.bucket_slots.is_some() {
+		if c.whole_shards() || c.buckets || c.all_cxl || c.bucket_slots.is_some() {
 			static SAID: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
 			SAID.get_or_init(|| eprintln!("SAMPLED WARNING: sample_oldest needs the split map's hashbrown tables"));
@@ -2277,9 +2277,13 @@ impl<K, V> TieredObjectMap<K, V> {
 		for attempt in 0..4u32 {
 			let r = rand.rotate_left(attempt * 16) ^ u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15);
 			let shard = self.shards[(r as usize) & (self.shards.len() - 1)].0.lock.read();
-			let (best, got) = match tier {
-				Tier::Fast => Self::sample_table(&shard.fast, tier, n, r >> 32, now),
-				Tier::Slow => Self::sample_table(&shard.slow, tier, n, r >> 32, now),
+			let (best, got) = if let Some(pair) = shard.f14.as_ref() {
+				Self::sample_f14(pair, tier, n, r >> 32, now)
+			} else {
+				match tier {
+					Tier::Fast => Self::sample_table(&shard.fast, tier, n, r >> 32, now),
+					Tier::Slow => Self::sample_table(&shard.slow, tier, n, r >> 32, now),
+				}
 			};
 
 			read += got;
@@ -2342,7 +2346,7 @@ impl<K, V> TieredObjectMap<K, V> {
 	pub fn sample_each(&self, tier: Tier, n: usize, rand: u64, mut f: impl FnMut(HashedKey, u32)) -> usize {
 		let c = &self.config;
 
-		if c.whole_shards() || c.buckets || c.f14 || c.all_cxl || c.bucket_slots.is_some() {
+		if c.whole_shards() || c.buckets || c.all_cxl || c.bucket_slots.is_some() {
 			static SAID: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
 			SAID.get_or_init(|| eprintln!("SAMPLED WARNING: sample_each needs the split map's hashbrown tables"));
@@ -2352,9 +2356,13 @@ impl<K, V> TieredObjectMap<K, V> {
 		for attempt in 0..4u32 {
 			let r = rand.rotate_left(attempt * 16) ^ u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15);
 			let shard = self.shards[(r as usize) & (self.shards.len() - 1)].0.lock.read();
-			let got = match tier {
-				Tier::Fast => Self::sample_rows(&shard.fast, tier, n, r >> 32, &mut f),
-				Tier::Slow => Self::sample_rows(&shard.slow, tier, n, r >> 32, &mut f),
+			let got = if let Some(pair) = shard.f14.as_ref() {
+				Self::sample_f14_rows(pair, tier, n, r >> 32, &mut f)
+			} else {
+				match tier {
+					Tier::Fast => Self::sample_rows(&shard.fast, tier, n, r >> 32, &mut f),
+					Tier::Slow => Self::sample_rows(&shard.slow, tier, n, r >> 32, &mut f),
+				}
 			};
 
 			if got > 0 {
@@ -2397,6 +2405,59 @@ impl<K, V> TieredObjectMap<K, V> {
 			got += 1;
 			f(row.0, value.stamp());
 		}
+
+		got
+	}
+
+	/// SCRATCH (bp-promoload, fx): `sample_table` for a shard's F14 tables: up to `n` entries of `tier`'s table
+	/// from chunk `start % chunks` on (at most `max(n, 4)` chunks; occupancy from the DRAM header copy when
+	/// mirrored), the best-ranked of them, its key hashed again from its item (the tables store no hash).
+	fn sample_f14<'p>(pair: &'p F14Pair<K, V>, tier: Tier, n: usize, start: u64, now: u32) -> (Option<(HashedKey, u32)>, usize) {
+		let Some(rk) = pair.rehash.as_deref() else { return (None, 0) };
+		let mut best: Option<(&'p Object<K, V>, u32)> = None;
+		let mut got = 0usize;
+		let mut visit = |object: &'p Object<K, V>| {
+			let value = object.value();
+
+			if value.tier() != tier {
+				return;
+			}
+
+			got += 1;
+
+			let rank = crate::sampled::rank(now, value.stamp());
+
+			if best.is_none_or(|(_, b)| rank > b) {
+				best = Some((object, rank));
+			}
+		};
+
+		match tier {
+			Tier::Fast => pair.fast.sample(start as usize, n, n.max(4), &mut visit),
+			Tier::Slow => pair.slow.sample(start as usize, n, n.max(4), &mut visit),
+		};
+
+		(best.map(|(object, rank)| (rk.rehash(object), rank)), got)
+	}
+
+	/// SCRATCH (bp-promoload, fx): `sample_rows` for a shard's F14 tables: each entry `sample_f14` would read
+	/// handed to `f` as `(key, stamp)`, its key hashed again from its item.
+	fn sample_f14_rows(pair: &F14Pair<K, V>, tier: Tier, n: usize, start: u64, f: &mut impl FnMut(HashedKey, u32)) -> usize {
+		let Some(rk) = pair.rehash.as_deref() else { return 0 };
+		let mut got = 0usize;
+		let mut visit = |object: &Object<K, V>| {
+			let value = object.value();
+
+			if value.tier() == tier {
+				got += 1;
+				f(rk.rehash(object), value.stamp());
+			}
+		};
+
+		match tier {
+			Tier::Fast => pair.fast.sample(start as usize, n, n.max(4), &mut visit),
+			Tier::Slow => pair.slow.sample(start as usize, n, n.max(4), &mut visit),
+		};
 
 		got
 	}

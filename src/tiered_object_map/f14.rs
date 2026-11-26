@@ -584,6 +584,44 @@ impl<T: F14Item, A: Allocator, M: Allocator> F14Table<T, A, M> {
 		self.resize_ns_max = self.resize_ns_max.max(ns);
 	}
 
+	/// SCRATCH (bp-promoload, fx): a sample for sampled LRU/LFU (`crate::sampled`): up to `n` entries, handed
+	/// to `f`, from chunk `start % chunks` on, at most `max_chunks` chunks; answers the entries handed over.
+	/// Occupancy is read from the header copy when mirrored (DRAM), else from each chunk's own header.
+	pub fn sample<'a>(&'a self, start: usize, n: usize, max_chunks: usize, mut f: impl FnMut(&'a T)) -> usize {
+		if self.n == 0 || self.len == 0 {
+			return 0;
+		}
+
+		let mut got = 0;
+		let mut i = start % self.n;
+
+		for _ in 0..self.n.min(max_chunks.max(1)) {
+			// SAFETY: a header of the table.
+			let mut bits = FULL & !unsafe { tag_bits(self.head(i), 0) };
+
+			while bits != 0 && got < n {
+				let s = bits.trailing_zeros() as usize;
+
+				bits &= bits - 1;
+				// SAFETY: occupied.
+				f(unsafe { (*self.chunk_ptr(i)).slots[s].assume_init_ref() });
+				got += 1;
+			}
+
+			if got >= n {
+				break;
+			}
+
+			i += 1;
+
+			if i == self.n {
+				i = 0;
+			}
+		}
+
+		got
+	}
+
 	/// Every entry.
 	pub fn for_each(&self, mut f: impl FnMut(&T)) {
 		for i in 0..self.n {
