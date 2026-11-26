@@ -35,6 +35,9 @@
 //! pg: `PAPER_SAMPLED_PROMOTE` (`every`, the default; `second`; `gap`) and `PAPER_SAMPLED_GAP_SCALE` (1): which slow
 //! hits promote (`Promote`, `admits_promotion`).
 //!
+//! mr: `PAPER_SAMPLED_PROMOTER_ROOM`, `PAPER_SAMPLED_BG_FAST_LOW`, `PAPER_SAMPLED_BG_TOTAL_LOW`,
+//! `PAPER_SAMPLED_BG_SLEEP_US`, `PAPER_SAMPLED_BG_THREADS`: room made off the set path (`crate::sampled_room`).
+//!
 //! po: THE POOL, after Redis's eviction pool. Each thread keeps two pools (fast and slow) of the oldest-stamped
 //! candidates its samples have seen. A victim's sample offers every row it read to the pool, which keeps the
 //! `pool` oldest; the pool's oldest then goes -- once a fresh read of its stamp agrees: a candidate gone or now in
@@ -69,6 +72,15 @@ pub struct Config {
 	pub promote: Promote,
 	/// pg: `gap`'s window, as a multiple of `dram_life` (`PAPER_SAMPLED_GAP_SCALE`, 1).
 	pub gap_scale: f64,
+	/// mr: a promotion's consumer makes the fast tier's room before its copy (`PAPER_SAMPLED_PROMOTER_ROOM=1`).
+	pub promoter_room: bool,
+	/// mr: the background thread's marks (`PAPER_SAMPLED_BG_FAST_LOW`, share of eff; `PAPER_SAMPLED_BG_TOTAL_LOW`,
+	/// share of max_size; 0 = off), its sleep when idle (`PAPER_SAMPLED_BG_SLEEP_US`, 50), its threads
+	/// (`PAPER_SAMPLED_BG_THREADS`, 1).
+	pub bg_fast_low: f64,
+	pub bg_total_low: f64,
+	pub bg_sleep_us: u64,
+	pub bg_threads: usize,
 }
 
 fn parse<T: std::str::FromStr>(key: &str) -> Option<T> {
@@ -102,6 +114,11 @@ pub fn config() -> Option<&'static Config> {
 				_ => Promote::Every,
 			},
 			gap_scale: parse::<f64>("PAPER_SAMPLED_GAP_SCALE").filter(|s| *s > 0.0).unwrap_or(1.0),
+			promoter_room: std::env::var("PAPER_SAMPLED_PROMOTER_ROOM").is_ok_and(|v| v.trim() == "1"),
+			bg_fast_low: frac("PAPER_SAMPLED_BG_FAST_LOW").unwrap_or(0.0),
+			bg_total_low: frac("PAPER_SAMPLED_BG_TOTAL_LOW").unwrap_or(0.0),
+			bg_sleep_us: parse::<u64>("PAPER_SAMPLED_BG_SLEEP_US").filter(|&t| t > 0).unwrap_or(50),
+			bg_threads: parse::<usize>("PAPER_SAMPLED_BG_THREADS").filter(|&t| t > 0).unwrap_or(1).min(16),
 			max_per_set: parse::<usize>("PAPER_SAMPLED_MAX_PER_SET").filter(|&m| m > 0).unwrap_or(8),
 			fast_frac: frac("PAPER_SAMPLED_FAST_FRAC").or_else(|| frac("FAST_TIER_DRAIN_TARGET")).unwrap_or(0.85),
 			high: frac("PAPER_SAMPLED_HIGH").unwrap_or(0.98),
@@ -110,7 +127,7 @@ pub fn config() -> Option<&'static Config> {
 		};
 
 		eprintln!(
-			"SAMPLED on n={} tick_us={} max_per_set={} fast_frac={} high={} promoters={} pool={} policy={} lfu_log_factor={} lfu_decay_ticks={} promote={} gap_scale={}",
+			"SAMPLED on n={} tick_us={} max_per_set={} fast_frac={} high={} promoters={} pool={} policy={} lfu_log_factor={} lfu_decay_ticks={} promote={} gap_scale={} promoter_room={} bg_fast_low={} bg_total_low={} bg_threads={}",
 			c.n,
 			c.tick.as_micros(),
 			c.max_per_set,
@@ -126,7 +143,11 @@ pub fn config() -> Option<&'static Config> {
 				Promote::Second => "second",
 				Promote::Gap => "gap",
 			},
-			c.gap_scale
+			c.gap_scale,
+			c.promoter_room,
+			c.bg_fast_low,
+			c.bg_total_low,
+			c.bg_threads
 		);
 
 		Some(c)
@@ -442,9 +463,15 @@ pub enum Stat {
 	PromoteFirstHit,
 	/// pg: slow hits not promoted under `gap`: the gap since the previous access was past the fast tier's life.
 	PromoteGapTooLong,
+	/// mr: promotions that found the fast tier full, and the demotions their consumers made for them.
+	PromoterRoomCalls,
+	PromoterDemoted,
+	/// mr: the background thread's demotions and evictions.
+	BgDemoted,
+	BgEvicted,
 }
 
-const STATS: usize = Stat::PromoteGapTooLong as usize + 1;
+const STATS: usize = Stat::BgEvicted as usize + 1;
 const NAMES: [&str; STATS] = [
 	"sets_over_max",
 	"sets_over_fast",
@@ -465,6 +492,10 @@ const NAMES: [&str; STATS] = [
 	"pool_touched",
 	"promote_first_hit",
 	"promote_gap_too_long",
+	"promoter_room_calls",
+	"promoter_demoted",
+	"bg_demoted",
+	"bg_evicted",
 ];
 
 static TOTALS: [AtomicU64; STATS] = [const { AtomicU64::new(0) }; STATS];

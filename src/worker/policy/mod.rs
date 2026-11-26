@@ -1088,6 +1088,12 @@ pub mod migration_queue {
 							let _pending = PendingOnDrop(status.migstats(), tier);
 							let mut finish = Finish { in_flight: &in_flight, key, landed: false };
 
+							// mr: sampled tiering's promoter makes the fast tier's room first (`crate::sampled_room`).
+							#[cfg(feature = "tiered_object_map")]
+							if tier == Tier::Fast && crate::sampled::on() {
+								crate::sampled_room::make_room_for_promotion(&objects, &status, key);
+							}
+
 							if apply_migration_with(&objects, key, tier, status.migstats(), Some(status.gate())) {
 								finish.landed = true;
 

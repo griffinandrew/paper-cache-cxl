@@ -214,6 +214,10 @@ pub mod tiered_object_map;
 // SCRATCH (bp-promoload, sl): sampled LRU (off unless PAPER_SAMPLED=1).
 pub mod sampled;
 
+// SCRATCH (bp-promoload, mr): sampled tiering's room off the set path.
+#[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
+pub(crate) mod sampled_room;
+
 #[cfg(all(feature = "tiered_object_map", feature = "merged_object_store"))]
 compile_error!("tiered_object_map and merged_object_store are two different object maps: enable one");
 
@@ -507,6 +511,10 @@ pub struct PaperCache<K, V, S = RandomState> {
 	#[cfg(feature = "hybrid_cache_common")]
 	sampled_promoter: std::sync::OnceLock<crate::worker::MigrationQueue>,
 
+	/// SCRATCH (bp-promoload, mr): sampled tiering's background threads (`crate::sampled_room`), started once.
+	#[cfg(feature = "hybrid_cache_common")]
+	sampled_bg: std::sync::OnceLock<()>,
+
 	hasher: S,
 }
 
@@ -580,6 +588,8 @@ impl<K, V, S> PaperCache<K, V, S> {
 
 			#[cfg(feature = "hybrid_cache_common")]
 			sampled_promoter: std::sync::OnceLock::new(),
+			#[cfg(feature = "hybrid_cache_common")]
+			sampled_bg: std::sync::OnceLock::new(),
 
 			hasher,
 		}
@@ -2497,6 +2507,40 @@ where
 		Ok(gate::Admission { hashed, tier, placement, len, ttl, sizes, reservation })
 	}
 
+	/// SCRATCH (bp-promoload, mr): starts sampled tiering's background threads once, when either low mark is
+	/// set: each runs `sampled_room::bg_pass` on weak handles (it ends with the cache), sleeping `bg_sleep_us`
+	/// after a pass that found nothing to do.
+	#[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
+	fn sampled_bg_start(&self, cfg: &crate::sampled::Config) {
+		if cfg.bg_fast_low <= 0.0 && cfg.bg_total_low <= 0.0 {
+			return;
+		}
+
+		self.sampled_bg.get_or_init(|| {
+			for i in 0..cfg.bg_threads {
+				let objects = Arc::downgrade(&self.objects);
+				let status = Arc::downgrade(&self.status);
+				let overhead_manager = self.overhead_manager.clone();
+				let cfg = *cfg;
+				let sleep = std::time::Duration::from_micros(cfg.bg_sleep_us);
+
+				std::thread::Builder::new()
+					.name(format!("sampled-bg-{i}"))
+					.spawn(move || loop {
+						let (Some(objects), Some(status)) = (objects.upgrade(), status.upgrade()) else { return };
+						let did = crate::sampled_room::bg_pass(&objects, &status, &overhead_manager, &cfg);
+
+						drop((objects, status));
+
+						if did == 0 {
+							std::thread::sleep(sleep);
+						}
+					})
+					.expect("spawn a sampled-bg thread");
+			}
+		});
+	}
+
 	/// SCRATCH (bp-promoload, sl): `begin_set`'s room in sampled mode (`crate::sampled`): evicts the oldest
 	/// sampled slow object while this set would put the cache over `high x max_size`, then -- for a value to be
 	/// built fast -- demotes the oldest sampled fast object while it would put the fast tier's value bytes over
@@ -2506,6 +2550,11 @@ where
 		use crate::sampled::{self, Stat};
 
 		let Some(cfg) = sampled::config() else { return };
+
+		// mr: the background threads, when asked for (`crate::sampled_room`).
+		#[cfg(feature = "hybrid_cache_common")]
+		self.sampled_bg_start(cfg);
+
 		let mut left = cfg.max_per_set;
 		let policy = self.status.policy();
 		let limit = (self.status.max_size() as f64 * cfg.high) as u64;
