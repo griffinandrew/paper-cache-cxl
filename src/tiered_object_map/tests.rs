@@ -1581,3 +1581,41 @@ fn sample_oldest_takes_the_oldest_stamp_of_its_tier_in_the_shard_it_read() {
 	assert_eq!(read, 5);
 	assert!(Map::with_shard_amount(4).sample_oldest(Tier::Fast, 8, 1, now).is_none());
 }
+
+/// po: `sample_each` hands over the very rows `sample_oldest` reads for the same seed (their oldest is its answer),
+/// and `sampled_peek` reads a key's tier and stamp.
+#[test]
+fn sample_each_hands_over_the_rows_and_peek_reads_tier_and_stamp() {
+	let map = Map::with_shard_amount(4);
+	let now = 5_000u32;
+
+	for i in 0..256u64 {
+		let (k, tier) = (key(i), if i % 3 == 0 { Tier::Slow } else { Tier::Fast });
+		let o = object(k, tier);
+
+		o.value().set_stamp(100 + ((i * 7919) % 1000) as u32);
+		assert!(map.insert(k, o).is_none());
+	}
+
+	for (tier, seed) in [(Tier::Fast, 1u64), (Tier::Slow, 2), (Tier::Fast, 0xdead_beef)] {
+		let mut seen = Vec::new();
+		let read = map.sample_each(tier, 5, seed, |k, s| seen.push((k, s)));
+
+		assert_eq!((read, seen.len()), (5, 5));
+
+		for &(k, s) in &seen {
+			assert_eq!(map.sampled_peek(k), Some((tier, s)));
+		}
+
+		let (k, age, _) = map.sample_oldest(tier, 5, seed, now).unwrap();
+
+		assert_eq!(crate::sampled::oldest(now, &seen), Some((k, age)), "the same rows as sample_oldest's");
+	}
+
+	assert_eq!(map.sampled_peek(key(10_000)), None);
+
+	let mut any = false;
+
+	assert_eq!(Map::with_shard_amount(4).sample_each(Tier::Fast, 8, 1, |_, _| any = true), 0);
+	assert!(!any);
+}

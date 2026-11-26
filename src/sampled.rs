@@ -24,10 +24,16 @@
 //! Knobs: `PAPER_SAMPLED_N` (rows per sample, 8), `PAPER_SAMPLED_TICK_US` (the clock's tick, 1000),
 //! `PAPER_SAMPLED_MAX_PER_SET` (8), `PAPER_SAMPLED_FAST_FRAC` (the fast tier's value target as a share of eff, the
 //! LRU stack's resting level: `FAST_TIER_DRAIN_TARGET` or 0.85), `PAPER_SAMPLED_HIGH` (evict above this share of
-//! max_size, the worker's 0.98 trigger), `PAPER_SAMPLED_PROMOTERS` (the promotion queue's threads, 2).
+//! max_size, the worker's 0.98 trigger), `PAPER_SAMPLED_PROMOTERS` (the promotion queue's threads, 2),
+//! `PAPER_SAMPLED_POOL` (po: the candidate pool's size, 0 = off, at most 256).
+//!
+//! po: THE POOL, after Redis's eviction pool. Each thread keeps two pools (fast and slow) of the oldest-stamped
+//! candidates its samples have seen. A victim's sample offers every row it read to the pool, which keeps the
+//! `pool` oldest; the pool's oldest then goes -- once a fresh read of its stamp agrees: a candidate gone or now in
+//! the other tier is dropped, one touched since goes back in with its new stamp, and the next oldest is tried.
 
 use std::{
-	cell::Cell,
+	cell::{Cell, RefCell},
 	sync::{
 		OnceLock,
 		atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
@@ -43,6 +49,8 @@ pub struct Config {
 	pub fast_frac: f64,
 	pub high: f64,
 	pub promoters: usize,
+	/// po: the candidate pool's size per thread and tier; 0 = no pool (each victim is its own sample's oldest).
+	pub pool: usize,
 }
 
 fn parse<T: std::str::FromStr>(key: &str) -> Option<T> {
@@ -69,16 +77,18 @@ pub fn config() -> Option<&'static Config> {
 			fast_frac: frac("PAPER_SAMPLED_FAST_FRAC").or_else(|| frac("FAST_TIER_DRAIN_TARGET")).unwrap_or(0.85),
 			high: frac("PAPER_SAMPLED_HIGH").unwrap_or(0.98),
 			promoters: parse::<usize>("PAPER_SAMPLED_PROMOTERS").filter(|&p| p > 0).unwrap_or(2),
+			pool: parse::<usize>("PAPER_SAMPLED_POOL").unwrap_or(0).min(256),
 		};
 
 		eprintln!(
-			"SAMPLED on n={} tick_us={} max_per_set={} fast_frac={} high={} promoters={}",
+			"SAMPLED on n={} tick_us={} max_per_set={} fast_frac={} high={} promoters={} pool={}",
 			c.n,
 			c.tick.as_micros(),
 			c.max_per_set,
 			c.fast_frac,
 			c.high,
-			c.promoters
+			c.promoters,
+			c.pool
 		);
 
 		Some(c)
@@ -173,9 +183,15 @@ pub enum Stat {
 	PromoteQueued,
 	/// Slow hits not queued: a migration of the key's bucket was already in flight.
 	PromoteInFlight,
+	/// po: pool candidates whose stamp was read again before they went.
+	PoolPeeks,
+	/// po: pool candidates dropped: gone, or now in the other tier.
+	PoolStale,
+	/// po: pool candidates touched since they were sampled, put back with their new stamp.
+	PoolTouched,
 }
 
-const STATS: usize = Stat::PromoteInFlight as usize + 1;
+const STATS: usize = Stat::PoolTouched as usize + 1;
 const NAMES: [&str; STATS] = [
 	"sets_over_max",
 	"sets_over_fast",
@@ -191,6 +207,9 @@ const NAMES: [&str; STATS] = [
 	"evict_from_fast",
 	"promote_queued",
 	"promote_in_flight",
+	"pool_peeks",
+	"pool_stale",
+	"pool_touched",
 ];
 
 static TOTALS: [AtomicU64; STATS] = [const { AtomicU64::new(0) }; STATS];
@@ -293,9 +312,113 @@ pub fn rand() -> u64 {
 	})
 }
 
+/// po: one thread's candidates for one tier, `(key, stamp)`: at most the caller's `cap`, the oldest kept.
+#[derive(Default)]
+pub struct Pool {
+	e: Vec<(u64, u32)>,
+}
+
+impl Pool {
+	pub fn len(&self) -> usize {
+		self.e.len()
+	}
+
+	/// Offers a sampled row. A key already in keeps the newer of its two stamps; a new one goes in while there is
+	/// room, else in place of the youngest when it is older than that.
+	pub fn offer(&mut self, cap: usize, now: u32, key: u64, stamp: u32) {
+		if cap == 0 {
+			return;
+		}
+
+		if let Some(e) = self.e.iter_mut().find(|e| e.0 == key) {
+			if age(now, stamp) < age(now, e.1) {
+				e.1 = stamp;
+			}
+
+			return;
+		}
+
+		if self.e.len() < cap {
+			self.e.push((key, stamp));
+			return;
+		}
+
+		let Some((i, young)) = self.e.iter().enumerate().map(|(i, e)| (i, age(now, e.1))).min_by_key(|&(_, a)| a) else {
+			return;
+		};
+
+		if age(now, stamp) > young {
+			self.e[i] = (key, stamp);
+		}
+	}
+
+	/// Takes the oldest out, as `(key, stamp)`.
+	pub fn take_oldest(&mut self, now: u32) -> Option<(u64, u32)> {
+		let (i, _) = self.e.iter().enumerate().map(|(i, e)| (i, age(now, e.1))).max_by_key(|&(_, a)| a)?;
+
+		Some(self.e.swap_remove(i))
+	}
+}
+
+thread_local! {
+	static POOLS: RefCell<[Pool; 2]> = RefCell::new(Default::default());
+}
+
+/// po: runs `f` on this thread's pool for the slow tier (`slow`) or the fast one. The pools hold keys of whichever
+/// cache this thread works for (one per process here; a key of another reads as gone and is dropped).
+pub fn with_pool<R>(slow: bool, f: impl FnOnce(&mut Pool) -> R) -> R {
+	POOLS.with(|p| f(&mut p.borrow_mut()[slow as usize]))
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn the_pool_keeps_the_oldest_and_gives_them_oldest_first() {
+		let mut p = Pool::default();
+		let now = 100;
+
+		for (k, s) in [(1u64, 50u32), (2, 90), (3, 10), (4, 70), (5, 30)] {
+			p.offer(3, now, k, s);
+		}
+
+		// Kept: 3 (age 90), 5 (70), 1 (50); 2 (age 10) and then 4 (30) gave way to older rows.
+		assert_eq!(p.len(), 3);
+		assert_eq!(p.take_oldest(now), Some((3, 10)));
+		assert_eq!(p.take_oldest(now), Some((5, 30)));
+		assert_eq!(p.take_oldest(now), Some((1, 50)));
+		assert_eq!(p.take_oldest(now), None);
+	}
+
+	#[test]
+	fn a_key_offered_again_keeps_its_newer_stamp() {
+		let mut p = Pool::default();
+
+		p.offer(4, 100, 7, 20);
+		p.offer(4, 100, 7, 60);
+		p.offer(4, 100, 7, 40);
+		assert_eq!(p.len(), 1);
+		assert_eq!(p.take_oldest(100), Some((7, 60)));
+	}
+
+	#[test]
+	fn the_pool_orders_across_the_wrap_and_a_zero_cap_adds_nothing() {
+		let mut p = Pool::default();
+
+		p.offer(4, 5, 1, u32::MAX - 2); // 8 ticks old
+		p.offer(4, 5, 2, 1); // 4
+		assert_eq!(p.take_oldest(5), Some((1, u32::MAX - 2)));
+		p.offer(0, 5, 3, 0);
+		assert_eq!(p.len(), 1);
+	}
+
+	#[test]
+	fn each_tier_has_its_own_pool_per_thread() {
+		with_pool(true, |p| p.offer(2, 10, 9, 1));
+		assert_eq!(with_pool(false, |p| p.len()), 0);
+		assert_eq!(with_pool(true, |p| p.take_oldest(10)), Some((9, 1)));
+	}
 
 	#[test]
 	fn oldest_is_the_largest_age_across_the_wrap() {

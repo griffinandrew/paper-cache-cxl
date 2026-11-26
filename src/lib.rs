@@ -2550,6 +2550,43 @@ where
 		}
 	}
 
+	/// SCRATCH (bp-promoload, po): the victim of `tier` and the rows its sample read. Without a pool
+	/// (`PAPER_SAMPLED_POOL=0`), the sample's oldest. With one, every row the sample read is offered to this
+	/// thread's pool for `tier`, and the pool's oldest goes once a fresh read of it agrees: a candidate gone or now
+	/// in the other tier is dropped, one touched since goes back in with its new stamp, and the next is tried (the
+	/// pool's size and one more at most). Nothing live in the pool: a fresh sample's oldest, as without one.
+	#[cfg(feature = "tiered_object_map")]
+	fn sampled_pick(&self, tier: Tier, n: usize, now: u32) -> Option<(HashedKey, usize)> {
+		use crate::sampled::{self, Stat};
+
+		let cap = sampled::config().map_or(0, |c| c.pool);
+
+		if cap == 0 {
+			return self.objects.sample_oldest(tier, n, sampled::rand(), now).map(|(key, _, read)| (key, read));
+		}
+
+		sampled::with_pool(tier == Tier::Slow, |pool| {
+			let read = self.objects.sample_each(tier, n, sampled::rand(), |key, stamp| pool.offer(cap, now, key, stamp));
+
+			for _ in 0..=cap {
+				let Some((key, stamp)) = pool.take_oldest(now) else { break };
+
+				sampled::count(Stat::PoolPeeks, 1);
+
+				match self.objects.sampled_peek(key) {
+					Some((t, s)) if t == tier && s == stamp => return Some((key, read)),
+					Some((t, s)) if t == tier => {
+						sampled::count(Stat::PoolTouched, 1);
+						pool.offer(cap, now, key, s);
+					},
+					_ => sampled::count(Stat::PoolStale, 1),
+				}
+			}
+
+			self.objects.sample_oldest(tier, n, sampled::rand(), now).map(|(key, _, more)| (key, read + more))
+		})
+	}
+
 	/// SCRATCH (bp-promoload, sl): evicts the oldest of a sample of slow objects (of fast ones when no slow row
 	/// is found), as the policy worker's eviction does: the map's removal and the status refund. `false` when
 	/// the samples found nothing at all.
@@ -2558,15 +2595,15 @@ where
 		use crate::sampled::{self, Stat};
 
 		let now = sampled::now();
-		let pick = match self.objects.sample_oldest(Tier::Slow, n, sampled::rand(), now) {
+		let pick = match self.sampled_pick(Tier::Slow, n, now) {
 			Some(pick) => Some(pick),
 			None => {
 				sampled::count(Stat::EvictFromFast, 1);
-				self.objects.sample_oldest(Tier::Fast, n, sampled::rand(), now)
+				self.sampled_pick(Tier::Fast, n, now)
 			},
 		};
 
-		let Some((key, _age, read)) = pick else {
+		let Some((key, read)) = pick else {
 			sampled::count(Stat::EvictEmpty, 1);
 			return false;
 		};
@@ -2591,7 +2628,7 @@ where
 	fn sampled_demote_one(&self, n: usize) -> bool {
 		use crate::sampled::{self, Stat};
 
-		let Some((key, _age, read)) = self.objects.sample_oldest(Tier::Fast, n, sampled::rand(), sampled::now()) else {
+		let Some((key, read)) = self.sampled_pick(Tier::Fast, n, sampled::now()) else {
 			sampled::count(Stat::DemoteEmpty, 1);
 			return false;
 		};
