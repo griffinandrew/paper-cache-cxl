@@ -48,9 +48,10 @@
 
 use std::{
 	cell::{Cell, RefCell},
+	collections::VecDeque,
 	sync::{
 		OnceLock,
-		atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
+		atomic::{AtomicI64, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed},
 	},
 	time::{Duration, Instant},
 };
@@ -91,6 +92,17 @@ pub struct Config {
 	pub fixed: bool,
 	/// sv: with `fixed`, slow hits promote again under `promote`; the promoter makes its own room (`PAPER_SAMPLED_STATIC_PROMOTE=1`).
 	pub fixed_promote: bool,
+	/// q3: three-queue S3-FIFO (`PAPER_SAMPLED_POLICY=s3`): small and main on the slow tier, the fast tier a hot
+	/// pool fed by promotions. Small's share of max_size (`PAPER_S3_SMALL`, 0.10), the hits that move small's
+	/// oldest to main (`PAPER_S3_MOVE`, 1), the counter at which a slow hit promotes a main item (`PAPER_S3_HOT`,
+	/// 3), main samples per eviction before the fallback (`PAPER_S3_TRIES`, 16), the ghost's size in bits
+	/// (`PAPER_S3_GHOST_BITS`; unset = the object count at the first ghost entry).
+	pub s3: bool,
+	pub s3_small: f64,
+	pub s3_move: u32,
+	pub s3_hot: u32,
+	pub s3_tries: usize,
+	pub s3_ghost_bits: Option<u32>,
 }
 
 fn parse<T: std::str::FromStr>(key: &str) -> Option<T> {
@@ -139,6 +151,12 @@ pub fn config() -> Option<&'static Config> {
 			pool: parse::<usize>("PAPER_SAMPLED_POOL").unwrap_or(0).min(256),
 			fixed: std::env::var("PAPER_SAMPLED_STATIC").is_ok_and(|v| v.trim() == "1"),
 			fixed_promote: std::env::var("PAPER_SAMPLED_STATIC_PROMOTE").is_ok_and(|v| v.trim() == "1"),
+			s3: std::env::var("PAPER_SAMPLED_POLICY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("s3")),
+			s3_small: frac("PAPER_S3_SMALL").unwrap_or(0.10),
+			s3_move: parse::<u32>("PAPER_S3_MOVE").unwrap_or(1).clamp(1, 3),
+			s3_hot: parse::<u32>("PAPER_S3_HOT").unwrap_or(3).clamp(1, 3),
+			s3_tries: parse::<usize>("PAPER_S3_TRIES").filter(|&t| t > 0).unwrap_or(16),
+			s3_ghost_bits: parse::<u32>("PAPER_S3_GHOST_BITS"),
 		};
 
 		eprintln!(
@@ -150,7 +168,7 @@ pub fn config() -> Option<&'static Config> {
 			c.high,
 			c.promoters,
 			c.pool,
-			if c.lfu { "lfu" } else { "lru" },
+			if c.lfu { "lfu" } else if c.s3 { "s3" } else { "lru" },
 			c.lfu_log_factor,
 			c.lfu_decay_ticks,
 			match c.promote {
@@ -178,6 +196,21 @@ pub fn config() -> Option<&'static Config> {
 				"SAMPLED STATIC promotions on: slow hits promote by the rule; demotions only for a promotion's room (promoter_room={})",
 				c.promoter_room
 			);
+		}
+
+		if c.s3 {
+			eprintln!(
+				"SAMPLED S3 on: three queues, small + main on the slow tier, the fast tier a hot pool fed by promotions; small={} move={} hot={} tries={} ghost_bits={}",
+				c.s3_small,
+				c.s3_move,
+				c.s3_hot,
+				c.s3_tries,
+				c.s3_ghost_bits.map_or_else(|| "auto".to_string(), |b| b.to_string())
+			);
+
+			if !c.fixed || !c.fixed_promote || !c.promoter_room || c.pool > 0 {
+				eprintln!("SAMPLED WARNING: s3 needs PAPER_SAMPLED_STATIC=1 PAPER_SAMPLED_STATIC_PROMOTE=1 PAPER_SAMPLED_PROMOTER_ROOM=1 and no pool");
+			}
 		}
 
 		Some(c)
@@ -261,7 +294,14 @@ pub fn promote() -> Promote {
 #[inline]
 pub fn hit_stamp(prev: u32, now: u32, slow: bool) -> u32 {
 	let flag = flag_bit();
-	let base = if lfu() { lfu_hit(prev, now) & !LFU_FLAG } else { now & LRU_TIME };
+	let base = if lfu() {
+		lfu_hit(prev, now) & !LFU_FLAG
+	} else if s3() {
+		// q3: a hit only counts (`s3_bump`): no time is written.
+		s3_bump(prev) & !LRU_FLAG
+	} else {
+		now & LRU_TIME
+	};
 	let set = if slow && promote() == Promote::Second { flag } else { 0 };
 
 	// pw: a fast hit clears the flag ("promoted, not hit since"), counting the promotion as used once.
@@ -285,6 +325,19 @@ pub fn moved_stamp(stamp: u32) -> u32 {
 #[inline]
 pub fn landed_stamp(stamp: u32, fast: bool) -> u32 {
 	let flag = flag_bit();
+
+	// q3: a copy joins its queue afresh: the hot pool (a promotion) or main (a demotion), counter 0, time now.
+	if s3() {
+		if fast {
+			return s3_requeue(stamp, true, 0, now()) | flag;
+		}
+
+		if stamp & flag != 0 {
+			count(Stat::PromotedDemotedUnhit, 1);
+		}
+
+		return s3_requeue(stamp & !flag, true, 0, now());
+	}
 
 	if fast {
 		return stamp | flag;
@@ -355,6 +408,18 @@ pub fn dram_life() -> u32 {
 /// pg: whether this thread's slow-tier hit (its stamp before the hit: `prev`) promotes, by `promote()`.
 #[inline]
 pub fn admits_promotion(now: u32) -> bool {
+	// q3: a main item whose counter this hit leaves at the hot mark or more.
+	if s3() {
+		let after = s3_bump(prev());
+		let ok = s3_is_main(after) && s3_freq(after) >= config().map_or(3, |c| c.s3_hot);
+
+		if !ok {
+			count(Stat::S3HotRefused, 1);
+		}
+
+		return ok;
+	}
+
 	match promote() {
 		Promote::Every => true,
 		Promote::Second => {
@@ -384,7 +449,14 @@ pub fn admits_promotion(now: u32) -> bool {
 /// (the high byte), then the periods since its last access (the low 24 bits: the oldest of equal counters first).
 #[inline]
 pub fn rank(now: u32, stamp: u32) -> u32 {
-	if lfu() { lfu_rank_at(lfu_period(now), stamp) } else { age(now, stamp) }
+	if lfu() {
+		lfu_rank_at(lfu_period(now), stamp)
+	} else if s3() {
+		// q3: main by queue time (the oldest first); small 0, as no candidate (small is its own FIFO).
+		if s3_is_main(stamp) { 1 + s3_age(now, stamp) } else { 0 }
+	} else {
+		age(now, stamp)
+	}
 }
 
 /// sq: a new item's stamp: now (LRU), or the initial counter at the period now (LFU).
@@ -392,7 +464,13 @@ pub fn rank(now: u32, stamp: u32) -> u32 {
 pub fn new_stamp() -> u32 {
 	let now = now();
 
-	if lfu() { lfu_pack(LFU_INIT, lfu_period(now)) } else { now & LRU_TIME }
+	if lfu() {
+		lfu_pack(LFU_INIT, lfu_period(now))
+	} else if s3() {
+		now & S3_TIME
+	} else {
+		now & LRU_TIME
+	}
 }
 
 /// sq: SAMPLED LFU (`PAPER_SAMPLED_POLICY=lfu`), after Redis's: the stamp is an 8-bit logarithmic counter (high
@@ -561,9 +639,23 @@ pub enum Stat {
 	StaticSlowSets,
 	StaticEvictFast,
 	StaticEvictSlow,
+	/// q3: small pushes; ghost hits (new items sent straight to main); small entries moved to main, evicted, or stale
+	/// (gone or replaced); main samples re-queued (a hit spent), evicted, or with no main row; fallback evictions
+	/// (the oldest of both tables); slow hits not promoted (small, or under the hot mark); hot-pool victims spared.
+	S3SmallPushed,
+	S3GhostHits,
+	S3SmallToMain,
+	S3SmallEvicted,
+	S3SmallStale,
+	S3MainReinserted,
+	S3MainEvicted,
+	S3MainEmpty,
+	S3Fallback,
+	S3HotRefused,
+	S3HotSpared,
 }
 
-const STATS: usize = Stat::StaticEvictSlow as usize + 1;
+const STATS: usize = Stat::S3HotSpared as usize + 1;
 const NAMES: [&str; STATS] = [
 	"sets_over_max",
 	"sets_over_fast",
@@ -593,6 +685,17 @@ const NAMES: [&str; STATS] = [
 	"static_slow_sets",
 	"static_evict_fast",
 	"static_evict_slow",
+	"s3_small_pushed",
+	"s3_ghost_hits",
+	"s3_small_to_main",
+	"s3_small_evicted",
+	"s3_small_stale",
+	"s3_main_reinserted",
+	"s3_main_evicted",
+	"s3_main_empty",
+	"s3_fallback",
+	"s3_hot_refused",
+	"s3_hot_spared",
 ];
 
 static TOTALS: [AtomicU64; STATS] = [const { AtomicU64::new(0) }; STATS];
@@ -671,6 +774,15 @@ pub fn dump() {
 		now(),
 		dram_life()
 	));
+	if s3() {
+		line.push_str(&format!(
+			" s3_small_bytes={} s3_small_len={} s3_ghost_slots={}",
+			s3_small_bytes(),
+			S3_SMALL_LEN.load(Relaxed),
+			s3_ghost_slots()
+		));
+	}
+
 	eprintln!("{line}");
 }
 
@@ -916,5 +1028,221 @@ mod tests {
 
 		count(Stat::EvictEmpty, 3);
 		assert_eq!(totals()[Stat::EvictEmpty as usize], before + 3);
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// SCRATCH (bp-promoload, q3): THREE-QUEUE S3-FIFO (`PAPER_SAMPLED_POLICY=s3`, with `PAPER_SAMPLED_STATIC=1`,
+// `PAPER_SAMPLED_STATIC_PROMOTE=1` and `PAPER_SAMPLED_PROMOTER_ROOM=1`). S3-FIFO's small FIFO and main queue both
+// live on the SLOW tier; the FAST tier is a third queue, a hot pool that only promotions fill:
+//
+// * a new item is built slow: in main if its key is in the ghost, else in small (`s3_admit`), whose FIFO is kept
+//   exactly, as 256 rings of (key, time, bytes) popped round robin;
+// * a hit adds one to the item's 2-bit counter (at most 3); nothing moves and no time is written;
+// * an eviction (`sampled_room::s3_evict_one`) takes small's oldest while small holds more than `PAPER_S3_SMALL`
+//   (0.10) of max_size: with at least `PAPER_S3_MOVE` (1) hits it moves to main (a bit, no copy), else it goes and
+//   its key enters the ghost. Otherwise main's sampled oldest (by queue time, as sampled LRU's age): with hits left
+//   it is re-queued (one spent, time now: CLOCK), else it goes;
+// * a slow hit that leaves a MAIN item's counter at `PAPER_S3_HOT` (3) or more promotes it into the hot pool; the
+//   promoter makes the pool's room by the pool's own CLOCK (`sampled_room::s3_hot_victim`), demoting into main;
+// * the ghost is a direct-mapped table of 16-bit fingerprints, sized at its first entry to the live object count
+//   rounded up to a power of two (`PAPER_S3_GHOST_BITS` fixes it).
+//
+// The stamp: bit 31 the promotion flag (LRU's), bit 30 main, bits 28-29 the counter, bits 0-27 the queue time.
+// ---------------------------------------------------------------------------------------------------------------
+
+pub const S3_MAIN: u32 = 1 << 30;
+const S3_FREQ_SHIFT: u32 = 28;
+const S3_FREQ: u32 = 3 << S3_FREQ_SHIFT;
+pub const S3_TIME: u32 = (1 << S3_FREQ_SHIFT) - 1;
+
+/// q3: whether the policy is three-queue S3-FIFO: one load after the first call.
+#[inline]
+pub fn s3() -> bool {
+	static S: OnceLock<bool> = OnceLock::new();
+
+	*S.get_or_init(|| config().is_some_and(|c| c.s3))
+}
+
+#[inline]
+pub fn s3_freq(stamp: u32) -> u32 {
+	(stamp & S3_FREQ) >> S3_FREQ_SHIFT
+}
+
+#[inline]
+pub fn s3_is_main(stamp: u32) -> bool {
+	stamp & S3_MAIN != 0
+}
+
+#[inline]
+pub fn s3_age(now: u32, stamp: u32) -> u32 {
+	now.wrapping_sub(stamp) & S3_TIME
+}
+
+/// q3: a hit's stamp: the counter plus one, at most 3; everything else kept.
+#[inline]
+pub fn s3_bump(stamp: u32) -> u32 {
+	if s3_freq(stamp) >= 3 { stamp } else { stamp + (1 << S3_FREQ_SHIFT) }
+}
+
+/// q3: a re-queued stamp: main (or small), counter `freq` (at most 3), queue time `now`, the promotion flag kept.
+#[inline]
+pub fn s3_requeue(stamp: u32, main: bool, freq: u32, now: u32) -> u32 {
+	(stamp & LRU_FLAG) | (if main { S3_MAIN } else { 0 }) | (freq.min(3) << S3_FREQ_SHIFT) | (now & S3_TIME)
+}
+
+struct SmallEntry {
+	key: u64,
+	time: u32,
+	bytes: u32,
+}
+
+const S3_RINGS: usize = 256;
+
+fn s3_rings() -> &'static [parking_lot::Mutex<VecDeque<SmallEntry>>] {
+	static R: OnceLock<Box<[parking_lot::Mutex<VecDeque<SmallEntry>>]>> = OnceLock::new();
+
+	R.get_or_init(|| (0..S3_RINGS).map(|_| parking_lot::Mutex::new(VecDeque::new())).collect())
+}
+
+static S3_SMALL_BYTES: AtomicI64 = AtomicI64::new(0);
+static S3_SMALL_LEN: AtomicI64 = AtomicI64::new(0);
+static S3_POP: AtomicUsize = AtomicUsize::new(0);
+
+/// q3: the bytes small's FIFO holds, as charged when pushed (an entry whose item is gone counts until popped).
+#[inline]
+pub fn s3_small_bytes() -> i64 {
+	S3_SMALL_BYTES.load(Relaxed)
+}
+
+/// q3: a new item's stamp: main when its key is in the ghost (the slot is cleared), else small -- pushed on small's
+/// FIFO with `bytes`, its charged size.
+pub fn s3_admit(key: u64, bytes: u64) -> u32 {
+	let time = now() & S3_TIME;
+
+	if s3_ghost_take(key) {
+		count(Stat::S3GhostHits, 1);
+		return S3_MAIN | time;
+	}
+
+	let bytes = bytes.min(u64::from(u32::MAX)) as u32;
+
+	s3_rings()[(key >> 40) as usize % S3_RINGS].lock().push_back(SmallEntry { key, time, bytes });
+	S3_SMALL_BYTES.fetch_add(i64::from(bytes), Relaxed);
+	S3_SMALL_LEN.fetch_add(1, Relaxed);
+	count(Stat::S3SmallPushed, 1);
+	time
+}
+
+/// q3: small's next entry, `(key, queue time)`: the rings' heads round robin, so about the oldest. Its bytes leave
+/// `s3_small_bytes` here, whatever its item has become.
+pub fn s3_pop_small() -> Option<(u64, u32)> {
+	let rings = s3_rings();
+
+	for _ in 0..S3_RINGS {
+		let i = S3_POP.fetch_add(1, Relaxed) % S3_RINGS;
+		let entry = rings[i].lock().pop_front();
+
+		if let Some(e) = entry {
+			S3_SMALL_BYTES.fetch_sub(i64::from(e.bytes), Relaxed);
+			S3_SMALL_LEN.fetch_sub(1, Relaxed);
+			return Some((e.key, e.time));
+		}
+	}
+
+	None
+}
+
+static S3_GHOST: OnceLock<Box<[AtomicU16]>> = OnceLock::new();
+
+#[inline]
+fn s3_ghost_slot(ghost: &[AtomicU16], key: u64) -> (usize, u16) {
+	((key as usize) & (ghost.len() - 1), ((key >> 48) as u16) | 1)
+}
+
+/// q3: an evicted small item's key enters the ghost. The first call sizes it: `objects` (the live count) rounded up
+/// to a power of two, or `PAPER_S3_GHOST_BITS`.
+pub fn s3_ghost_put(key: u64, objects: u64) {
+	let ghost = S3_GHOST.get_or_init(|| {
+		let slots = match config().and_then(|c| c.s3_ghost_bits) {
+			Some(bits) => 1usize << bits.clamp(10, 30),
+			None => (objects.max(1024) as usize).next_power_of_two(),
+		};
+
+		eprintln!("SAMPLED S3 ghost: {} slots ({} MiB) at {} objects", slots, (slots * 2) >> 20, objects);
+		(0..slots).map(|_| AtomicU16::new(0)).collect()
+	});
+	let (i, fp) = s3_ghost_slot(ghost, key);
+
+	ghost[i].store(fp, Relaxed);
+}
+
+fn s3_ghost_take(key: u64) -> bool {
+	let Some(ghost) = S3_GHOST.get() else { return false };
+	let (i, fp) = s3_ghost_slot(ghost, key);
+
+	ghost[i].load(Relaxed) == fp && ghost[i].compare_exchange(fp, 0, Relaxed, Relaxed).is_ok()
+}
+
+pub fn s3_ghost_slots() -> usize {
+	S3_GHOST.get().map_or(0, |g| g.len())
+}
+
+#[cfg(test)]
+mod s3_tests {
+	use super::*;
+
+	#[test]
+	fn s3_stamp_fields() {
+		let s = s3_requeue(LRU_FLAG, true, 2, 1234);
+
+		assert!(s3_is_main(s));
+		assert_eq!(s3_freq(s), 2);
+		assert_eq!(s & S3_TIME, 1234);
+		assert_ne!(s & LRU_FLAG, 0, "the flag is kept");
+
+		let b = s3_bump(s3_bump(s));
+
+		assert_eq!(s3_freq(b), 3, "the counter stops at 3");
+		assert_eq!(b & !S3_FREQ, s & !S3_FREQ, "a hit changes only the counter");
+
+		let small = s3_requeue(0, false, 9, 7);
+
+		assert!(!s3_is_main(small));
+		assert_eq!(s3_freq(small), 3, "a counter is at most 3");
+		assert_eq!(s3_age(10, small), 3);
+		assert_eq!(s3_age(2, s3_requeue(0, true, 0, S3_TIME)), 3, "the time wraps in 28 bits");
+	}
+
+	#[test]
+	fn s3_ghost_sends_a_returning_key_to_main_once() {
+		let key = 0xABCD_0000_0000_1235u64;
+
+		assert_eq!(s3_admit(key ^ 0x10, 100) & S3_MAIN, 0, "an unknown key goes to small");
+		s3_ghost_put(key, 4096);
+		assert_ne!(s3_admit(key, 100) & S3_MAIN, 0, "a ghost key goes to main");
+		assert_eq!(s3_admit(key, 100) & S3_MAIN, 0, "the ghost slot is used once");
+	}
+
+	#[test]
+	fn s3_small_fifo_returns_what_it_was_given() {
+		let a = 0x1111_0000_0000_0001u64;
+		let b = 0x2222_0000_0000_0003u64;
+
+		s3_admit(a, 10);
+		s3_admit(b, 20);
+
+		let mut seen = (false, false);
+
+		for _ in 0..100_000 {
+			match s3_pop_small() {
+				Some((k, _)) if k == a => seen.0 = true,
+				Some((k, _)) if k == b => seen.1 = true,
+				Some(_) => {},
+				None => break,
+			}
+		}
+
+		assert!(seen.0 && seen.1, "both pushed keys come back");
 	}
 }

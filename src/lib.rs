@@ -2619,6 +2619,16 @@ where
 	fn sampled_fixed_tier(&self, cfg: &crate::sampled::Config, sizes: &crate::gate::Sizes, tier: Tier) -> Tier {
 		use crate::sampled::{self, Stat};
 
+		// q3: three-queue S3-FIFO: every new item is built slow (small and main are slow); the fast tier is the hot
+		// pool, which only promotions fill.
+		if sampled::s3() {
+			if tier == Tier::Fast {
+				sampled::count(Stat::StaticSlowSets, 1);
+			}
+
+			return Tier::Slow;
+		}
+
 		if !cfg.fixed || tier != Tier::Fast {
 			return tier;
 		}
@@ -2681,6 +2691,12 @@ where
 	#[cfg(feature = "tiered_object_map")]
 	fn sampled_evict_one(&self, n: usize) -> bool {
 		use crate::sampled::{self, Stat};
+
+		// q3: three-queue S3-FIFO's own rules (`crate::sampled_room::s3_evict_one`).
+		#[cfg(feature = "hybrid_cache_common")]
+		if sampled::s3() {
+			return crate::sampled_room::s3_evict_one(&self.objects, &self.status, &self.overhead_manager, n);
+		}
 
 		// st: static placement (`PAPER_SAMPLED_STATIC=1`): the oldest of both tables' samples, whatever its tier.
 		if sampled::fixed() {
@@ -2961,9 +2977,15 @@ where
 		let key_heap = object.key_heap_bytes();
 		let mut old_key_heap = 0;
 
-		// sl: a new item's access stamp (`crate::sampled`): now.
+		// sl: a new item's access stamp (`crate::sampled`): now. q3: under S3-FIFO, small's FIFO or -- a key in the
+		// ghost -- main (`crate::sampled::s3_admit`).
 		if crate::sampled::on() {
-			object.value().set_stamp(crate::sampled::new_stamp());
+			let stamp = match crate::sampled::s3() {
+				true => crate::sampled::s3_admit(hashed_key, base_size as u64),
+				false => crate::sampled::new_stamp(),
+			};
+
+			object.value().set_stamp(stamp);
 		}
 
 		let old_object_info = self.objects

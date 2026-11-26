@@ -68,7 +68,9 @@ pub(crate) fn fast_mark(status: &StatusRef, frac: f64) -> i64 {
 
 /// Demotes the fast tier's sampled oldest, as `PaperCache::sampled_demote_one`. `false` when the sample found nothing.
 pub(crate) fn demote_one<K: Clone, V>(objects: &ObjectMapRef<K, V>, status: &StatusRef, n: usize) -> bool {
-	let Some((key, rank, read)) = pick(objects, Tier::Fast, n, sampled::now()) else {
+	// q3: the hot pool's own CLOCK (`s3_hot_victim`).
+	let picked = if sampled::s3() { s3_hot_victim(objects, n) } else { pick(objects, Tier::Fast, n, sampled::now()) };
+	let Some((key, rank, read)) = picked else {
 		sampled::count(Stat::DemoteEmpty, 1);
 		return false;
 	};
@@ -94,6 +96,11 @@ pub(crate) fn evict_one<K: 'static + Eq + TypeSize, V>(
 	overhead_manager: &OverheadManagerRef,
 	n: usize,
 ) -> bool {
+	// q3: three-queue S3-FIFO's own rules.
+	if sampled::s3() {
+		return s3_evict_one(objects, status, overhead_manager, n);
+	}
+
 	// st: static placement (`PAPER_SAMPLED_STATIC=1`): the oldest of both tables' samples, whatever its tier.
 	if sampled::fixed() {
 		let Some((key, _rank, tier, read)) = objects.sample_oldest_any(n, sampled::rand(), sampled::now()) else {
@@ -207,4 +214,137 @@ pub(crate) fn bg_pass<K: 'static + Eq + TypeSize + Clone, V>(
 	}
 
 	did
+}
+
+/// q3: one eviction under three-queue S3-FIFO (`crate::sampled`, `PAPER_SAMPLED_POLICY=s3`): small's oldest while
+/// small holds more than its share (moved to main -- a bit -- when it was hit, else evicted into the ghost), else
+/// main's sampled oldest (re-queued with one hit spent while it has hits, else evicted). After 64 small entries or
+/// `PAPER_S3_TRIES` main samples without a victim, the oldest of both tables' samples goes, whatever its queue
+/// (`s3_fallback`). `false` when nothing at all was found.
+pub(crate) fn s3_evict_one<K: 'static + Eq + TypeSize, V>(
+	objects: &ObjectMapRef<K, V>,
+	status: &StatusRef,
+	overhead_manager: &OverheadManagerRef,
+	n: usize,
+) -> bool {
+	let Some(cfg) = sampled::config() else { return false };
+	let now = sampled::now();
+	let small_cap = (status.max_size() as f64 * cfg.s3_small) as i64;
+	let evict = |key: HashedKey, stat: Stat| match erase_sized(objects, status, overhead_manager, Some(EraseKey::Hashed(key))) {
+		Ok(_) => {
+			status.record_hybrid_eviction();
+			sampled::count(Stat::Evicted, 1);
+			sampled::count(stat, 1);
+			true
+		},
+		Err(_) => {
+			sampled::count(Stat::EvictNoop, 1);
+			false
+		},
+	};
+
+	if sampled::s3_small_bytes() > small_cap {
+		for _ in 0..64 {
+			let Some((key, time)) = sampled::s3_pop_small() else { break };
+			// 0: gone, or no longer this entry's item; 1: moved to main; 2: to evict. The map's read guard is
+			// dropped before an erase takes the write lock.
+			let what = objects.get_ref(&key).map_or(0u8, |object| {
+				let stamp = object.value().stamp();
+
+				if sampled::s3_is_main(stamp) || stamp & sampled::S3_TIME != time {
+					return 0;
+				}
+
+				if sampled::s3_freq(stamp) >= cfg.s3_move {
+					object.value().set_stamp(sampled::s3_requeue(stamp, true, sampled::s3_freq(stamp), now));
+					return 1;
+				}
+
+				2
+			});
+
+			match what {
+				0 => sampled::count(Stat::S3SmallStale, 1),
+				1 => sampled::count(Stat::S3SmallToMain, 1),
+				_ => {
+					if evict(key, Stat::S3SmallEvicted) {
+						sampled::s3_ghost_put(key, status.live_num_objects());
+					}
+
+					return true;
+				},
+			}
+		}
+	}
+
+	for _ in 0..cfg.s3_tries {
+		let Some((key, rank, read)) = objects.sample_oldest(Tier::Slow, n, sampled::rand(), now) else { break };
+
+		sampled::count(Stat::EvictSamples, read as u64);
+
+		if rank == 0 {
+			sampled::count(Stat::S3MainEmpty, 1);
+			continue;
+		}
+
+		let spared = objects.get_ref(&key).is_some_and(|object| {
+			let stamp = object.value().stamp();
+			let freq = sampled::s3_freq(stamp);
+
+			freq > 0 && {
+				object.value().set_stamp(sampled::s3_requeue(stamp, true, freq - 1, now));
+				true
+			}
+		});
+
+		if spared {
+			sampled::count(Stat::S3MainReinserted, 1);
+			continue;
+		}
+
+		evict(key, Stat::S3MainEvicted);
+		return true;
+	}
+
+	let Some((key, _rank, _tier, read)) = objects.sample_oldest_any(n, sampled::rand(), now) else {
+		sampled::count(Stat::EvictEmpty, 1);
+		return false;
+	};
+
+	sampled::count(Stat::EvictSamples, read as u64);
+	evict(key, Stat::S3Fallback);
+	true
+}
+
+/// q3: the hot pool's victim, for a promotion's room: the fast tier's sampled oldest (by queue time); one with hits
+/// left is spared -- one spent, time now: CLOCK -- and the next sample tried, 16 at most, then the last one goes.
+fn s3_hot_victim<K, V>(objects: &ObjectMapRef<K, V>, n: usize) -> Option<(HashedKey, u32, usize)> {
+	let now = sampled::now();
+	let mut read = 0;
+	let mut last = None;
+
+	for _ in 0..16 {
+		let Some((key, rank, got)) = objects.sample_oldest(Tier::Fast, n, sampled::rand(), now) else { break };
+
+		read += got;
+
+		let spared = objects.get_ref(&key).is_some_and(|object| {
+			let stamp = object.value().stamp();
+			let freq = sampled::s3_freq(stamp);
+
+			freq > 0 && {
+				object.value().set_stamp(sampled::s3_requeue(stamp, true, freq - 1, now));
+				true
+			}
+		});
+
+		if !spared {
+			return Some((key, rank, read));
+		}
+
+		sampled::count(Stat::S3HotSpared, 1);
+		last = Some((key, rank));
+	}
+
+	last.map(|(key, rank)| (key, rank, read))
 }
