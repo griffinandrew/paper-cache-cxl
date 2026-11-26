@@ -708,6 +708,84 @@ fn prefetch_slow_env() -> bool {
 	})
 }
 
+/// cpc: one 64-byte line of the DRAM copy cache (`SPLIT_COPY_CACHE_MB`): [`COPY_WAYS`] ways, each a key and a
+/// bitwise copy of its row's object. Written only under the shard's write lock.
+#[repr(C, align(64))]
+struct CopyLine<K, V> {
+	ways: [CopyWay<K, V>; COPY_WAYS],
+}
+
+/// cpc: one way of a [`CopyLine`].
+#[repr(C)]
+struct CopyWay<K, V> {
+	/// The row's key; [`COPY_EMPTY`] when the way holds nothing.
+	key: HashedKey,
+	/// A bitwise copy of the row's object: never dropped (the row owns the object) and valid exactly while `key` is
+	/// set, because every change to the row's object clears `key` first, under the same write lock.
+	object: core::mem::MaybeUninit<Object<K, V>>,
+}
+
+/// cpc: ways per copy line.
+const COPY_WAYS: usize = 4;
+
+/// cpc: an empty way's key (a key that hashes to 0 is never copied).
+const COPY_EMPTY: HashedKey = 0;
+
+/// cpc: a shard's copy lines, every way empty; no allocation when `lines` is 0.
+fn copy_array<K, V>(dram: &Counted<Global>, lines: usize) -> DramVec<CopyLine<K, V>> {
+	let mut copy = DramVec::with_capacity_in(lines, dram.clone());
+
+	for _ in 0..lines {
+		copy.push(CopyLine { ways: core::array::from_fn(|_| CopyWay { key: COPY_EMPTY, object: core::mem::MaybeUninit::uninit() }) });
+	}
+
+	copy
+}
+
+/// cpc: the copy line `key` maps to, of `1 << bits` (a multiplicative hash's high bits, apart from the shard's and
+/// hashbrown's bits).
+#[inline]
+fn copy_index_of(key: HashedKey, bits: u32) -> usize {
+	if bits == 0 {
+		0
+	} else {
+		(key.wrapping_mul(0xD6E8_FEB8_6659_FD93) >> (64 - bits)) as usize
+	}
+}
+
+/// cpc: `SPLIT_COPY_CACHE_MB=<MiB>`, read once: the copy cache's DRAM bytes, all shards together (0: off).
+fn copy_cache_env_bytes() -> u64 {
+	static BYTES: OnceLock<u64> = OnceLock::new();
+
+	*BYTES.get_or_init(|| match std::env::var("SPLIT_COPY_CACHE_MB").ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()) {
+		Some(v) => (v.parse::<f64>().expect("SPLIT_COPY_CACHE_MB: MiB") * 1_048_576.0) as u64,
+		None => 0,
+	})
+}
+
+/// cpc: copy lines a shard for `bytes` over `amount` shards (a power of two, at least 1; 0 when off or refused).
+fn copy_lines_for<K, V>(config: &SplitConfig, amount: usize, bytes: u64) -> usize {
+	if bytes == 0 {
+		return 0;
+	}
+
+	let object = core::mem::size_of::<Object<K, V>>();
+	let fits = object == 8 && core::mem::size_of::<CopyLine<K, V>>() == 64;
+
+	if !(config.all_cxl && !config.buckets && !config.f14 && config.bucket_slots.is_none() && fits) {
+		eprintln!("COPYCACHE refused: needs SPLIT_ALL_CXL=1 on hashbrown tables and 8-byte objects (all_cxl={} buckets={} f14={} slots={:?} object={object} B)", config.all_cxl, config.buckets, config.f14, config.bucket_slots);
+		return 0;
+	}
+
+	let per_shard = (bytes / 64 / amount as u64).max(1);
+	let lines = 1usize << (63 - per_shard.leading_zeros());
+
+	static SAID: std::sync::Once = std::sync::Once::new();
+	SAID.call_once(|| eprintln!("COPYCACHE on: {lines} lines x {amount} shards = {} B DRAM, {COPY_WAYS} ways, random eviction", lines * amount * 64));
+
+	lines
+}
+
 /// How many of `amount` shards `pct` percent is, rounded to nearest.
 fn dram_shard_count(pct: u8, amount: usize) -> usize {
 	(amount * pct as usize + 50) / 100
@@ -894,6 +972,13 @@ struct ShardCounters {
 	b8_false_tail: AtomicU64,
 	b8_tail_reads: AtomicU64,
 	b8_fast_tail_hits: AtomicU64,
+	/// cpc: reads answered by the copy cache; copies made; copies a fill overwrote; copies dropped because their
+	/// row changed or went; cold reads whose copy was skipped (the write lock was taken).
+	copy_hits: AtomicU64,
+	copy_fills: AtomicU64,
+	copy_evictions: AtomicU64,
+	copy_invalidations: AtomicU64,
+	copy_fill_skips: AtomicU64,
 }
 
 #[inline]
@@ -957,6 +1042,12 @@ pub struct Shard<K, V> {
 	hb_slow: HbResizes,
 	/// `SplitConfig::bucket_slots`: the shard's one table.
 	b8: Option<B8Pair<K, V>>,
+	/// cpc: the DRAM copy cache's lines (`SPLIT_COPY_CACHE_MB`; empty when off), a power of two of them.
+	copy: DramVec<CopyLine<K, V>>,
+	/// cpc: log2 of the copy lines.
+	copy_bits: u32,
+	/// cpc: random eviction's generator, advanced under the write lock.
+	copy_rng: u64,
 }
 
 /// The most buckets one sweep visits beyond four per row it must spill.
@@ -1066,9 +1157,12 @@ impl<K, V> Shard<K, V> {
 		hints: &[Arc<TableHint>; 2],
 		ctrl: &Option<Arc<CtrlSplit>>,
 		dram_only: bool,
+		copy_lines: usize,
+		seed: u64,
 	) -> Self {
 		let dram = Counted { inner: Global, bytes: fast_bytes.clone() };
 		let slow = SlowAlloc::for_rows::<Row<K, V>>(Counted { inner: crate::numa_alloc::IndexSlow, bytes: slow_bytes.clone() }, ctrl.clone());
+		let copy = copy_array::<K, V>(&dram, copy_lines);
 
 		Shard {
 			fast: HashTable::new_in(Hinted { inner: dram.clone(), hint: hints[0].clone() }),
@@ -1095,10 +1189,103 @@ impl<K, V> Shard<K, V> {
 				.with_chunks(config.bucket_chunks)
 				.with_chunk_pack(config.bucket_pack)
 				.with_dram_only(dram_only),
+			copy,
+			copy_bits: copy_lines.max(1).trailing_zeros(),
+			copy_rng: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
 			dram,
 			counters: ShardCounters::default(),
 			home,
 		}
+	}
+
+	/// cpc: the copy line `key` maps to.
+	#[inline]
+	fn copy_index(&self, key: HashedKey) -> usize {
+		copy_index_of(key, self.copy_bits)
+	}
+
+	/// cpc: `key`'s object from the copy cache, if a way of its line holds it. Under the read lock.
+	#[inline]
+	fn copy_find(&self, key: HashedKey) -> Option<&Object<K, V>> {
+		if self.copy.is_empty() || key == COPY_EMPTY {
+			return None;
+		}
+
+		let line = &self.copy[self.copy_index(key)];
+
+		for way in &line.ways {
+			if way.key == key {
+				// SAFETY: a way's key is set only together with its object (`copy_fill`), and cleared
+				// (`copy_forget`, `copy_clear`) under the write lock before the row's object changes or goes. The
+				// caller holds this shard, so the row and its object are alive and unchanged while the borrow lasts.
+				return Some(unsafe { way.object.assume_init_ref() });
+			}
+		}
+
+		None
+	}
+
+	/// cpc: copies `key`'s row's object into its line: an empty way first, else a random one. Under the write lock.
+	/// Whether it copied.
+	fn copy_fill(&mut self, key: HashedKey) -> bool {
+		if self.copy.is_empty() || key == COPY_EMPTY {
+			return false;
+		}
+
+		let Some((_, object)) = self.find(key) else { return false };
+		// SAFETY: a bitwise copy that is never dropped (`MaybeUninit`): the row keeps owning the object.
+		let copy = core::mem::MaybeUninit::new(unsafe { core::ptr::read(object) });
+
+		let index = self.copy_index(key);
+		self.copy_rng = self.copy_rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+		let random = (self.copy_rng >> 62) as usize;
+		let line = &mut self.copy[index];
+
+		if line.ways.iter().any(|way| way.key == key) {
+			return false;
+		}
+
+		let way = line.ways.iter().position(|way| way.key == COPY_EMPTY).unwrap_or(random);
+
+		if line.ways[way].key != COPY_EMPTY {
+			bump(&self.counters.copy_evictions);
+		}
+
+		line.ways[way] = CopyWay { key, object: copy };
+		bump(&self.counters.copy_fills);
+
+		true
+	}
+
+	/// cpc: drops `key`'s copy, if any. Under the write lock, before the row's object changes or goes.
+	#[inline]
+	fn copy_forget(&mut self, key: HashedKey) {
+		if self.copy.is_empty() || key == COPY_EMPTY {
+			return;
+		}
+
+		let index = self.copy_index(key);
+
+		for way in self.copy[index].ways.iter_mut() {
+			if way.key == key {
+				way.key = COPY_EMPTY;
+				bump(&self.counters.copy_invalidations);
+			}
+		}
+	}
+
+	/// cpc: drops every copy. Under the write lock.
+	fn copy_clear(&mut self) {
+		for line in self.copy.iter_mut() {
+			for way in line.ways.iter_mut() {
+				way.key = COPY_EMPTY;
+			}
+		}
+	}
+
+	/// cpc: ways holding a copy.
+	fn copy_valid(&self) -> u64 {
+		self.copy.iter().map(|line| line.ways.iter().filter(|way| way.key != COPY_EMPTY).count() as u64).sum()
 	}
 
 	/// A read's own bucket lookup: counts what it touched past the head.
@@ -1130,7 +1317,8 @@ impl<K, V> Shard<K, V> {
 	/// counts what it found and sets a warm row's access bit.
 	#[inline]
 	fn lookup(&self, key: HashedKey, count: bool) -> Option<(Found, &Row<K, V>)> {
-		let fast = self.fast.find_bucket_index(key, eq(key));
+		// cpc: an all-CXL shard never allocates a DRAM table: nothing to probe there.
+		let fast = if self.home == RowHome::Cxl { None } else { self.fast.find_bucket_index(key, eq(key)) };
 
 		#[cfg(feature = "get_stages")]
 		crate::get_stages::mark(crate::get_stages::FAST_PROBE);
@@ -1333,6 +1521,8 @@ impl<K, V> Shard<K, V> {
 	/// [`shrink_if_sparse`]). The warm count is the caller's to keep.
 	#[inline]
 	fn remove_from(&mut self, tier: Tier, key: HashedKey) -> Option<Row<K, V>> {
+		self.copy_forget(key);
+
 		if let Some(pair) = self.f14.as_mut() {
 			let rk = pair.rehash.as_deref()?;
 			let hash = |object: &Object<K, V>| rk.rehash(object);
@@ -1638,6 +1828,8 @@ impl<K, V> Shard<K, V> {
 	/// The row's own removal, from whichever table holds it, if `pred` holds
 	/// of it: the check and the removal under the caller's write lock.
 	fn take_if(&mut self, key: HashedKey, pred: impl FnOnce(&Object<K, V>) -> bool) -> Option<Object<K, V>> {
+		self.copy_forget(key);
+
 		if let Some(pair) = self.b8.as_mut() {
 			let rk = pair.rehash.as_deref()?;
 			let hash = |object: &Object<K, V>| rk.rehash(object);
@@ -1732,6 +1924,9 @@ struct Slot<K, V> {
 	/// [`TieredObjectMap::prefetch_rows`]: after the shard, off the lock's
 	/// line, which every access writes.
 	hints: [Arc<TableHint>; 2],
+	/// cpc: the address of the shard's first copy line (0: no copy cache), fixed for the map's life: the copy line
+	/// is prefetched before the lock.
+	copy_base: usize,
 }
 
 /// The heat thread's state (`SplitConfig::heat_ms`): its scores, which shards
@@ -1781,6 +1976,9 @@ pub struct TieredObjectMap<K, V> {
 	/// Warm rows allowed, all shards together ([`SplitConfig::warm_rows`] at
 	/// construction, [`TieredObjectMap::set_warm_budget`] after).
 	warm_budget: AtomicU64,
+	/// cpc: copy lines a shard (0: no copy cache), and their log2.
+	copy_lines: usize,
+	copy_bits: u32,
 }
 
 /// What [`TieredObjectMap::audit`] found: rows per table, and the rows filed
@@ -1839,6 +2037,15 @@ pub struct SplitStats {
 	pub warm_hits: u64,
 	/// Reads that found a cold row (in the slow table).
 	pub cold_hits: u64,
+	/// cpc: the copy cache: lines (all shards), their DRAM bytes, ways holding a copy now, and the counters.
+	pub copy_lines: u64,
+	pub copy_bytes: u64,
+	pub copy_valid: u64,
+	pub copy_hits: u64,
+	pub copy_fills: u64,
+	pub copy_evictions: u64,
+	pub copy_invalidations: u64,
+	pub copy_fill_skips: u64,
 	/// Reads the tags answered "absent" with no slow-table read.
 	pub tag_skips: u64,
 	/// Reads whose tag matched but whose key the slow table did not hold.
@@ -2020,7 +2227,14 @@ impl<K, V> TieredObjectMap<K, V> {
 
 	/// `amount` shards (a power of two, at least 2) under `config`.
 	pub fn with_config(amount: usize, config: SplitConfig) -> Self {
+		Self::with_config_copy(amount, config, copy_cache_env_bytes())
+	}
+
+	/// cpc: [`Self::with_config`] with a DRAM copy cache of `copy_bytes` in all (0: none; refused unless
+	/// `config.all_cxl` on hashbrown tables).
+	pub fn with_config_copy(amount: usize, config: SplitConfig, copy_bytes: u64) -> Self {
 		assert!(amount >= 2 && amount.is_power_of_two(), "shard amount must be a power of two >= 2");
+		let copy_lines = copy_lines_for::<K, V>(&config, amount, copy_bytes);
 
 		let fast_bytes = Arc::new(AtomicI64::new(0));
 		let slow_bytes = Arc::new(AtomicI64::new(0));
@@ -2031,9 +2245,10 @@ impl<K, V> TieredObjectMap<K, V> {
 				let home = config.home(index, amount);
 				let hints = [Arc::new(TableHint::default()), Arc::new(TableHint::default())];
 				let dram_only = config.buckets && config.bucket_dram_pct.is_some_and(|pct| index < dram_shard_count(pct, amount));
-				let shard = Shard::new(&fast_bytes, &slow_bytes, config, home, &hints, &ctrl, dram_only);
+				let shard = Shard::new(&fast_bytes, &slow_bytes, config, home, &hints, &ctrl, dram_only, copy_lines, index as u64);
+				let copy_base = if copy_lines == 0 { 0 } else { shard.copy.as_ptr() as usize };
 
-				Padded(Slot { heat: AtomicU64::new(0), lock: RwLock::new(shard), hints })
+				Padded(Slot { heat: AtomicU64::new(0), lock: RwLock::new(shard), hints, copy_base })
 			})
 			.collect::<Vec<_>>()
 			.into_boxed_slice();
@@ -2053,13 +2268,15 @@ impl<K, V> TieredObjectMap<K, V> {
 			shards,
 			shift: 64 - amount.trailing_zeros(),
 			heat: Mutex::new(heat),
-			prefetch_slow: prefetch_slow_env() && !config.whole_shards() && !config.buckets && !config.f14 && config.bucket_slots.is_none(),
+			prefetch_slow: prefetch_slow_env() && (!config.whole_shards() || config.all_cxl) && !config.buckets && !config.f14 && config.bucket_slots.is_none(),
 			ctrl_split: ctrl,
 			fast_bytes,
 			slow_bytes,
 			moves: AtomicU64::new(0),
 			config,
 			warm_budget: AtomicU64::new(config.warm_rows),
+			copy_lines,
+			copy_bits: copy_lines.max(1).trailing_zeros(),
 		};
 
 		#[cfg(test)]
@@ -2605,6 +2822,11 @@ impl<K, V> TieredObjectMap<K, V> {
 			prefetch_table::<Row<K, V>>(&slot.hints[1], key);
 		}
 
+		// cpc: the key's copy line, also before the lock.
+		if self.copy_lines != 0 {
+			crate::read_path::prefetch_lines(slot.copy_base + copy_index_of(key, self.copy_bits) * 64, 1);
+		}
+
 		&slot.lock
 	}
 
@@ -2708,10 +2930,25 @@ impl<K, V> TieredObjectMap<K, V> {
 		}
 
 		let mut cold = false;
+		// cpc: the DRAM copy cache first; a copy is always its row's current object (`Shard::copy_find`).
+		let copy_on = self.copy_lines != 0;
+		let mut copied = false;
 
 		let found = RwLockReadGuard::try_map(lock.read(), |shard| {
 			#[cfg(feature = "get_stages")]
 			crate::get_stages::mark(crate::get_stages::LOCK);
+
+			if copy_on {
+				if let Some(object) = shard.copy_find(key) {
+					copied = true;
+					bump(&shard.counters.copy_hits);
+
+					#[cfg(feature = "get_stages")]
+					crate::get_stages::mark(crate::get_stages::FAST_PROBE);
+
+					return Some(object);
+				}
+			}
 
 			shard.lookup(key, true).map(|(found, row)| {
 				cold = found == Found::Cold;
@@ -2719,6 +2956,30 @@ impl<K, V> TieredObjectMap<K, V> {
 			})
 		})
 		.ok()?;
+
+		if copy_on {
+			if copied || !cold {
+				return Some(found);
+			}
+
+			// A row found on CXL: copy it into DRAM under the write lock, if that is free at once (else no copy this
+			// time), then read again under the downgraded lock -- the key may have gone in between.
+			drop(found);
+
+			let guard = match lock.try_write() {
+				Some(mut shard) => {
+					shard.copy_fill(key);
+					RwLockWriteGuard::downgrade(shard)
+				},
+				None => {
+					let shard = lock.read();
+					bump(&shard.counters.copy_fill_skips);
+					shard
+				},
+			};
+
+			return RwLockReadGuard::try_map(guard, |shard| shard.copy_find(key).or_else(|| shard.find(key).map(|(_, object)| object))).ok();
+		}
 
 		if !cold || !self.config.rewarm {
 			return Some(found);
@@ -2749,6 +3010,7 @@ impl<K, V> TieredObjectMap<K, V> {
 	pub fn get_mut_ref(&self, key: &HashedKey) -> Option<TieredRefMut<'_, K, V>> {
 		let key = *key;
 		let mut guard = self.shard(key).write();
+		guard.copy_forget(key);
 		let (table, object) = guard.find_ptr(key)?;
 		// SAFETY: see `TieredRefMut::object`.
 		let old = unsafe { object.as_ref() }.value().tier();
@@ -2773,6 +3035,7 @@ impl<K, V> TieredObjectMap<K, V> {
 		let new = object.value().tier();
 		let share = self.warm_share();
 		let mut shard = self.shard(key).write();
+		shard.copy_forget(key);
 
 		if let Some(pair) = shard.b8.as_mut() {
 			let rk = pair.rehash.as_deref().expect(NO_REHASH);
@@ -3237,6 +3500,14 @@ impl<K, V> TieredObjectMap<K, V> {
 			}
 			stats.warm_hits += get(&counters.warm_hits);
 			stats.cold_hits += get(&counters.cold_hits);
+			stats.copy_lines += shard.copy.len() as u64;
+			stats.copy_bytes += vec_bytes(&shard.copy);
+			stats.copy_valid += shard.copy_valid();
+			stats.copy_hits += get(&counters.copy_hits);
+			stats.copy_fills += get(&counters.copy_fills);
+			stats.copy_evictions += get(&counters.copy_evictions);
+			stats.copy_invalidations += get(&counters.copy_invalidations);
+			stats.copy_fill_skips += get(&counters.copy_fill_skips);
 			stats.tag_skips += get(&counters.tag_skips);
 			stats.tag_false_positives += get(&counters.tag_false_positives);
 			stats.spills += get(&counters.spills);
@@ -3300,6 +3571,7 @@ impl<K, V> TieredObjectMap<K, V> {
 
 		for shard in self.shards.iter() {
 			let mut shard = shard.0.lock.write();
+			shard.copy_clear();
 
 			let mut count = |row: &mut Row<K, V>| {
 				cleared.objects += 1;
@@ -3411,7 +3683,7 @@ impl<K, V> TieredObjectMap<K, V> {
 			let shard = shard.0.lock.read();
 			// The fast side's counter also carries the shard's tags and access
 			// bits (DRAM metadata like the fast table).
-			let own = shard.tags.as_ref().map_or(0, TagFilter::bytes) + vec_bytes(&shard.touched);
+			let own = shard.tags.as_ref().map_or(0, TagFilter::bytes) + vec_bytes(&shard.touched) + vec_bytes(&shard.copy);
 
 			// A slow table split by `SplitConfig::ctrl_dram` ([`SlowAlloc`]): its
 			// control pages are DRAM, its row pages the slow node's.

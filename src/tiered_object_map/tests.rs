@@ -1696,3 +1696,244 @@ fn icx_sample_oldest_any_reads_all_cxl_and_whole_shard_maps() {
 		}
 	}
 }
+
+// ---------------------------------------------------------------------
+// cpc: the DRAM copy cache in front of an all-CXL index.
+// ---------------------------------------------------------------------
+
+fn copy_map(bytes: u64) -> Map {
+	Map::with_config_copy(4, SplitConfig { all_cxl: true, ..SplitConfig::ORIGINAL }, bytes)
+}
+
+/// An object whose bytes name its key and a version.
+fn keyed(k: u64, version: u64, tier: Tier) -> Object<u64, crate::TieredBuffer> {
+	let mut bytes = [0u8; LEN];
+	bytes[..8].copy_from_slice(&k.to_le_bytes());
+	bytes[8..16].copy_from_slice(&version.to_le_bytes());
+	Object::new_in(k, &bytes, tier, None)
+}
+
+/// The key and version a read of `k` finds.
+fn read_back(map: &Map, k: u64) -> Option<(u64, u64)> {
+	map.get_ref(&k).map(|object| {
+		let bytes = object.bytes();
+		let bytes: &[u8] = &bytes[..];
+		(u64::from_le_bytes(bytes[..8].try_into().unwrap()), u64::from_le_bytes(bytes[8..16].try_into().unwrap()))
+	})
+}
+
+#[test]
+fn cpc_the_second_read_comes_from_the_copy() {
+	let map = copy_map(64 * 1024);
+	assert_eq!(map.split_stats().copy_lines, 4 * 256);
+
+	for i in 0..200 {
+		assert!(map.insert(key(i), keyed(key(i), 1, Tier::Fast)).is_none());
+	}
+
+	for i in 0..200 {
+		assert_eq!(read_back(&map, key(i)), Some((key(i), 1)));
+	}
+
+	let first = map.split_stats();
+	assert_eq!((first.copy_hits, first.copy_fills, first.cold_hits, first.copy_evictions), (0, 200, 200, 0), "{first:?}");
+
+	for i in 0..200 {
+		assert_eq!(read_back(&map, key(i)), Some((key(i), 1)));
+	}
+
+	let second = map.split_stats();
+	assert_eq!((second.copy_hits, second.copy_fills, second.cold_hits, second.copy_valid), (200, 200, 200, 200), "{second:?}");
+	assert!(read_back(&map, 2).is_none());
+}
+
+#[test]
+fn cpc_a_changed_or_removed_object_is_never_served_from_a_stale_copy() {
+	let map = copy_map(64 * 1024);
+	let k = key(7);
+
+	map.insert(k, keyed(k, 1, Tier::Fast));
+	assert_eq!(read_back(&map, k), Some((k, 1)));
+	assert_eq!(read_back(&map, k), Some((k, 1)));
+	assert_eq!(map.split_stats().copy_hits, 1);
+
+	// An overwrite.
+	drop(map.insert(k, keyed(k, 2, Tier::Slow)));
+	assert_eq!(read_back(&map, k), Some((k, 2)));
+	assert_eq!(read_back(&map, k), Some((k, 2)));
+
+	// A change through the mutable handle.
+	let three = keyed(k, 3, Tier::Fast);
+	drop(map.get_mut_ref(&k).expect("present").set_data(three.value().clone()));
+	assert_eq!(read_back(&map, k), Some((k, 3)));
+	assert_eq!(read_back(&map, k), Some((k, 3)));
+
+	// The migration's swap.
+	let current = map.get_ref(&k).expect("present").value().clone();
+	let four = keyed(k, 4, Tier::Slow);
+	assert!(matches!(SwapValue::swap_value(&map, &k, &current, move |object| drop(object.set_data(four.value().clone()))), Swap::Swapped(())));
+	assert_eq!(read_back(&map, k), Some((k, 4)));
+	assert_eq!(read_back(&map, k), Some((k, 4)));
+
+	// The removals.
+	assert!(map.take_evict(&k).is_some());
+	assert!(read_back(&map, k).is_none());
+	map.insert(k, keyed(k, 5, Tier::Fast));
+	assert_eq!(read_back(&map, k), Some((k, 5)));
+	assert_eq!(read_back(&map, k), Some((k, 5)));
+	assert!(map.take_if(&k, |_| true).is_some());
+	assert!(read_back(&map, k).is_none());
+
+	let stats = map.split_stats();
+	assert!(stats.copy_invalidations >= 5 && stats.copy_hits >= 5, "{stats:?}");
+	assert_eq!(stats.copy_valid, 0, "{stats:?}");
+}
+
+#[test]
+fn cpc_clear_drops_every_copy() {
+	let map = copy_map(64 * 1024);
+
+	for i in 0..100 {
+		map.insert(key(i), keyed(key(i), 1, Tier::Fast));
+	}
+
+	for i in 0..100 {
+		assert!(read_back(&map, key(i)).is_some());
+	}
+
+	assert_eq!(map.split_stats().copy_valid, 100);
+	assert_eq!(map.clear_counted(|_| 0).objects, 100);
+	assert_eq!(map.split_stats().copy_valid, 0);
+
+	for i in 0..100 {
+		assert!(read_back(&map, key(i)).is_none());
+	}
+}
+
+#[test]
+fn cpc_random_eviction_in_a_tiny_cache_keeps_every_read_right() {
+	// Two lines a shard: eight ways for each shard's ~125 keys.
+	let map = copy_map(2 * 64 * 4);
+	assert_eq!(map.split_stats().copy_lines, 8);
+
+	for i in 0..500 {
+		map.insert(key(i), keyed(key(i), i, Tier::Fast));
+	}
+
+	for _ in 0..3 {
+		for i in 0..500 {
+			assert_eq!(read_back(&map, key(i)), Some((key(i), i)));
+		}
+	}
+
+	let stats = map.split_stats();
+	assert!(stats.copy_evictions > 0 && stats.copy_valid <= 8 * 4, "{stats:?}");
+	assert_eq!(stats.copy_hits + stats.cold_hits, 1_500, "{stats:?}");
+}
+
+#[test]
+fn cpc_off_unless_all_cxl() {
+	let map = Map::with_config_copy(4, SplitConfig::ORIGINAL, 64 * 1024);
+	assert_eq!(map.split_stats().copy_lines, 0);
+	map.insert(key(1), keyed(key(1), 1, Tier::Fast));
+	assert_eq!(read_back(&map, key(1)), Some((key(1), 1)));
+	assert_eq!(map.split_stats().copy_hits, 0);
+}
+
+#[test]
+fn cpc_concurrent_reads_and_writes_never_see_a_stale_or_foreign_object() {
+	use std::sync::{atomic::AtomicBool, Arc};
+
+	const KEYS: u64 = 256;
+	const WRITERS: u64 = 2;
+
+	// Four lines a shard: the copies are evicted all the time.
+	let map = Arc::new(copy_map(4 * 64 * 4));
+
+	for i in 0..KEYS {
+		map.insert(key(i), keyed(key(i), 0, Tier::Fast));
+	}
+
+	let stop = Arc::new(AtomicBool::new(false));
+
+	let readers: Vec<_> = (0..4u64)
+		.map(|r| {
+			let (map, stop) = (map.clone(), stop.clone());
+
+			std::thread::spawn(move || {
+				let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ (r + 1);
+				let mut reads = 0u64;
+
+				while !stop.load(Ordering::Relaxed) {
+					x ^= x << 13;
+					x ^= x >> 7;
+					x ^= x << 17;
+
+					let k = key(x % KEYS);
+
+					if let Some((got, _)) = read_back(&map, k) {
+						assert_eq!(got, k, "a read of {k:#x} found another key's object");
+					}
+
+					reads += 1;
+				}
+
+				reads
+			})
+		})
+		.collect();
+
+	let writers: Vec<_> = (0..WRITERS)
+		.map(|w| {
+			let map = map.clone();
+
+			std::thread::spawn(move || {
+				let mut x = 0xD6E8_FEB8_6659_FD93u64 ^ (w + 1);
+
+				for step in 0..60_000u64 {
+					x ^= x << 13;
+					x ^= x >> 7;
+					x ^= x << 17;
+
+					// Writer w alone writes the keys i % WRITERS == w, so its own reads must see its latest write.
+					let i = (x % (KEYS / WRITERS)) * WRITERS + w;
+					let k = key(i);
+					let v = step + 1;
+					let tier = if x & 1 == 0 { Tier::Fast } else { Tier::Slow };
+
+					match (x >> 8) % 4 {
+						0 => drop(map.insert(k, keyed(k, v, tier))),
+						1 => {
+							drop(map.take_evict(&k));
+							map.insert(k, keyed(k, v, tier));
+						},
+						2 => {
+							let current = map.get_ref(&k).expect("the owner keeps its keys").value().clone();
+							let next = keyed(k, v, tier);
+							let swapped = SwapValue::swap_value(&*map, &k, &current, move |object| drop(object.set_data(next.value().clone())));
+							assert!(matches!(swapped, Swap::Swapped(())));
+						},
+						_ => {
+							let next = keyed(k, v, tier);
+							drop(map.get_mut_ref(&k).expect("present").set_data(next.value().clone()));
+						},
+					}
+
+					assert_eq!(read_back(&map, k), Some((k, v)), "writer {w} read its own write of {k:#x} back stale");
+					assert_eq!(read_back(&map, k), Some((k, v)), "writer {w}, second read of {k:#x}");
+				}
+			})
+		})
+		.collect();
+
+	for writer in writers {
+		writer.join().expect("a writer failed");
+	}
+
+	stop.store(true, Ordering::Relaxed);
+	let reads: u64 = readers.into_iter().map(|reader| reader.join().expect("a reader failed")).sum();
+
+	let stats = map.split_stats();
+	assert!(reads > 0 && stats.copy_hits > 0 && stats.copy_evictions > 0 && stats.copy_invalidations > 0, "{stats:?}");
+	assert_eq!(map.len(), KEYS as usize);
+}
