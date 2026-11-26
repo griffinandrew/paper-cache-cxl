@@ -718,11 +718,10 @@ where
 		// sl: a hit's access stamp (`crate::sampled`), on the count's line the snapshot just wrote.
 		if crate::sampled::on() {
 			if let Some(value) = &snapshot {
-				if crate::sampled::lfu() {
-					value.touch(crate::sampled::lfu_hit(value.stamp(), crate::sampled::now()));
-				} else {
-					value.touch(crate::sampled::now());
-				}
+				let prev = value.stamp();
+
+				crate::sampled::set_prev(prev);
+				value.touch(crate::sampled::hit_stamp(prev, crate::sampled::now(), served == Some(Tier::Slow)));
 			}
 		}
 
@@ -802,11 +801,10 @@ where
 		// sl: a hit's access stamp (`crate::sampled`), on the count's line the snapshot just wrote.
 		if crate::sampled::on() {
 			if let Some(value) = &snapshot {
-				if crate::sampled::lfu() {
-					value.touch(crate::sampled::lfu_hit(value.stamp(), crate::sampled::now()));
-				} else {
-					value.touch(crate::sampled::now());
-				}
+				let prev = value.stamp();
+
+				crate::sampled::set_prev(prev);
+				value.touch(crate::sampled::hit_stamp(prev, crate::sampled::now(), served == Some(Tier::Slow)));
 			}
 		}
 
@@ -1275,6 +1273,11 @@ where
 	#[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
 	fn sampled_promote(&self, key: HashedKey) {
 		use crate::sampled::{self, Stat};
+
+		// pg: the promotion rule (`PAPER_SAMPLED_PROMOTE`), on the stamp this hit found.
+		if !sampled::admits_promotion(sampled::now()) {
+			return;
+		}
 
 		if self.status.migration_in_flight().pending(key) != 0 {
 			sampled::count(Stat::PromoteInFlight, 1);
@@ -2564,13 +2567,13 @@ where
 	/// in the other tier is dropped, one touched since goes back in with its new stamp, and the next is tried (the
 	/// pool's size and one more at most). Nothing live in the pool: a fresh sample's oldest, as without one.
 	#[cfg(feature = "tiered_object_map")]
-	fn sampled_pick(&self, tier: Tier, n: usize, now: u32) -> Option<(HashedKey, usize)> {
+	fn sampled_pick(&self, tier: Tier, n: usize, now: u32) -> Option<(HashedKey, u32, usize)> {
 		use crate::sampled::{self, Stat};
 
 		let cap = sampled::config().map_or(0, |c| c.pool);
 
 		if cap == 0 {
-			return self.objects.sample_oldest(tier, n, sampled::rand(), now).map(|(key, _, read)| (key, read));
+			return self.objects.sample_oldest(tier, n, sampled::rand(), now);
 		}
 
 		sampled::with_pool(tier == Tier::Slow, |pool| {
@@ -2582,7 +2585,7 @@ where
 				sampled::count(Stat::PoolPeeks, 1);
 
 				match self.objects.sampled_peek(key) {
-					Some((t, s)) if t == tier && s == stamp => return Some((key, read)),
+					Some((t, s)) if t == tier && s == stamp => return Some((key, sampled::rank(now, stamp), read)),
 					Some((t, s)) if t == tier => {
 						sampled::count(Stat::PoolTouched, 1);
 						pool.offer(cap, now, key, s);
@@ -2591,7 +2594,7 @@ where
 				}
 			}
 
-			self.objects.sample_oldest(tier, n, sampled::rand(), now).map(|(key, _, more)| (key, read + more))
+			self.objects.sample_oldest(tier, n, sampled::rand(), now).map(|(key, rank, more)| (key, rank, read + more))
 		})
 	}
 
@@ -2611,7 +2614,7 @@ where
 			},
 		};
 
-		let Some((key, read)) = pick else {
+		let Some((key, _rank, read)) = pick else {
 			sampled::count(Stat::EvictEmpty, 1);
 			return false;
 		};
@@ -2636,7 +2639,7 @@ where
 	fn sampled_demote_one(&self, n: usize) -> bool {
 		use crate::sampled::{self, Stat};
 
-		let Some((key, read)) = self.sampled_pick(Tier::Fast, n, sampled::now()) else {
+		let Some((key, rank, read)) = self.sampled_pick(Tier::Fast, n, sampled::now()) else {
 			sampled::count(Stat::DemoteEmpty, 1);
 			return false;
 		};
@@ -2646,6 +2649,7 @@ where
 		if crate::worker::apply_migration_with(&self.objects, key, Tier::Slow, self.status.migstats(), None) {
 			self.status.record_hybrid_demotion();
 			sampled::count(Stat::Demoted, 1);
+			sampled::note_demoted(sampled::since_from_rank(rank));
 		} else {
 			sampled::count(Stat::DemoteNoop, 1);
 		}

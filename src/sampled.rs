@@ -30,7 +30,10 @@
 //! `PAPER_SAMPLED_LFU_DECAY_MS` (one counter decrement per this many ms without an access, 1000).
 //!
 //! sq: under LFU a victim is the sample's (or pool's) lowest decayed counter, the oldest of equals; a slow hit
-//! still promotes, carrying its counter.
+//! promotes, carrying its counter.
+//!
+//! pg: `PAPER_SAMPLED_PROMOTE` (`every`, the default; `second`; `gap`) and `PAPER_SAMPLED_GAP_SCALE` (1): which slow
+//! hits promote (`Promote`, `admits_promotion`).
 //!
 //! po: THE POOL, after Redis's eviction pool. Each thread keeps two pools (fast and slow) of the oldest-stamped
 //! candidates its samples have seen. A victim's sample offers every row it read to the pool, which keeps the
@@ -62,6 +65,10 @@ pub struct Config {
 	pub lfu_log_factor: f64,
 	/// sq: one decay period in ticks (`PAPER_SAMPLED_LFU_DECAY_MS`, 1000 ms).
 	pub lfu_decay_ticks: u32,
+	/// pg: when a slow hit promotes (`PAPER_SAMPLED_PROMOTE`: every, second, gap).
+	pub promote: Promote,
+	/// pg: `gap`'s window, as a multiple of `dram_life` (`PAPER_SAMPLED_GAP_SCALE`, 1).
+	pub gap_scale: f64,
 }
 
 fn parse<T: std::str::FromStr>(key: &str) -> Option<T> {
@@ -89,6 +96,12 @@ pub fn config() -> Option<&'static Config> {
 			lfu: std::env::var("PAPER_SAMPLED_POLICY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("lfu")),
 			lfu_log_factor: parse::<f64>("PAPER_SAMPLED_LFU_LOG_FACTOR").filter(|f| *f >= 0.0).unwrap_or(10.0),
 			lfu_decay_ticks: (decay_ms.saturating_mul(1000) / tick_us).clamp(1, u64::from(u32::MAX)) as u32,
+			promote: match std::env::var("PAPER_SAMPLED_PROMOTE").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+				Ok("second") => Promote::Second,
+				Ok("gap") => Promote::Gap,
+				_ => Promote::Every,
+			},
+			gap_scale: parse::<f64>("PAPER_SAMPLED_GAP_SCALE").filter(|s| *s > 0.0).unwrap_or(1.0),
 			max_per_set: parse::<usize>("PAPER_SAMPLED_MAX_PER_SET").filter(|&m| m > 0).unwrap_or(8),
 			fast_frac: frac("PAPER_SAMPLED_FAST_FRAC").or_else(|| frac("FAST_TIER_DRAIN_TARGET")).unwrap_or(0.85),
 			high: frac("PAPER_SAMPLED_HIGH").unwrap_or(0.98),
@@ -97,7 +110,7 @@ pub fn config() -> Option<&'static Config> {
 		};
 
 		eprintln!(
-			"SAMPLED on n={} tick_us={} max_per_set={} fast_frac={} high={} promoters={} pool={} policy={} lfu_log_factor={} lfu_decay_ticks={}",
+			"SAMPLED on n={} tick_us={} max_per_set={} fast_frac={} high={} promoters={} pool={} policy={} lfu_log_factor={} lfu_decay_ticks={} promote={} gap_scale={}",
 			c.n,
 			c.tick.as_micros(),
 			c.max_per_set,
@@ -107,7 +120,13 @@ pub fn config() -> Option<&'static Config> {
 			c.pool,
 			if c.lfu { "lfu" } else { "lru" },
 			c.lfu_log_factor,
-			c.lfu_decay_ticks
+			c.lfu_decay_ticks,
+			match c.promote {
+				Promote::Every => "every",
+				Promote::Second => "second",
+				Promote::Gap => "gap",
+			},
+			c.gap_scale
 		);
 
 		Some(c)
@@ -132,10 +151,141 @@ pub fn now() -> u32 {
 	TICK.load(Relaxed)
 }
 
-/// The age of `stamp` now, wrapping (a 1 ms tick wraps after 49 days).
+/// The age of `stamp` now, wrapping in 31 bits (a 1 ms tick wraps after 24 days; bit 31 is the flag below).
 #[inline]
 pub fn age(now: u32, stamp: u32) -> u32 {
-	now.wrapping_sub(stamp)
+	now.wrapping_sub(stamp) & LRU_TIME
+}
+
+/// pg: the stamp's HIT-IN-CXL FLAG (`PAPER_SAMPLED_PROMOTE=second`): set by a hit served from the slow tier, cleared
+/// by every migration (`moved_stamp`), so it means "hit since it landed in the slow tier". LRU's bit 31 (the tick is
+/// the low 31 bits), LFU's bit 23 (the period is the low 23 bits, under the counter's byte). No time reads it.
+const LRU_FLAG: u32 = 1 << 31;
+const LRU_TIME: u32 = LRU_FLAG - 1;
+const LFU_FLAG: u32 = 1 << 23;
+const LFU_TIME: u32 = LFU_FLAG - 1;
+
+#[inline]
+pub fn flag_bit() -> u32 {
+	if lfu() { LFU_FLAG } else { LRU_FLAG }
+}
+
+/// pg: when a slow-tier hit promotes (`PAPER_SAMPLED_PROMOTE`): `every` hit (LRU's rule, the default); the
+/// `second` hit since the item landed in the slow tier (SLRU's probation, the flag above); or when the `gap` since
+/// the item's previous access is shorter than items now last in the fast tier (`dram_life`, times
+/// `PAPER_SAMPLED_GAP_SCALE`): it would have stayed fast had it been there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Promote {
+	Every,
+	Second,
+	Gap,
+}
+
+#[inline]
+pub fn promote() -> Promote {
+	static P: OnceLock<Promote> = OnceLock::new();
+
+	*P.get_or_init(|| config().map_or(Promote::Every, |c| c.promote))
+}
+
+/// pg: a hit's new stamp, from the one it found (`prev`): the time (LRU) or the decayed and maybe incremented
+/// counter (LFU), and the flag -- kept, and set by a slow-tier hit under `second`.
+#[inline]
+pub fn hit_stamp(prev: u32, now: u32, slow: bool) -> u32 {
+	let flag = flag_bit();
+	let base = if lfu() { lfu_hit(prev, now) & !LFU_FLAG } else { now & LRU_TIME };
+	let set = if slow && promote() == Promote::Second { flag } else { 0 };
+
+	base | (prev & flag) | set
+}
+
+/// pg: a migrated copy's stamp: the original's, flag cleared.
+#[inline]
+pub fn moved_stamp(stamp: u32) -> u32 {
+	stamp & !flag_bit()
+}
+
+thread_local! {
+	/// pg: the stamp this thread's last hit found, for its promotion's rule (`admits_promotion`).
+	static PREV: Cell<u32> = const { Cell::new(0) };
+}
+
+#[inline]
+pub fn set_prev(stamp: u32) {
+	PREV.with(|p| p.set(stamp));
+}
+
+#[inline]
+pub fn prev() -> u32 {
+	PREV.with(Cell::get)
+}
+
+/// pg: ticks since `stamp`'s access (LFU: whole decay periods, in ticks).
+#[inline]
+pub fn since(now: u32, stamp: u32) -> u32 {
+	if lfu() {
+		let d = config().map_or(1, |c| c.lfu_decay_ticks.max(1));
+
+		lfu_decayed(lfu_period(now), stamp).0.saturating_mul(d)
+	} else {
+		age(now, stamp)
+	}
+}
+
+/// pg: `since` from a victim's `rank` (LRU: the rank is the age; LFU: its low 24 bits are the periods).
+#[inline]
+pub fn since_from_rank(rank: u32) -> u32 {
+	if lfu() {
+		let d = config().map_or(1, |c| c.lfu_decay_ticks.max(1));
+
+		(rank & 0xFF_FFFF).saturating_mul(d)
+	} else {
+		rank
+	}
+}
+
+/// pg: how long items last in the fast tier now: a running mean (1/64 weight) of demoted victims' `since`, in
+/// ticks; 0 before the first demotion.
+static DRAM_LIFE: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+pub fn note_demoted(since: u32) {
+	let old = DRAM_LIFE.load(Relaxed);
+
+	DRAM_LIFE.store(if old == 0 { since.max(1) } else { (old - old / 64 + since / 64).max(1) }, Relaxed);
+}
+
+#[inline]
+pub fn dram_life() -> u32 {
+	DRAM_LIFE.load(Relaxed)
+}
+
+/// pg: whether this thread's slow-tier hit (its stamp before the hit: `prev`) promotes, by `promote()`.
+#[inline]
+pub fn admits_promotion(now: u32) -> bool {
+	match promote() {
+		Promote::Every => true,
+		Promote::Second => {
+			let ok = prev() & flag_bit() != 0;
+
+			if !ok {
+				count(Stat::PromoteFirstHit, 1);
+			}
+
+			ok
+		},
+		Promote::Gap => {
+			let life = dram_life();
+			let scale = config().map_or(1.0, |c| c.gap_scale);
+			let ok = life == 0 || f64::from(since(now, prev())) < f64::from(life) * scale;
+
+			if !ok {
+				count(Stat::PromoteGapTooLong, 1);
+			}
+
+			ok
+		},
+	}
 }
 
 /// sq: how good a victim `stamp` is now, larger = better. LRU: its age in ticks. LFU: 255 minus its decayed counter
@@ -150,7 +300,7 @@ pub fn rank(now: u32, stamp: u32) -> u32 {
 pub fn new_stamp() -> u32 {
 	let now = now();
 
-	if lfu() { lfu_pack(LFU_INIT, lfu_period(now)) } else { now }
+	if lfu() { lfu_pack(LFU_INIT, lfu_period(now)) } else { now & LRU_TIME }
 }
 
 /// sq: SAMPLED LFU (`PAPER_SAMPLED_POLICY=lfu`), after Redis's: the stamp is an 8-bit logarithmic counter (high
@@ -170,19 +320,19 @@ pub fn lfu() -> bool {
 fn lfu_period(now: u32) -> u32 {
 	let d = config().map_or(1, |c| c.lfu_decay_ticks.max(1));
 
-	(now / d) & 0xFF_FFFF
+	(now / d) & LFU_TIME
 }
 
 #[inline]
 pub fn lfu_pack(counter: u8, period: u32) -> u32 {
-	(u32::from(counter) << 24) | (period & 0xFF_FFFF)
+	(u32::from(counter) << 24) | (period & LFU_TIME)
 }
 
 /// The periods since `stamp`'s last access, and its counter less one per period, not below 0 (Redis's
 /// `LFUDecrAndReturn`).
 #[inline]
 pub fn lfu_decayed(period_now: u32, stamp: u32) -> (u32, u8) {
-	let periods = period_now.wrapping_sub(stamp) & 0xFF_FFFF;
+	let periods = period_now.wrapping_sub(stamp) & LFU_TIME;
 	let counter = (stamp >> 24) as u8;
 
 	(periods, counter.saturating_sub(periods.min(255) as u8))
@@ -288,9 +438,13 @@ pub enum Stat {
 	PoolStale,
 	/// po: pool candidates touched since they were sampled, put back with their new stamp.
 	PoolTouched,
+	/// pg: slow hits not promoted under `second`: the first since the item landed slow.
+	PromoteFirstHit,
+	/// pg: slow hits not promoted under `gap`: the gap since the previous access was past the fast tier's life.
+	PromoteGapTooLong,
 }
 
-const STATS: usize = Stat::PoolTouched as usize + 1;
+const STATS: usize = Stat::PromoteGapTooLong as usize + 1;
 const NAMES: [&str; STATS] = [
 	"sets_over_max",
 	"sets_over_fast",
@@ -309,6 +463,8 @@ const NAMES: [&str; STATS] = [
 	"pool_peeks",
 	"pool_stale",
 	"pool_touched",
+	"promote_first_hit",
+	"promote_gap_too_long",
 ];
 
 static TOTALS: [AtomicU64; STATS] = [const { AtomicU64::new(0) }; STATS];
@@ -381,10 +537,11 @@ pub fn dump() {
 	let evicts = t[Stat::Evicted as usize] + t[Stat::EvictNoop as usize];
 
 	line.push_str(&format!(
-		" rows_per_demotion={:.2} rows_per_eviction={:.2} tick={}",
+		" rows_per_demotion={:.2} rows_per_eviction={:.2} tick={} dram_life_ticks={}",
 		per(t[Stat::DemoteSamples as usize], demotes),
 		per(t[Stat::EvictSamples as usize], evicts),
-		now()
+		now(),
+		dram_life()
 	));
 	eprintln!("{line}");
 }
@@ -510,6 +667,36 @@ mod tests {
 		assert_eq!(p.take_oldest(5), Some((1, u32::MAX - 2)));
 		p.offer(0, 5, 3, 0);
 		assert_eq!(p.len(), 1);
+	}
+
+	#[test]
+	fn the_flag_bit_changes_no_age_and_a_move_clears_it() {
+		// Mode off: LRU stamps, every hit promotes.
+		assert_eq!(flag_bit(), LRU_FLAG);
+		assert_eq!(age(10, 3 | LRU_FLAG), 7);
+		assert_eq!(age(10, 3), 7);
+		assert_eq!(moved_stamp(5 | LRU_FLAG), 5);
+		assert_eq!(lfu_decayed(7, lfu_pack(10, 3) | LFU_FLAG), (4, 6), "LFU's flag is not a period");
+		assert_eq!(lfu_rank_at(7, lfu_pack(10, 3) | LFU_FLAG), lfu_rank_at(7, lfu_pack(10, 3)));
+		// A hit keeps a flag it finds; under `every` a slow hit sets none.
+		assert_eq!(hit_stamp(3 | LRU_FLAG, 10, false), 10 | LRU_FLAG);
+		assert_eq!(hit_stamp(3, 10, true), 10);
+		assert!(admits_promotion(10));
+	}
+
+	#[test]
+	fn the_fast_tier_life_is_a_running_mean_of_victims() {
+		assert_eq!(since_from_rank(1234), 1234, "LRU: the rank is the age");
+		note_demoted(6400);
+		assert_eq!(dram_life(), 6400);
+		note_demoted(0);
+		assert_eq!(dram_life(), 6300);
+	}
+
+	#[test]
+	fn a_hit_hands_its_found_stamp_to_its_promotion() {
+		set_prev(77);
+		assert_eq!(prev(), 77);
 	}
 
 	#[test]

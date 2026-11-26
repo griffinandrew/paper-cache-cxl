@@ -821,7 +821,7 @@ pub mod migration_queue {
 
 		// sl: the copy keeps the access stamp (`crate::sampled`; a promotion's hit stamped it just before).
 		if crate::sampled::on() {
-			new_value.set_stamp(old_value.stamp());
+			new_value.set_stamp(crate::sampled::moved_stamp(old_value.stamp()));
 		}
 
 		// P against B, as this copy leaves it (a promotion's charge is in P).
