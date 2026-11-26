@@ -25,7 +25,12 @@
 //! `PAPER_SAMPLED_MAX_PER_SET` (8), `PAPER_SAMPLED_FAST_FRAC` (the fast tier's value target as a share of eff, the
 //! LRU stack's resting level: `FAST_TIER_DRAIN_TARGET` or 0.85), `PAPER_SAMPLED_HIGH` (evict above this share of
 //! max_size, the worker's 0.98 trigger), `PAPER_SAMPLED_PROMOTERS` (the promotion queue's threads, 2),
-//! `PAPER_SAMPLED_POOL` (po: the candidate pool's size, 0 = off, at most 256).
+//! `PAPER_SAMPLED_POOL` (po: the candidate pool's size, 0 = off, at most 256), `PAPER_SAMPLED_POLICY` (sq: `lfu`
+//! makes the stamps Redis-style LFU counters, see `LFU_INIT`), `PAPER_SAMPLED_LFU_LOG_FACTOR` (10),
+//! `PAPER_SAMPLED_LFU_DECAY_MS` (one counter decrement per this many ms without an access, 1000).
+//!
+//! sq: under LFU a victim is the sample's (or pool's) lowest decayed counter, the oldest of equals; a slow hit
+//! still promotes, carrying its counter.
 //!
 //! po: THE POOL, after Redis's eviction pool. Each thread keeps two pools (fast and slow) of the oldest-stamped
 //! candidates its samples have seen. A victim's sample offers every row it read to the pool, which keeps the
@@ -51,6 +56,12 @@ pub struct Config {
 	pub promoters: usize,
 	/// po: the candidate pool's size per thread and tier; 0 = no pool (each victim is its own sample's oldest).
 	pub pool: usize,
+	/// sq: the stamps are LFU counters (`PAPER_SAMPLED_POLICY=lfu`).
+	pub lfu: bool,
+	/// sq: Redis's `lfu-log-factor` (`PAPER_SAMPLED_LFU_LOG_FACTOR`, 10).
+	pub lfu_log_factor: f64,
+	/// sq: one decay period in ticks (`PAPER_SAMPLED_LFU_DECAY_MS`, 1000 ms).
+	pub lfu_decay_ticks: u32,
 }
 
 fn parse<T: std::str::FromStr>(key: &str) -> Option<T> {
@@ -70,9 +81,14 @@ pub fn config() -> Option<&'static Config> {
 			return None;
 		}
 
+		let tick_us = parse::<u64>("PAPER_SAMPLED_TICK_US").filter(|&t| t > 0).unwrap_or(1000);
+		let decay_ms = parse::<u64>("PAPER_SAMPLED_LFU_DECAY_MS").filter(|&d| d > 0).unwrap_or(1000);
 		let c = Config {
 			n: parse::<usize>("PAPER_SAMPLED_N").filter(|&n| n > 0).unwrap_or(8),
-			tick: Duration::from_micros(parse::<u64>("PAPER_SAMPLED_TICK_US").filter(|&t| t > 0).unwrap_or(1000)),
+			tick: Duration::from_micros(tick_us),
+			lfu: std::env::var("PAPER_SAMPLED_POLICY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("lfu")),
+			lfu_log_factor: parse::<f64>("PAPER_SAMPLED_LFU_LOG_FACTOR").filter(|f| *f >= 0.0).unwrap_or(10.0),
+			lfu_decay_ticks: (decay_ms.saturating_mul(1000) / tick_us).clamp(1, u64::from(u32::MAX)) as u32,
 			max_per_set: parse::<usize>("PAPER_SAMPLED_MAX_PER_SET").filter(|&m| m > 0).unwrap_or(8),
 			fast_frac: frac("PAPER_SAMPLED_FAST_FRAC").or_else(|| frac("FAST_TIER_DRAIN_TARGET")).unwrap_or(0.85),
 			high: frac("PAPER_SAMPLED_HIGH").unwrap_or(0.98),
@@ -81,14 +97,17 @@ pub fn config() -> Option<&'static Config> {
 		};
 
 		eprintln!(
-			"SAMPLED on n={} tick_us={} max_per_set={} fast_frac={} high={} promoters={} pool={}",
+			"SAMPLED on n={} tick_us={} max_per_set={} fast_frac={} high={} promoters={} pool={} policy={} lfu_log_factor={} lfu_decay_ticks={}",
 			c.n,
 			c.tick.as_micros(),
 			c.max_per_set,
 			c.fast_frac,
 			c.high,
 			c.promoters,
-			c.pool
+			c.pool,
+			if c.lfu { "lfu" } else { "lru" },
+			c.lfu_log_factor,
+			c.lfu_decay_ticks
 		);
 
 		Some(c)
@@ -119,12 +138,92 @@ pub fn age(now: u32, stamp: u32) -> u32 {
 	now.wrapping_sub(stamp)
 }
 
+/// sq: how good a victim `stamp` is now, larger = better. LRU: its age in ticks. LFU: 255 minus its decayed counter
+/// (the high byte), then the periods since its last access (the low 24 bits: the oldest of equal counters first).
+#[inline]
+pub fn rank(now: u32, stamp: u32) -> u32 {
+	if lfu() { lfu_rank_at(lfu_period(now), stamp) } else { age(now, stamp) }
+}
+
+/// sq: a new item's stamp: now (LRU), or the initial counter at the period now (LFU).
+#[inline]
+pub fn new_stamp() -> u32 {
+	let now = now();
+
+	if lfu() { lfu_pack(LFU_INIT, lfu_period(now)) } else { now }
+}
+
+/// sq: SAMPLED LFU (`PAPER_SAMPLED_POLICY=lfu`), after Redis's: the stamp is an 8-bit logarithmic counter (high
+/// byte) and the decay period of the item's last access (low 24 bits). A new item starts at `LFU_INIT`.
+pub const LFU_INIT: u8 = 5;
+
+/// Whether the stamps are LFU counters: one load after the first call.
+#[inline]
+pub fn lfu() -> bool {
+	static LFU: OnceLock<bool> = OnceLock::new();
+
+	*LFU.get_or_init(|| config().is_some_and(|c| c.lfu))
+}
+
+/// The decay period of tick `now`, in 24 bits.
+#[inline]
+fn lfu_period(now: u32) -> u32 {
+	let d = config().map_or(1, |c| c.lfu_decay_ticks.max(1));
+
+	(now / d) & 0xFF_FFFF
+}
+
+#[inline]
+pub fn lfu_pack(counter: u8, period: u32) -> u32 {
+	(u32::from(counter) << 24) | (period & 0xFF_FFFF)
+}
+
+/// The periods since `stamp`'s last access, and its counter less one per period, not below 0 (Redis's
+/// `LFUDecrAndReturn`).
+#[inline]
+pub fn lfu_decayed(period_now: u32, stamp: u32) -> (u32, u8) {
+	let periods = period_now.wrapping_sub(stamp) & 0xFF_FFFF;
+	let counter = (stamp >> 24) as u8;
+
+	(periods, counter.saturating_sub(periods.min(255) as u8))
+}
+
+/// A hit's new stamp: the decay, then Redis's `LFULogIncr` (+1 with probability 1 / ((counter - 5) x factor + 1),
+/// none at 255), at the period now. `r` is uniform in [0, 1).
+#[inline]
+pub fn lfu_hit_with(stamp: u32, period_now: u32, factor: f64, r: f64) -> u32 {
+	let (_, mut counter) = lfu_decayed(period_now, stamp);
+
+	if counter < 255 && r < 1.0 / (f64::from(counter.saturating_sub(LFU_INIT)) * factor + 1.0) {
+		counter += 1;
+	}
+
+	lfu_pack(counter, period_now)
+}
+
+/// A hit's new LFU stamp now (`lfu_hit_with` with this thread's random draw).
+#[inline]
+pub fn lfu_hit(stamp: u32, now: u32) -> u32 {
+	let factor = config().map_or(10.0, |c| c.lfu_log_factor);
+	let r = (rand() >> 11) as f64 / (1u64 << 53) as f64;
+
+	lfu_hit_with(stamp, lfu_period(now), factor, r)
+}
+
+/// The LFU rank at a period: 255 minus the decayed counter, then the periods since the last access.
+#[inline]
+pub fn lfu_rank_at(period_now: u32, stamp: u32) -> u32 {
+	let (periods, counter) = lfu_decayed(period_now, stamp);
+
+	(u32::from(255 - counter) << 24) | periods
+}
+
 /// Of `(key, stamp)` candidates, the oldest as `(key, age)`: the largest age, the first of equals.
 pub fn oldest<K: Copy>(now: u32, candidates: &[(K, u32)]) -> Option<(K, u32)> {
 	let mut best: Option<(K, u32)> = None;
 
 	for &(k, s) in candidates {
-		let a = age(now, s);
+		let a = rank(now, s);
 
 		if best.is_none_or(|(_, b)| a > b) {
 			best = Some((k, a));
@@ -331,7 +430,7 @@ impl Pool {
 		}
 
 		if let Some(e) = self.e.iter_mut().find(|e| e.0 == key) {
-			if age(now, stamp) < age(now, e.1) {
+			if rank(now, stamp) < rank(now, e.1) {
 				e.1 = stamp;
 			}
 
@@ -343,18 +442,18 @@ impl Pool {
 			return;
 		}
 
-		let Some((i, young)) = self.e.iter().enumerate().map(|(i, e)| (i, age(now, e.1))).min_by_key(|&(_, a)| a) else {
+		let Some((i, young)) = self.e.iter().enumerate().map(|(i, e)| (i, rank(now, e.1))).min_by_key(|&(_, a)| a) else {
 			return;
 		};
 
-		if age(now, stamp) > young {
+		if rank(now, stamp) > young {
 			self.e[i] = (key, stamp);
 		}
 	}
 
 	/// Takes the oldest out, as `(key, stamp)`.
 	pub fn take_oldest(&mut self, now: u32) -> Option<(u64, u32)> {
-		let (i, _) = self.e.iter().enumerate().map(|(i, e)| (i, age(now, e.1))).max_by_key(|&(_, a)| a)?;
+		let (i, _) = self.e.iter().enumerate().map(|(i, e)| (i, rank(now, e.1))).max_by_key(|&(_, a)| a)?;
 
 		Some(self.e.swap_remove(i))
 	}
@@ -411,6 +510,43 @@ mod tests {
 		assert_eq!(p.take_oldest(5), Some((1, u32::MAX - 2)));
 		p.offer(0, 5, 3, 0);
 		assert_eq!(p.len(), 1);
+	}
+
+	#[test]
+	fn the_rank_is_the_age_with_the_mode_off() {
+		assert!(!lfu());
+		assert_eq!(rank(5, u32::MAX - 2), 8);
+	}
+
+	#[test]
+	fn lfu_decays_one_per_period_and_never_below_zero() {
+		let s = lfu_pack(10, 3);
+
+		assert_eq!(lfu_decayed(3, s), (0, 10));
+		assert_eq!(lfu_decayed(7, s), (4, 6));
+		assert_eq!(lfu_decayed(300, s), (297, 0));
+		// Across the 24-bit wrap: last access at period 0xFF_FFFE, now 1, three periods.
+		assert_eq!(lfu_decayed(1, lfu_pack(10, 0xFF_FFFE)), (3, 7));
+	}
+
+	#[test]
+	fn lfu_hits_increment_logarithmically_and_saturate() {
+		// At the initial counter the increment is certain; at 15 it is 1 in 101; 255 stays.
+		assert_eq!(lfu_hit_with(lfu_pack(5, 2), 2, 10.0, 0.999), lfu_pack(6, 2));
+		assert_eq!(lfu_hit_with(lfu_pack(15, 2), 2, 10.0, 0.5), lfu_pack(15, 2));
+		assert_eq!(lfu_hit_with(lfu_pack(15, 2), 2, 10.0, 0.005), lfu_pack(16, 2));
+		assert_eq!(lfu_hit_with(lfu_pack(255, 2), 2, 10.0, 0.0), lfu_pack(255, 2));
+		// The decay comes first: 12 at period 2, hit at period 6 -> 8 (1 in 31 for +1), stamped period 6.
+		assert_eq!(lfu_hit_with(lfu_pack(12, 2), 6, 10.0, 0.999), lfu_pack(8, 6));
+	}
+
+	#[test]
+	fn lfu_rank_puts_the_lowest_counter_first_then_the_oldest() {
+		let cold = lfu_rank_at(50, lfu_pack(3, 50));
+		let warm = lfu_rank_at(50, lfu_pack(9, 50));
+		let warm_older = lfu_rank_at(50, lfu_pack(10, 49)); // decays to 9, one period older
+
+		assert!(cold > warm_older && warm_older > warm);
 	}
 
 	#[test]

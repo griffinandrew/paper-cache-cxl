@@ -718,7 +718,11 @@ where
 		// sl: a hit's access stamp (`crate::sampled`), on the count's line the snapshot just wrote.
 		if crate::sampled::on() {
 			if let Some(value) = &snapshot {
-				value.touch(crate::sampled::now());
+				if crate::sampled::lfu() {
+					value.touch(crate::sampled::lfu_hit(value.stamp(), crate::sampled::now()));
+				} else {
+					value.touch(crate::sampled::now());
+				}
 			}
 		}
 
@@ -798,7 +802,11 @@ where
 		// sl: a hit's access stamp (`crate::sampled`), on the count's line the snapshot just wrote.
 		if crate::sampled::on() {
 			if let Some(value) = &snapshot {
-				value.touch(crate::sampled::now());
+				if crate::sampled::lfu() {
+					value.touch(crate::sampled::lfu_hit(value.stamp(), crate::sampled::now()));
+				} else {
+					value.touch(crate::sampled::now());
+				}
 			}
 		}
 
@@ -2853,7 +2861,7 @@ where
 
 		// sl: a new item's access stamp (`crate::sampled`): now.
 		if crate::sampled::on() {
-			object.value().set_stamp(crate::sampled::now());
+			object.value().set_stamp(crate::sampled::new_stamp());
 		}
 
 		let old_object_info = self.objects

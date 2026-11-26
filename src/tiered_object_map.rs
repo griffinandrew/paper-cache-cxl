@@ -2326,7 +2326,7 @@ impl<K, V> TieredObjectMap<K, V> {
 
 			got += 1;
 
-			let age = crate::sampled::age(now, value.stamp());
+			let age = crate::sampled::rank(now, value.stamp());
 
 			if best.is_none_or(|(_, b)| age > b) {
 				best = Some((row.0, age));
