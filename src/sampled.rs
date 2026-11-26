@@ -227,13 +227,37 @@ pub fn hit_stamp(prev: u32, now: u32, slow: bool) -> u32 {
 	let base = if lfu() { lfu_hit(prev, now) & !LFU_FLAG } else { now & LRU_TIME };
 	let set = if slow && promote() == Promote::Second { flag } else { 0 };
 
-	base | (prev & flag) | set
+	// pw: a fast hit clears the flag ("promoted, not hit since"), counting the promotion as used once.
+	if !slow && prev & flag != 0 {
+		count(Stat::PromotedHit, 1);
+	}
+
+	base | (if slow { prev & flag } else { 0 }) | set
 }
 
 /// pg: a migrated copy's stamp: the original's, flag cleared.
 #[inline]
 pub fn moved_stamp(stamp: u32) -> u32 {
 	stamp & !flag_bit()
+}
+
+/// pw: the stamp of a copy landing in the fast tier (`fast`, a promotion) or the slow one (a demotion): the
+/// original's time, with the flag SET by a promotion ("promoted, not hit since") and CLEARED by a demotion, which
+/// first counts a still-flagged victim as a wasted round trip. Counted before the swap, so a swap that loses (the
+/// cache's `demote_noop`) still counts: an over-count of at most that many.
+#[inline]
+pub fn landed_stamp(stamp: u32, fast: bool) -> u32 {
+	let flag = flag_bit();
+
+	if fast {
+		return stamp | flag;
+	}
+
+	if stamp & flag != 0 {
+		count(Stat::PromotedDemotedUnhit, 1);
+	}
+
+	stamp & !flag
 }
 
 thread_local! {
@@ -493,9 +517,12 @@ pub enum Stat {
 	/// mr: the background thread's demotions and evictions.
 	BgDemoted,
 	BgEvicted,
+	/// pw: promotions hit in the fast tier at least once, and promotions demoted again before any fast hit.
+	PromotedHit,
+	PromotedDemotedUnhit,
 }
 
-const STATS: usize = Stat::BgEvicted as usize + 1;
+const STATS: usize = Stat::PromotedDemotedUnhit as usize + 1;
 const NAMES: [&str; STATS] = [
 	"sets_over_max",
 	"sets_over_fast",
@@ -520,6 +547,8 @@ const NAMES: [&str; STATS] = [
 	"promoter_demoted",
 	"bg_demoted",
 	"bg_evicted",
+	"promoted_hit",
+	"promoted_demoted_unhit",
 ];
 
 static TOTALS: [AtomicU64; STATS] = [const { AtomicU64::new(0) }; STATS];
@@ -733,8 +762,14 @@ mod tests {
 		assert_eq!(moved_stamp(5 | LRU_FLAG), 5);
 		assert_eq!(lfu_decayed(7, lfu_pack(10, 3) | LFU_FLAG), (4, 6), "LFU's flag is not a period");
 		assert_eq!(lfu_rank_at(7, lfu_pack(10, 3) | LFU_FLAG), lfu_rank_at(7, lfu_pack(10, 3)));
-		// A hit keeps a flag it finds; under `every` a slow hit sets none.
-		assert_eq!(hit_stamp(3 | LRU_FLAG, 10, false), 10 | LRU_FLAG);
+		// A slow hit keeps a flag it finds; under `every` it sets none. pw: a fast hit clears it.
+		assert_eq!(hit_stamp(3 | LRU_FLAG, 10, true), 10 | LRU_FLAG);
+		assert_eq!(hit_stamp(3 | LRU_FLAG, 10, false), 10);
+		// pw: a promotion sets it, a demotion clears it; neither changes the age.
+		assert_eq!(landed_stamp(5, true), 5 | LRU_FLAG);
+		assert_eq!(landed_stamp(5 | LRU_FLAG, false), 5);
+		assert_eq!(landed_stamp(5, false), 5);
+		assert_eq!(age(10, landed_stamp(3, true)), 7);
 		assert_eq!(hit_stamp(3, 10, true), 10);
 		assert!(admits_promotion(10));
 	}
