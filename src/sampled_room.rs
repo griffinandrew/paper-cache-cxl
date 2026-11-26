@@ -94,6 +94,27 @@ pub(crate) fn evict_one<K: 'static + Eq + TypeSize, V>(
 	overhead_manager: &OverheadManagerRef,
 	n: usize,
 ) -> bool {
+	// st: static placement (`PAPER_SAMPLED_STATIC=1`): the oldest of both tables' samples, whatever its tier.
+	if sampled::fixed() {
+		let Some((key, _rank, tier, read)) = objects.sample_oldest_any(n, sampled::rand(), sampled::now()) else {
+			sampled::count(Stat::EvictEmpty, 1);
+			return false;
+		};
+
+		sampled::count(Stat::EvictSamples, read as u64);
+		sampled::count(if tier == Tier::Fast { Stat::StaticEvictFast } else { Stat::StaticEvictSlow }, 1);
+
+		match erase_sized(objects, status, overhead_manager, Some(EraseKey::Hashed(key))) {
+			Ok(_) => {
+				status.record_hybrid_eviction();
+				sampled::count(Stat::Evicted, 1);
+			},
+			Err(_) => sampled::count(Stat::EvictNoop, 1),
+		}
+
+		return true;
+	}
+
 	let now = sampled::now();
 	let victim = match pick(objects, Tier::Slow, n, now) {
 		Some(victim) => Some(victim),
@@ -173,7 +194,7 @@ pub(crate) fn bg_pass<K: 'static + Eq + TypeSize + Clone, V>(
 		did += k;
 	}
 
-	if cfg.bg_fast_low > 0.0 {
+	if cfg.bg_fast_low > 0.0 && !cfg.fixed {
 		let low = fast_mark(status, cfg.bg_fast_low);
 		let mut k = 0;
 

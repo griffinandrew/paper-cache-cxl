@@ -2296,6 +2296,89 @@ impl<K, V> TieredObjectMap<K, V> {
 		None
 	}
 
+	/// SCRATCH (bp-promoload, st): static placement's victim (`PAPER_SAMPLED_STATIC=1`): up to `n` rows from EACH
+	/// of a random shard's two tables, whatever their value's tier (the fast table's warm rows included, so a slow
+	/// object whose row is warm can still go), and the oldest of them all: `(key, age, its value's tier, rows
+	/// read)`. Up to four shards are tried when one has none. `None` as `sample_oldest`.
+	pub fn sample_oldest_any(&self, n: usize, rand: u64, now: u32) -> Option<(HashedKey, u32, Tier, usize)> {
+		let c = &self.config;
+
+		if c.whole_shards() || c.buckets || c.all_cxl || c.bucket_slots.is_some() {
+			static SAID: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+			SAID.get_or_init(|| eprintln!("SAMPLED WARNING: sample_oldest_any needs the split map's hashbrown tables"));
+			return None;
+		}
+
+		let mut read = 0usize;
+
+		for attempt in 0..4u32 {
+			let r = rand.rotate_left(attempt * 16) ^ u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+			let shard = self.shards[(r as usize) & (self.shards.len() - 1)].0.lock.read();
+
+			if shard.f14.is_some() {
+				static SAID: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+				SAID.get_or_init(|| eprintln!("SAMPLED WARNING: sample_oldest_any does not read F14 tables"));
+				return None;
+			}
+
+			let (fast, got_fast) = Self::sample_table_any(&shard.fast, n, r >> 32, now);
+			let (slow, got_slow) = Self::sample_table_any(&shard.slow, n, r.wrapping_mul(0xD6E8_FEB8_6659_FD93) >> 32, now);
+
+			read += got_fast + got_slow;
+
+			let best = match (fast, slow) {
+				(Some(f), Some(s)) => Some(if s.1 > f.1 { s } else { f }),
+				(f, s) => f.or(s),
+			};
+
+			if let Some((key, age, tier)) = best {
+				return Some((key, age, tier, read));
+			}
+		}
+
+		None
+	}
+
+	/// SCRATCH (bp-promoload, st): `sample_table` without the tier filter: up to `n` rows from bucket
+	/// `start % buckets` on (16 visits a row at most, 64 at least), and the oldest of them with its value's tier.
+	fn sample_table_any<A: Allocator>(
+		table: &HashTable<Row<K, V>, A>,
+		n: usize,
+		start: u64,
+		now: u32,
+	) -> (Option<(HashedKey, u32, Tier)>, usize) {
+		if table.is_empty() {
+			return (None, 0);
+		}
+
+		let buckets = table.num_buckets();
+		let start = (start as usize) % buckets;
+		let visits = buckets.min(n.saturating_mul(16).max(64));
+		let mut best: Option<(HashedKey, u32, Tier)> = None;
+		let mut got = 0usize;
+
+		for v in 0..visits {
+			if got >= n {
+				break;
+			}
+
+			let Some(row) = table.get_bucket((start + v) % buckets) else { continue };
+			let value = row.1.value();
+
+			got += 1;
+
+			let age = crate::sampled::rank(now, value.stamp());
+
+			if best.is_none_or(|(_, b, _)| age > b) {
+				best = Some((row.0, age, value.tier()));
+			}
+		}
+
+		(best, got)
+	}
+
 	/// SCRATCH (bp-promoload, sl): `sample_oldest`'s read of one table: up to `n` rows of `tier`'s values from
 	/// bucket `start % buckets` on (16 visits a row at most, 64 at least), and the oldest of them.
 	fn sample_table<A: Allocator>(

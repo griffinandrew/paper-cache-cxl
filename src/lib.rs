@@ -1230,7 +1230,7 @@ where
 		// sl: sampled LRU (`crate::sampled`): no policy events. A hit served from the slow tier queues its promotion.
 		#[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
 		if crate::sampled::on() {
-			if served == Some(Tier::Slow) {
+			if served == Some(Tier::Slow) && !crate::sampled::fixed() {
 				self.sampled_promote(hashed_key);
 			}
 
@@ -2493,7 +2493,7 @@ where
 		// target -- and takes no byte-gate reservation.
 		#[cfg(feature = "tiered_object_map")]
 		if crate::sampled::on() {
-			self.sampled_make_room(&sizes, tier);
+			let tier = self.sampled_make_room(&sizes, tier);
 
 			return Ok(gate::Admission { hashed, tier, placement, len, ttl, sizes, reservation: gate::Reservation::none() });
 		}
@@ -2546,10 +2546,10 @@ where
 	/// built fast -- demotes the oldest sampled fast object while it would put the fast tier's value bytes over
 	/// `fast_frac x eff`. At most `max_per_set` victims in all; the next set carries on.
 	#[cfg(feature = "tiered_object_map")]
-	fn sampled_make_room(&self, sizes: &crate::gate::Sizes, tier: Tier) {
+	fn sampled_make_room(&self, sizes: &crate::gate::Sizes, tier: Tier) -> Tier {
 		use crate::sampled::{self, Stat};
 
-		let Some(cfg) = sampled::config() else { return };
+		let Some(cfg) = sampled::config() else { return tier };
 
 		// mr: the background threads, when asked for (`crate::sampled_room`).
 		#[cfg(feature = "hybrid_cache_common")]
@@ -2566,7 +2566,7 @@ where
 			while self.status.used_size(&policy) as u64 + base > limit {
 				if left == 0 {
 					sampled::count(Stat::SetsCapped, 1);
-					return;
+					return self.sampled_fixed_tier(cfg, sizes, tier);
 				}
 
 				left -= 1;
@@ -2577,8 +2577,8 @@ where
 			}
 		}
 
-		if tier != Tier::Fast {
-			return;
+		if cfg.fixed || tier != Tier::Fast {
+			return self.sampled_fixed_tier(cfg, sizes, tier);
 		}
 
 		let eff = match self.status.effective_fast_capacity() as u64 {
@@ -2591,7 +2591,7 @@ where
 		// The folded total first (one load, within 2 MiB), then the exact one while demoting: the folded one need
 		// not move for a single demotion.
 		if crate::phys::fast_bytes_approx() + value <= target {
-			return;
+			return tier;
 		}
 
 		sampled::count(Stat::SetsOverFast, 1);
@@ -2599,7 +2599,7 @@ where
 		while crate::phys::fast_bytes_signed() + value > target {
 			if left == 0 {
 				sampled::count(Stat::SetsCapped, 1);
-				return;
+				return tier;
 			}
 
 			left -= 1;
@@ -2608,6 +2608,34 @@ where
 				break;
 			}
 		}
+
+		tier
+	}
+
+	/// SCRATCH (bp-promoload, st): static placement's tier (`PAPER_SAMPLED_STATIC=1`): a value the design would
+	/// build fast is built slow when it would put the fast tier's value bytes over `fast_frac x eff`; nothing is
+	/// demoted for it. Off (or a slow value), `tier` as it came.
+	#[cfg(feature = "tiered_object_map")]
+	fn sampled_fixed_tier(&self, cfg: &crate::sampled::Config, sizes: &crate::gate::Sizes, tier: Tier) -> Tier {
+		use crate::sampled::{self, Stat};
+
+		if !cfg.fixed || tier != Tier::Fast {
+			return tier;
+		}
+
+		let eff = match self.status.effective_fast_capacity() as u64 {
+			0 => self.status.whole_fast_tier_capacity() as u64,
+			eff => eff,
+		};
+		let target = (eff as f64 * cfg.fast_frac) as i64;
+		let value = sizes.value as i64;
+
+		if crate::phys::fast_bytes_approx() + value <= target || crate::phys::fast_bytes_signed() + value <= target {
+			return tier;
+		}
+
+		sampled::count(Stat::StaticSlowSets, 1);
+		Tier::Slow
 	}
 
 	/// SCRATCH (bp-promoload, po): the victim of `tier` and the rows its sample read. Without a pool
@@ -2653,6 +2681,27 @@ where
 	#[cfg(feature = "tiered_object_map")]
 	fn sampled_evict_one(&self, n: usize) -> bool {
 		use crate::sampled::{self, Stat};
+
+		// st: static placement (`PAPER_SAMPLED_STATIC=1`): the oldest of both tables' samples, whatever its tier.
+		if sampled::fixed() {
+			let Some((key, _rank, tier, read)) = self.objects.sample_oldest_any(n, sampled::rand(), sampled::now()) else {
+				sampled::count(Stat::EvictEmpty, 1);
+				return false;
+			};
+
+			sampled::count(Stat::EvictSamples, read as u64);
+			sampled::count(if tier == Tier::Fast { Stat::StaticEvictFast } else { Stat::StaticEvictSlow }, 1);
+
+			match erase_sized(&self.objects, &self.status, &self.overhead_manager, Some(EraseKey::Hashed(key))) {
+				Ok(_) => {
+					self.status.record_hybrid_eviction();
+					sampled::count(Stat::Evicted, 1);
+				},
+				Err(_) => sampled::count(Stat::EvictNoop, 1),
+			}
+
+			return true;
+		}
 
 		let now = sampled::now();
 		let pick = match self.sampled_pick(Tier::Slow, n, now) {

@@ -87,6 +87,8 @@ pub struct Config {
 	pub bg_total_low: f64,
 	pub bg_sleep_us: u64,
 	pub bg_threads: usize,
+	/// st: static placement (`PAPER_SAMPLED_STATIC=1`): no promotion, no demotion, evictions from both tables.
+	pub fixed: bool,
 }
 
 fn parse<T: std::str::FromStr>(key: &str) -> Option<T> {
@@ -133,6 +135,7 @@ pub fn config() -> Option<&'static Config> {
 			high: frac("PAPER_SAMPLED_HIGH").unwrap_or(0.98),
 			promoters: parse::<usize>("PAPER_SAMPLED_PROMOTERS").filter(|&p| p > 0).unwrap_or(2),
 			pool: parse::<usize>("PAPER_SAMPLED_POOL").unwrap_or(0).min(256),
+			fixed: std::env::var("PAPER_SAMPLED_STATIC").is_ok_and(|v| v.trim() == "1"),
 		};
 
 		eprintln!(
@@ -160,6 +163,13 @@ pub fn config() -> Option<&'static Config> {
 			c.lfu_decay
 		);
 
+		if c.fixed {
+			eprintln!(
+				"SAMPLED STATIC on: no promotions, no demotions; a fast set over fast_frac x eff is built slow; evictions sample both tables (pool {})",
+				if c.pool > 0 { "ignored" } else { "off" }
+			);
+		}
+
 		Some(c)
 	})
 	.as_ref()
@@ -171,6 +181,15 @@ pub fn on() -> bool {
 	static ON: OnceLock<bool> = OnceLock::new();
 
 	*ON.get_or_init(|| config().is_some())
+}
+
+/// st: static placement (`PAPER_SAMPLED_STATIC=1`): objects stay in the tier they were built in. One load after
+/// the first call.
+#[inline]
+pub fn fixed() -> bool {
+	static F: OnceLock<bool> = OnceLock::new();
+
+	*F.get_or_init(|| config().is_some_and(|c| c.fixed))
 }
 
 /// The coarse clock, in ticks since the ticker started. Starts at 1 so a stamp of 0 (an item never stamped) reads
@@ -520,9 +539,13 @@ pub enum Stat {
 	/// pw: promotions hit in the fast tier at least once, and promotions demoted again before any fast hit.
 	PromotedHit,
 	PromotedDemotedUnhit,
+	/// st: fast sets built slow (the fast tier over its target), and evictions by the victim's tier.
+	StaticSlowSets,
+	StaticEvictFast,
+	StaticEvictSlow,
 }
 
-const STATS: usize = Stat::PromotedDemotedUnhit as usize + 1;
+const STATS: usize = Stat::StaticEvictSlow as usize + 1;
 const NAMES: [&str; STATS] = [
 	"sets_over_max",
 	"sets_over_fast",
@@ -549,6 +572,9 @@ const NAMES: [&str; STATS] = [
 	"bg_evicted",
 	"promoted_hit",
 	"promoted_demoted_unhit",
+	"static_slow_sets",
+	"static_evict_fast",
+	"static_evict_slow",
 ];
 
 static TOTALS: [AtomicU64; STATS] = [const { AtomicU64::new(0) }; STATS];
