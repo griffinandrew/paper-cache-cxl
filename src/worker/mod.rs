@@ -41,6 +41,9 @@ pub enum WorkerEvent {
 	/// its promotion. Only the client knows which copy it read, so it travels
 	/// with the event, in the byte the old `bool` took.
 	Get(HashedKey, Option<Tier>),
+	/// eb: `PAPER_EVENT_BATCH=<n>` -- one client thread's next gets, in its own order, as one event (one channel
+	/// claim instead of n; `crate::event_batch`). The policy worker handles it as that many `Get`s.
+	GetBatch(Vec<(HashedKey, Option<Tier>)>),
 	/// `(key, base_size, dram_resident, expiry, previous (base_size, expiry),
 	/// built, mark)`
 	///
@@ -235,6 +238,7 @@ impl WorkerEvent {
 	pub const fn mask_bit(&self) -> EventMask {
 		match self {
 			WorkerEvent::Get(..) => Events::GET,
+			WorkerEvent::GetBatch(..) => Events::GET,
 			WorkerEvent::Set(..) => Events::SET,
 			WorkerEvent::Del(..) => Events::DEL,
 			WorkerEvent::Expire(..) => Events::EXPIRE,

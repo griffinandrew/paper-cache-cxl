@@ -1217,6 +1217,11 @@ where
 	}
 
 	fn broadcast(&self, event: WorkerEvent) -> Result<(), CacheError> {
+		// eb: this thread's batched gets first, so the worker sees its events in the order it made them.
+		if crate::event_batch::size().is_some() {
+			crate::event_batch::flush_own(&self.workers);
+		}
+
 		self.workers.send(event)
 	}
 
@@ -1270,6 +1275,13 @@ where
 
 			if !send {
 				self.status.gate().count_shed();
+				return Ok(());
+			}
+		}
+
+		// eb: PAPER_EVENT_BATCH=<n>: this thread's gets go out n at a time (`event_batch`), in its own order.
+		if let Some(n) = crate::event_batch::size() {
+			if crate::event_batch::push(&self.workers, hashed_key, served, n) {
 				return Ok(());
 			}
 		}
@@ -3750,5 +3762,281 @@ mod s_three_fifo_budget_tests {
 		assert!(!s_three_fifo_starves_main(PaperPolicy::TwoQCompact(1.0, 0.0), 1_000));
 		assert!(!s_three_fifo_starves_main(PaperPolicy::LruCompact, 1_000));
 		assert!(!s_three_fifo_starves_main(PaperPolicy::LfuCompact, 1_000));
+	}
+}
+
+/// eb: per-client batching of the policy worker's GET events (`PAPER_EVENT_BATCH=<n>`, n >= 2; off otherwise).
+///
+/// Each thread keeps its next n gets for one cache in a thread-local buffer and sends them as one
+/// `WorkerEvent::GetBatch`: one claim on the worker channel's tail per n gets instead of one per get. The buffer is
+/// sent when it is full, before any other event this thread broadcasts to the same cache (`PaperCache::broadcast`),
+/// when the thread uses another cache, and when the thread exits (its `Drop`). It holds a `Weak` to the cache's
+/// fan-out, so a dropped cache's buffered gets are dropped, not kept alive.
+pub(crate) mod event_batch {
+	use std::{
+		cell::RefCell,
+		sync::{
+			Arc,
+			OnceLock,
+			Weak,
+			atomic::{AtomicU64, Ordering::Relaxed},
+		},
+	};
+
+	use super::{HashedKey, Tier, WorkerEvent, WorkerFanout};
+
+	static BATCHES: AtomicU64 = AtomicU64::new(0);
+	static GETS: AtomicU64 = AtomicU64::new(0);
+	static FLUSH_FULL: AtomicU64 = AtomicU64::new(0);
+	static FLUSH_EVENT: AtomicU64 = AtomicU64::new(0);
+	static FLUSH_SWITCH: AtomicU64 = AtomicU64::new(0);
+	static FLUSH_EXIT: AtomicU64 = AtomicU64::new(0);
+	static DROPPED: AtomicU64 = AtomicU64::new(0);
+
+	/// The batch size, `PAPER_EVENT_BATCH` (`None`: off -- unset, not a number, or under 2).
+	pub fn size() -> Option<usize> {
+		static N: OnceLock<Option<usize>> = OnceLock::new();
+
+		*N.get_or_init(|| parse(std::env::var("PAPER_EVENT_BATCH").ok().as_deref()))
+	}
+
+	pub fn parse(value: Option<&str>) -> Option<usize> {
+		match value.map(str::trim).map(str::parse::<usize>) {
+			Some(Ok(n)) if n >= 2 => Some(n),
+			_ => None,
+		}
+	}
+
+	struct Batch {
+		owner: Weak<WorkerFanout>,
+		gets:  Vec<(HashedKey, Option<Tier>)>,
+	}
+
+	impl Batch {
+		fn flush(&mut self, why: &AtomicU64) {
+			if self.gets.is_empty() {
+				return;
+			}
+
+			let gets = std::mem::take(&mut self.gets);
+			let n = gets.len() as u64;
+
+			match self.owner.upgrade() {
+				Some(fanout) => {
+					// A dead worker is the cache's teardown; nothing to tell the caller from here.
+					let _ = fanout.send(WorkerEvent::GetBatch(gets));
+					BATCHES.fetch_add(1, Relaxed);
+					GETS.fetch_add(n, Relaxed);
+					why.fetch_add(1, Relaxed);
+				},
+
+				None => {
+					DROPPED.fetch_add(n, Relaxed);
+				},
+			}
+		}
+	}
+
+	impl Drop for Batch {
+		fn drop(&mut self) {
+			self.flush(&FLUSH_EXIT);
+		}
+	}
+
+	thread_local! {
+		static BATCH: RefCell<Batch> = RefCell::new(Batch { owner: Weak::new(), gets: Vec::new() });
+	}
+
+	/// Buffers one get for `fanout`'s cache. `false`: this thread's buffer is gone (the thread is exiting) or busy --
+	/// the caller sends the get on its own.
+	pub fn push(fanout: &Arc<WorkerFanout>, key: HashedKey, served: Option<Tier>, n: usize) -> bool {
+		BATCH
+			.try_with(|cell| {
+				let Ok(mut batch) = cell.try_borrow_mut() else {
+					return false;
+				};
+
+				if Weak::as_ptr(&batch.owner) != Arc::as_ptr(fanout) {
+					batch.flush(&FLUSH_SWITCH);
+					batch.owner = Arc::downgrade(fanout);
+				}
+
+				if batch.gets.capacity() < n {
+					let more = n - batch.gets.len();
+					batch.gets.reserve_exact(more);
+				}
+
+				batch.gets.push((key, served));
+
+				if batch.gets.len() >= n {
+					batch.flush(&FLUSH_FULL);
+				}
+
+				true
+			})
+			.unwrap_or(false)
+	}
+
+	/// Sends this thread's buffered gets for `fanout`'s cache, if any: before any other event of this thread.
+	pub fn flush_own(fanout: &Arc<WorkerFanout>) {
+		let _ = BATCH.try_with(|cell| {
+			if let Ok(mut batch) = cell.try_borrow_mut() {
+				if Weak::as_ptr(&batch.owner) == Arc::as_ptr(fanout) {
+					batch.flush(&FLUSH_EVENT);
+				}
+			}
+		});
+	}
+
+	/// Sends this thread's buffered gets, whichever cache they are for (tests).
+	#[cfg(test)]
+	pub fn flush_this_thread() {
+		let _ = BATCH.try_with(|cell| cell.borrow_mut().flush(&FLUSH_EVENT));
+	}
+
+	pub fn dump() {
+		if let Some(n) = size() {
+			eprintln!(
+				"EVENTBATCH on n={n} batches={} gets={} flush_full={} flush_before_event={} flush_switch={} flush_exit={} dropped={}",
+				BATCHES.load(Relaxed),
+				GETS.load(Relaxed),
+				FLUSH_FULL.load(Relaxed),
+				FLUSH_EVENT.load(Relaxed),
+				FLUSH_SWITCH.load(Relaxed),
+				FLUSH_EXIT.load(Relaxed),
+				DROPPED.load(Relaxed),
+			);
+		}
+	}
+
+	#[cfg(test)]
+	mod tests {
+		use super::*;
+		use crate::worker::{Events, WorkerReceiver};
+
+		fn sink() -> (Arc<WorkerFanout>, WorkerReceiver) {
+			let (tx, rx) = crossbeam_channel::unbounded();
+			let fanout = WorkerFanout::for_test(Box::new([(tx, Events::GET | Events::SET)]));
+
+			(Arc::new(fanout), rx)
+		}
+
+		/// What reached the worker: each event as its gets' keys (a `Get` as one), a `Set` as `None`.
+		fn received(rx: &WorkerReceiver) -> Vec<Option<Vec<HashedKey>>> {
+			rx.try_iter()
+				.map(|event| match event {
+					WorkerEvent::GetBatch(gets) => Some(gets.iter().map(|&(k, _)| k).collect()),
+					WorkerEvent::Get(k, _) => Some(vec![k]),
+					_ => None,
+				})
+				.collect()
+		}
+
+		#[test]
+		fn eb_parse_is_off_unless_two_or_more() {
+			assert_eq!(parse(None), None);
+			assert_eq!(parse(Some("")), None);
+			assert_eq!(parse(Some("1")), None);
+			assert_eq!(parse(Some("x")), None);
+			assert_eq!(parse(Some(" 64 ")), Some(64));
+		}
+
+		#[test]
+		fn eb_a_full_buffer_goes_out_as_one_batch_in_order() {
+			let (fanout, rx) = sink();
+
+			for k in 1..=9 {
+				assert!(push(&fanout, k, Some(Tier::Fast), 4));
+			}
+
+			assert_eq!(received(&rx), vec![Some(vec![1, 2, 3, 4]), Some(vec![5, 6, 7, 8])]);
+			flush_own(&fanout);
+			assert_eq!(received(&rx), vec![Some(vec![9])]);
+		}
+
+		#[test]
+		fn eb_another_event_goes_after_the_gets_before_it() {
+			let (fanout, rx) = sink();
+
+			push(&fanout, 7, Some(Tier::Fast), 64);
+			push(&fanout, 8, Some(Tier::Slow), 64);
+			// what `PaperCache::broadcast` does before every other event; an unbatched send stands in for that event
+			flush_own(&fanout);
+			fanout.send(WorkerEvent::Get(9, None)).expect("a send");
+
+			assert_eq!(received(&rx), vec![Some(vec![7, 8]), Some(vec![9])]);
+		}
+
+		#[test]
+		fn eb_switching_caches_sends_the_old_cache_its_gets() {
+			let (a, rx_a) = sink();
+			let (b, rx_b) = sink();
+
+			push(&a, 1, None, 64);
+			push(&a, 2, None, 64);
+			push(&b, 3, None, 64);
+
+			assert_eq!(received(&rx_a), vec![Some(vec![1, 2])]);
+			assert!(received(&rx_b).is_empty());
+			flush_own(&a);
+			assert!(received(&rx_a).is_empty(), "b's gets are not a's");
+			flush_own(&b);
+			assert_eq!(received(&rx_b), vec![Some(vec![3])]);
+		}
+
+		#[test]
+		fn eb_a_thread_that_exits_sends_its_last_gets() {
+			let (fanout, rx) = sink();
+			let f = fanout.clone();
+
+			std::thread::spawn(move || {
+				push(&f, 11, None, 64);
+				push(&f, 12, None, 64);
+			})
+			.join()
+			.unwrap();
+
+			assert_eq!(received(&rx), vec![Some(vec![11, 12])]);
+		}
+
+		#[test]
+		fn eb_a_dropped_cache_gets_nothing_and_nothing_hangs() {
+			let (fanout, rx) = sink();
+			let before = DROPPED.load(Relaxed);
+
+			std::thread::spawn(move || {
+				push(&fanout, 21, None, 64);
+				drop(fanout);
+				// the buffer's owner is gone: its gets are dropped at exit
+			})
+			.join()
+			.unwrap();
+
+			assert!(received(&rx).is_empty());
+			assert!(DROPPED.load(Relaxed) >= before + 1);
+		}
+
+		/// Through a real cache: batched gets still reach the worker, and a thread's set after its gets is seen after
+		/// them (the cache keeps working; no hang at teardown either way).
+		#[test]
+		fn eb_a_cache_runs_with_or_without_batching() {
+			use crate::{CacheTierSize, PaperCache, PaperPolicy, TieredBuffer};
+
+			let cache = PaperCache::<u64, TieredBuffer>::new(64 << 20, CacheTierSize::Bytes(16 << 20), PaperPolicy::LruCompactHybrid)
+				.expect("a cache");
+
+			for i in 0..1000u64 {
+				cache.set(i, &[1u8; 100], None).expect("a set");
+			}
+
+			for round in 0..3 {
+				for i in 0..1000u64 {
+					assert!(cache.get(&i).is_ok(), "round {round} key {i}");
+				}
+			}
+
+			flush_this_thread();
+			drop(cache);
+		}
 	}
 }

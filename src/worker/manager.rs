@@ -82,6 +82,12 @@ pub struct WorkerFanout {
 }
 
 impl WorkerFanout {
+	/// eb tests: a fan-out over the given senders and masks.
+	#[cfg(test)]
+	pub(crate) fn for_test(workers: Box<[(WorkerSender, EventMask)]>) -> Self {
+		Self { workers }
+	}
+
 	/// Delivers `event` to every sub-worker subscribed to its variant.
 	///
 	/// Runs on the caller's thread -- this is the hot path for `get`/`set`,

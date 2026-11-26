@@ -3740,6 +3740,12 @@ where
 
 				match event {
 					WorkerEvent::Get(key, served) => self.handle_get(key, served),
+					// eb: one client thread's gets in its order (`crate::event_batch`).
+					WorkerEvent::GetBatch(gets) => {
+						for &(key, served) in gets.iter() {
+							self.handle_get(key, served);
+						}
+					},
 
 					WorkerEvent::Set(key, size, resident, _, previous, built, mark, placement) => {
 						self.handle_set(key, size, resident, built, previous.map(|(size, _)| size), mark, placement);
@@ -3759,6 +3765,7 @@ where
 						// Real totals, whatever this run's call volume was.
 						self.status.migstats().dump_final();
 						crate::total_gate::dump();
+						crate::event_batch::dump();
 
 						if crate::sampled::on() {
 							crate::sampled::dump();
