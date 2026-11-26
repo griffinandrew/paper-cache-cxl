@@ -214,6 +214,10 @@ pub mod tiered_object_map;
 // SCRATCH (bp-promoload, sl): sampled LRU (off unless PAPER_SAMPLED=1).
 pub mod sampled;
 
+// SCRATCH (bp-promoload, wf): fixed placement + policy-worker eviction (off unless PAPER_WORKER_FIXED=1).
+#[cfg(feature = "hybrid_cache_common")]
+pub mod worker_fixed;
+
 // SCRATCH (bp-promoload, mr): sampled tiering's room off the set path.
 #[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
 pub(crate) mod sampled_room;
@@ -2498,6 +2502,15 @@ where
 			return Ok(gate::Admission { hashed, tier, placement, len, ttl, sizes, reservation: gate::Reservation::none() });
 		}
 
+		// SCRATCH (bp-promoload, wf): fixed placement + policy-worker eviction (`crate::worker_fixed`): static
+		// placement's tier and no byte-gate reservation -- a set never waits on the gate. The policy worker evicts;
+		// nothing moves.
+		if crate::worker_fixed::on() {
+			let tier = self.worker_fixed_tier(&sizes, tier);
+
+			return Ok(gate::Admission { hashed, tier, placement, len, ttl, sizes, reservation: gate::Reservation::none() });
+		}
+
 		// 4. The byte gate (B2), for a value to be built fast.
 		let (tier, placement, reservation) = match tier {
 			Tier::Fast => self.admit_bytes(hashed, &sizes, deadline)?,
@@ -2610,6 +2623,30 @@ where
 		}
 
 		tier
+	}
+
+	/// SCRATCH (bp-promoload, wf): fixed placement's tier (`crate::worker_fixed`, PAPER_WORKER_FIXED=1): static
+	/// placement's rule (`sampled_fixed_tier`'s, `worker_fixed::fits_fast`) -- a value the design would build fast is
+	/// built slow when it would put the fast tier's value bytes over `fast_frac x eff`. Nothing is demoted or evicted
+	/// for it here: the policy worker evicts. A slow value, as it came.
+	fn worker_fixed_tier(&self, sizes: &crate::gate::Sizes, tier: Tier) -> Tier {
+		if tier != Tier::Fast {
+			return tier;
+		}
+
+		let fits = crate::worker_fixed::fits_fast(
+			self.status.effective_fast_capacity() as u64,
+			self.status.whole_fast_tier_capacity() as u64,
+			crate::worker_fixed::fast_frac(),
+			sizes.value as i64,
+			crate::phys::fast_bytes_approx,
+			crate::phys::fast_bytes_signed,
+		);
+
+		match fits {
+			true => Tier::Fast,
+			false => Tier::Slow,
+		}
 	}
 
 	/// SCRATCH (bp-promoload, st): static placement's tier (`PAPER_SAMPLED_STATIC=1`): a value the design would

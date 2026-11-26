@@ -3515,6 +3515,16 @@ pub struct PolicyWorker<K, V> {
 	#[cfg(feature = "hybrid_cache_common")]
 	probe_tick: u64,
 
+	/// SCRATCH (bp-promoload, wf): fixed placement + policy-worker eviction (`crate::worker_fixed`): nothing moves
+	/// -- no consumers, the stack's fast budget unlimited, every drain dropped -- and the eviction pass takes only the
+	/// stack's victims. `PAPER_WORKER_FIXED=1` at construction (a test sets it on a worker it drives).
+	#[cfg(feature = "hybrid_cache_common")]
+	fixed: bool,
+
+	/// What the mode did, for `WORKER_FIXED_STATS` at shutdown.
+	#[cfg(feature = "hybrid_cache_common")]
+	fixed_stats: crate::worker_fixed::Stats,
+
 	/// Test builds flush the migration consumers after every batch, so a test
 	/// sees a migration land when the call that queued it returns. A test
 	/// that parks a consumer and keeps driving the worker turns this off.
@@ -3700,7 +3710,8 @@ where
 			// from 1M events until it falls under 250K, every policy
 			// (`worker_load`); `PAPER_WORKER_SHED_EVENTS=0` is off.
 			#[cfg(feature = "hybrid_cache_common")]
-			if self.tier_migration && worker_load::shed_events() != usize::MAX {
+			// wf: never in fixed placement + worker eviction (`crate::worker_fixed`): a shed hit breaks the order.
+			if self.tier_migration && !self.fixed && worker_load::shed_events() != usize::MAX {
 				let gate = self.status.gate();
 				let backlog = events.len() + self.listener.len();
 				let on = worker_load::shed(
@@ -3751,6 +3762,11 @@ where
 
 						if crate::sampled::on() {
 							crate::sampled::dump();
+						}
+
+						#[cfg(feature = "hybrid_cache_common")]
+						if self.fixed {
+							eprintln!("{}", self.fixed_stats.line(self.policy_stack.len(), self.status.live_num_objects()));
 						}
 
 						#[cfg(feature = "hybrid_cache_common")]
@@ -4004,6 +4020,12 @@ where
 			tier_migration: false,
 
 			#[cfg(feature = "hybrid_cache_common")]
+			fixed: false,
+
+			#[cfg(feature = "hybrid_cache_common")]
+			fixed_stats: Default::default(),
+
+			#[cfg(feature = "hybrid_cache_common")]
 			migration_queue: None,
 
 			#[cfg(feature = "hybrid_cache_common")]
@@ -4092,12 +4114,18 @@ where
 			)?,
 		);
 
+		// wf: fixed placement + worker eviction (`crate::worker_fixed`): nothing moves, so no consumers.
+		let fixed = crate::worker_fixed::on();
+
 		#[cfg(feature = "hybrid_cache_common")]
-		let migration_queue = migration_queue::MigrationQueue::spawn(
-			objects.clone(),
-			migration_queue::threads(),
-			status.clone(),
-		);
+		let migration_queue = match fixed {
+			true => None,
+			false => migration_queue::MigrationQueue::spawn(
+				objects.clone(),
+				migration_queue::threads(),
+				status.clone(),
+			),
+		};
 
 		// The status's snapshot: the one the client's size check reads.
 		let eviction_watermarks = status.eviction_watermarks();
@@ -4115,6 +4143,10 @@ where
 			last_set_time: None,
 
 			tier_migration: true,
+
+			fixed,
+
+			fixed_stats: Default::default(),
 
 			#[cfg(feature = "hybrid_cache_common")]
 			migration_queue,
@@ -4157,6 +4189,20 @@ where
 		// no headers -- before the first `Set` can move it. And the gate's
 		// figures from it (S5), before the constructor returns the cache.
 		let mut worker = worker;
+
+		// wf: the stack's fast budget unlimited from the start (`handle_resize_fast_tier` keeps it so), and the line.
+		if fixed {
+			worker.policy_stack.resize_fast_tier(crate::worker_fixed::UNLIMITED);
+
+			let max_size = worker.status.max_size();
+			let (trigger, drain) = worker.eviction_watermarks.bytes(max_size);
+
+			crate::worker_fixed::announce(
+				policy,
+				&format!("{:?} trigger={trigger} drain_to={drain} max_size={max_size}", worker.eviction_watermarks),
+				worker.status.read_rings().is_some(),
+			);
+		}
 		worker.publish_metadata(true);
 		worker.publish_gate();
 
@@ -4179,7 +4225,7 @@ where
 		// bucket is in flight -- one load. A fast-served hit and a miss cost
 		// this one comparison and nothing else.
 		#[cfg(feature = "hybrid_cache_common")]
-		if self.tier_migration && served == Some(Tier::Slow) {
+		if self.tier_migration && !self.fixed && served == Some(Tier::Slow) {
 			// Corrections off (`Observed`, "Corrections off") and no reason to
 			// keep the heal: nothing is healed, and one such hit in
 			// `LAGGING_PROBE_EVERY` is looked at for the record only.
@@ -4310,6 +4356,18 @@ where
 			Some(previous) => SetEvent::Replaced { resized: previous != size },
 		};
 
+		// wf: fixed placement (`crate::worker_fixed`): the stack is told nothing of where the bytes are -- it books every
+		// key fast, its budget unlimited, so a structural key is not re-placed (and so promoted) by its first hit --
+		// and the set is counted by where it was built.
+		#[cfg(feature = "hybrid_cache_common")]
+		let placement = match self.fixed {
+			true => {
+				self.fixed_stats.set(built, placement == Placement::Structural);
+				Placement::Normal
+			},
+			false => placement,
+		};
+
 		let applied = self.policy_stack.insert_placed(key, size, dram_resident, event, placement);
 
 		#[cfg(feature = "hybrid_cache_common")]
@@ -4421,6 +4479,11 @@ where
 	/// demotions, drained by `apply_tier_migrations` on the next pass through
 	/// the event loop.
 	fn handle_resize_fast_tier(&mut self, size: CacheSize) {
+		// wf: fixed placement + worker eviction (`crate::worker_fixed`): the stack's fast budget is unlimited, so it
+		// books every key fast, never settles and queues no move; its order is all it is used for.
+		#[cfg(feature = "hybrid_cache_common")]
+		let size = if self.fixed { crate::worker_fixed::UNLIMITED } else { size };
+
 		self.policy_stack.resize_fast_tier(size);
 
 		// A grow unlatches LFU admission; a shrink's settle can latch it.
@@ -4513,6 +4576,18 @@ where
 	/// just handled observed (`drain_reconciled`).
 	#[cfg(feature = "hybrid_cache_common")]
 	fn apply_tier_migrations(&mut self) {
+		// wf: fixed placement + worker eviction (`crate::worker_fixed`): nothing moves. The stack's drain (empty: its
+		// budget is unlimited) and what the events observed -- the reconcile's and the heal's input -- are dropped
+		// unread: no placement probe, no corrective, no retry of declined promotions.
+		if self.fixed {
+			self.fixed_stats.dropped(self.policy_stack.drain_tagged_migrations().len() as u64);
+			self.observed.clear();
+
+			let _ = self.policy_stack.drain_demotions();
+
+			return;
+		}
+
 		let (inline_demotion_accounting, migrations) = self.drain_reconciled();
 
 		#[cfg(test)]
@@ -4717,6 +4792,13 @@ where
 			return;
 		}
 
+		// wf: fixed placement + worker eviction (`crate::worker_fixed`): nothing moves, whoever asks.
+		if self.fixed {
+			self.fixed_stats.dropped(migrations.len() as u64);
+
+			return;
+		}
+
 		let (demotions, promotions, _coalesced) = split_tier_migrations(migrations);
 		let stats = self.status.migstats();
 
@@ -4854,13 +4936,20 @@ where
 		self.publish_admission_latch();
 
 		let stack = &self.policy_stack;
-		self.status.set_hybrid_gauges(
-			stack.fast_bytes_used(),
-			stack.slow_bytes_used(),
-			stack.fast_object_count() as u64,
-			stack.slow_object_count() as u64,
-			stack.dram_reserved_bytes(),
-		);
+
+		// wf: fixed placement (`crate::worker_fixed`): the stack books every key fast (its budget unlimited), so its
+		// tier gauges are published as 0, as the sampled mode's empty stack leaves them; its reservation as always.
+		if self.fixed {
+			self.status.set_hybrid_gauges(0, 0, 0, 0, stack.dram_reserved_bytes());
+		} else {
+			self.status.set_hybrid_gauges(
+				stack.fast_bytes_used(),
+				stack.slow_bytes_used(),
+				stack.fast_object_count() as u64,
+				stack.slow_object_count() as u64,
+				stack.dram_reserved_bytes(),
+			);
+		}
 
 		self.status.set_hybrid_sized_gauges(
 			stack.small_fast_bytes_used(),
@@ -5307,8 +5396,20 @@ where
 		);
 
 		let Ok((_key, _evicted_obj, base_size)) = erase_result else {
+			// wf: a victim the map no longer held (`crate::worker_fixed`'s count).
+			#[cfg(feature = "hybrid_cache_common")]
+			if self.fixed {
+				self.fixed_stats.missed();
+			}
+
 			return Ok(Victim::Missed);
 		};
+
+		// wf: the victim's tier (`crate::worker_fixed`'s count), from its DRAM header.
+		#[cfg(feature = "hybrid_cache_common")]
+		if self.fixed {
+			self.fixed_stats.evicted(_evicted_obj.value().tier());
+		}
 
 		#[cfg(test)]
 		if let Some(evicted) = &mut self.evicted {
@@ -5321,6 +5422,15 @@ where
 		}
 
 		Ok(Victim::Evicted(base_size))
+	}
+
+	/// wf: whether this worker runs fixed placement + worker eviction (`crate::worker_fixed`); never without tiers.
+	fn fixed_mode(&self) -> bool {
+		#[cfg(feature = "hybrid_cache_common")]
+		return self.fixed;
+
+		#[cfg(not(feature = "hybrid_cache_common"))]
+		return false;
 	}
 
 	fn apply_evictions(&mut self) -> Result<(), CacheError> {
@@ -5355,6 +5465,10 @@ where
 		// SCRATCH (bp-promoload, lx): `PAPER_EVICT_CALL_MAX` (`crate::total_gate`): at most this many victims per
 		// call, missed ones included; 0 is no cap.
 		let cap = crate::total_gate::evict_call_max();
+
+		// nf: no random fallback with `PAPER_EVICT_NO_FALLBACK=1`; wf: nor ever in fixed placement + worker eviction
+		// (`crate::worker_fixed`), whose victims are the stack's order alone.
+		let no_fallback = crate::total_gate::no_fallback() || self.fixed_mode();
 		let (mut iters, mut capped) = (0usize, false);
 
 		// The capacity pass's own statistics (S8): what it evicted while armed.
@@ -5403,7 +5517,7 @@ where
 			iters += 1;
 
 			// nf: `PAPER_EVICT_NO_FALLBACK=1` (`crate::total_gate`) -- no random erase when the stack names no victim.
-			match self.evict_victim(!crate::total_gate::no_fallback())? {
+			match self.evict_victim(!no_fallback)? {
 				Victim::Evicted(_base_size) => {
 					#[cfg(feature = "hybrid_cache_common")]
 					if draining {
@@ -5414,7 +5528,7 @@ where
 
 				Victim::Missed => continue,
 				Victim::Exhausted => {
-					if crate::total_gate::no_fallback() {
+					if no_fallback {
 						crate::total_gate::note_exhausted();
 					}
 
@@ -8296,6 +8410,10 @@ mod key_heap_tests;
 // reaper and wipe -- in every merged build, the flat-merged one included.
 #[cfg(all(test, feature = "merged_object_store"))]
 mod flat_merged_tests;
+
+// SCRATCH (bp-promoload, wf): fixed placement + policy-worker eviction (`crate::worker_fixed`).
+#[cfg(all(test, feature = "hybrid_cache_common", not(feature = "merged_object_store")))]
+mod worker_fixed_tests;
 
 #[cfg(all(test, feature = "hybrid_cache_common"))]
 mod reconcile_tests {
