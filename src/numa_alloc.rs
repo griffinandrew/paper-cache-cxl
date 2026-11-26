@@ -598,6 +598,12 @@ pub const NODE_SLOW: u32 = 2;
 /// reaches the nodemask's width.
 pub const NODE_FAST_VALUES: u32 = NODEMASK_BITS as u32;
 
+/// icx: logical index of the split map's slow-table pool under `PAPER_INDEX_NODE=<n>`: an arena set of its own,
+/// bound to node n, so the index's slow tables can sit on a node apart from the slow tier's values
+/// (`PAPER_SLOW_NODE`). Never a physical node id, as `NODE_FAST_VALUES`. Uncached (`MALLOCX_TCACHE_NONE`): the
+/// slow tcache would mix its blocks with the slow pool's. Unset, the map uses the slow pool as before.
+pub const NODE_SLOW_INDEX: u32 = NODEMASK_BITS as u32 + 1;
+
 /// The physical NUMA node backing a logical pool index.
 ///
 /// Both DRAM pools -- the global allocator's `NODE_FAST` arenas (index,
@@ -619,7 +625,44 @@ fn physical_node(node: u32) -> u32 {
 		}
 	}
 
+	// icx: the index pool's node (`PAPER_INDEX_NODE`); only built when that is set.
+	if node == NODE_SLOW_INDEX {
+		return index_node_from_env().unwrap_or(NODE_SLOW);
+	}
+
 	node
+}
+
+/// icx: `PAPER_INDEX_NODE`, if set to a valid node id (read as `slow_node_from_env`).
+pub fn index_node_from_env() -> Option<u32> {
+	let raw = unsafe { libc::getenv(c"PAPER_INDEX_NODE".as_ptr()) };
+	if raw.is_null() {
+		return None;
+	}
+
+	let mut n: u32 = 0;
+	let mut i = 0;
+	loop {
+		let c = unsafe { *raw.add(i) } as u8;
+		if c == 0 {
+			break;
+		}
+		if !c.is_ascii_digit() || i >= 4 {
+			return None;
+		}
+		n = n * 10 + (c - b'0') as u32;
+		i += 1;
+	}
+
+	(i > 0 && (n as usize) < NODEMASK_WORDS * 64).then_some(n)
+}
+
+/// icx: whether the split map's slow tables take the index pool (`PAPER_INDEX_NODE` set). Read once, so a block
+/// always goes back to the pool it came from.
+pub fn index_pool_on() -> bool {
+	static ON: OnceLock<bool> = OnceLock::new();
+
+	*ON.get_or_init(|| index_node_from_env().is_some())
 }
 
 /// dr: `PAPER_SLOW_NODE`, if set to a valid node id. Read with `libc::getenv`: allocation-free, as
@@ -862,6 +905,7 @@ struct NodeArenas {
 static FAST_ARENAS: OnceLock<Option<NodeArenas>> = OnceLock::new();
 static SLOW_ARENAS: OnceLock<Option<NodeArenas>> = OnceLock::new();
 static VALUE_ARENAS: OnceLock<Option<NodeArenas>> = OnceLock::new();
+static INDEX_ARENAS: OnceLock<Option<NodeArenas>> = OnceLock::new();
 
 /// Allocations that could not be routed to a bound arena.
 ///
@@ -1018,6 +1062,8 @@ fn node_arenas(node: u32) -> Option<&'static NodeArenas> {
 		&FAST_ARENAS
 	} else if node == NODE_FAST_VALUES {
 		&VALUE_ARENAS
+	} else if node == NODE_SLOW_INDEX {
+		&INDEX_ARENAS
 	} else {
 		&SLOW_ARENAS
 	};
@@ -1102,6 +1148,8 @@ fn flags_for(node: u32, align: usize, size: usize) -> Option<c_int> {
 
 	if node == NODE_FAST_VALUES {
 		flags |= value_tcache_flag();
+	} else if node == NODE_SLOW_INDEX {
+		flags |= mallocx_tcache_none();
 	} else if node != NODE_FAST {
 		flags |= slow_tcache_flag();
 	}
@@ -1514,6 +1562,8 @@ unsafe impl<const NODE: u32> std::alloc::GlobalAlloc for NumaAlloc<NODE> {
 			0
 		} else if NODE == NODE_FAST_VALUES {
 			value_tcache_flag()
+		} else if NODE == NODE_SLOW_INDEX {
+			mallocx_tcache_none()
 		} else {
 			slow_tcache_flag()
 		};
@@ -3420,6 +3470,46 @@ unsafe impl allocator_api2::alloc::Allocator for FastValues {
 	unsafe fn deallocate(&self, ptr: std::ptr::NonNull<u8>, layout: std::alloc::Layout) {
 		unsafe {
 			allocator_api2::alloc::Allocator::deallocate(&NumaAlloc::<NODE_FAST_VALUES>, ptr, layout)
+		}
+	}
+}
+
+/// icx: the split map's slow-table allocator: `NumaAlloc<NODE_SLOW_INDEX>` (the index pool, on `PAPER_INDEX_NODE`)
+/// when that is set, else the slow pool exactly as `Hybrid` (`SlowObjects`) reaches it, `NumaAlloc<NODE_SLOW>`.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct IndexSlow;
+
+unsafe impl allocator_api2::alloc::Allocator for IndexSlow {
+	#[inline]
+	fn allocate(
+		&self,
+		layout: std::alloc::Layout,
+	) -> Result<std::ptr::NonNull<[u8]>, allocator_api2::alloc::AllocError> {
+		if index_pool_on() {
+			allocator_api2::alloc::Allocator::allocate(&NumaAlloc::<NODE_SLOW_INDEX>, layout)
+		} else {
+			allocator_api2::alloc::Allocator::allocate(&NumaAlloc::<NODE_SLOW>, layout)
+		}
+	}
+
+	#[inline]
+	fn allocate_zeroed(
+		&self,
+		layout: std::alloc::Layout,
+	) -> Result<std::ptr::NonNull<[u8]>, allocator_api2::alloc::AllocError> {
+		if index_pool_on() {
+			allocator_api2::alloc::Allocator::allocate_zeroed(&NumaAlloc::<NODE_SLOW_INDEX>, layout)
+		} else {
+			allocator_api2::alloc::Allocator::allocate_zeroed(&NumaAlloc::<NODE_SLOW>, layout)
+		}
+	}
+
+	#[inline]
+	unsafe fn deallocate(&self, ptr: std::ptr::NonNull<u8>, layout: std::alloc::Layout) {
+		if index_pool_on() {
+			unsafe { allocator_api2::alloc::Allocator::deallocate(&NumaAlloc::<NODE_SLOW_INDEX>, ptr, layout) }
+		} else {
+			unsafe { allocator_api2::alloc::Allocator::deallocate(&NumaAlloc::<NODE_SLOW>, ptr, layout) }
 		}
 	}
 }

@@ -1661,3 +1661,38 @@ fn f14_tables_are_sampled_like_the_hashbrown_ones() {
 		}
 	}
 }
+
+/// icx: static placement's victim on all-CXL and whole-shard maps: every row of the sampled shard is read (from
+/// whichever of its tables holds it) and the oldest comes back with its value's tier.
+#[test]
+fn icx_sample_oldest_any_reads_all_cxl_and_whole_shard_maps() {
+	let now = 5_000u32;
+
+	for config in [
+		SplitConfig { all_cxl: true, ..SplitConfig::ORIGINAL },
+		SplitConfig { index_dram_pct: Some(50), ..SplitConfig::ORIGINAL },
+		SplitConfig::ORIGINAL,
+	] {
+		let map = Map::with_config(4, config);
+		let rows: Vec<(HashedKey, Tier, u32)> = (0..256u64)
+			.map(|i| (key(i), if i % 3 == 0 { Tier::Slow } else { Tier::Fast }, 100 + ((i * 7919) % 1000) as u32))
+			.collect();
+
+		for &(k, tier, stamp) in &rows {
+			let o = object(k, tier);
+
+			o.value().set_stamp(stamp);
+			assert!(map.insert(k, o).is_none());
+		}
+
+		for seed in [1u64, 2, 0xdead_beef, 0x1234_5678_9abc] {
+			let (k, age, tier, read) = map.sample_oldest_any(usize::MAX >> 1, seed, now).expect("every shard has rows");
+			let shard = map.shard_index(k);
+			let in_shard: Vec<_> = rows.iter().filter(|r| map.shard_index(r.0) == shard).collect();
+
+			assert_eq!(rows.iter().find(|r| r.0 == k).map(|r| r.1), Some(tier), "{config:?}");
+			assert_eq!(age, in_shard.iter().map(|r| now - r.2).max().unwrap(), "{config:?}");
+			assert_eq!(read, in_shard.len(), "n past the shard's rows reads them all: {config:?}");
+		}
+	}
+}

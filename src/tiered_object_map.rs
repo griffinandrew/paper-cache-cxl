@@ -362,14 +362,14 @@ fn bind_pages(addr: *mut libc::c_void, len: usize, node: u32) -> bool {
 /// so a block goes back the way it came.
 #[derive(Clone)]
 pub struct SlowAlloc {
-	cxl: Counted<crate::Hybrid>,
+	cxl: Counted<crate::numa_alloc::IndexSlow>,
 	ctrl: Option<Arc<CtrlSplit>>,
 	row: usize,
 	ctrl_align: usize,
 }
 
 impl SlowAlloc {
-	fn for_rows<T>(cxl: Counted<crate::Hybrid>, ctrl: Option<Arc<CtrlSplit>>) -> Self {
+	fn for_rows<T>(cxl: Counted<crate::numa_alloc::IndexSlow>, ctrl: Option<Arc<CtrlSplit>>) -> Self {
 		SlowAlloc { cxl, ctrl, row: core::mem::size_of::<T>(), ctrl_align: core::mem::align_of::<T>().max(GROUP_WIDTH) }
 	}
 
@@ -601,6 +601,10 @@ impl SplitConfig {
 
 			let rewarm = var("SPLIT_REWARM").map_or(warm_rows > 0, |v| v == "1" || v == "on");
 			let all_cxl = var("SPLIT_ALL_CXL").is_some_and(|v| v == "1" || v == "on");
+
+			if let Some(n) = crate::numa_alloc::index_node_from_env() {
+				eprintln!("ICX index pool: the slow tables on node {n} (PAPER_INDEX_NODE), apart from the slow tier's values");
+			}
 			let index_dram_pct = var("SPLIT_INDEX_DRAM_PCT").map(|v| {
 				let pct: u8 = v.parse().expect("SPLIT_INDEX_DRAM_PCT: a percentage, 0 to 100");
 				assert!(pct <= 100, "SPLIT_INDEX_DRAM_PCT: a percentage, 0 to 100");
@@ -1064,7 +1068,7 @@ impl<K, V> Shard<K, V> {
 		dram_only: bool,
 	) -> Self {
 		let dram = Counted { inner: Global, bytes: fast_bytes.clone() };
-		let slow = SlowAlloc::for_rows::<Row<K, V>>(Counted { inner: crate::Hybrid::default(), bytes: slow_bytes.clone() }, ctrl.clone());
+		let slow = SlowAlloc::for_rows::<Row<K, V>>(Counted { inner: crate::numa_alloc::IndexSlow, bytes: slow_bytes.clone() }, ctrl.clone());
 
 		Shard {
 			fast: HashTable::new_in(Hinted { inner: dram.clone(), hint: hints[0].clone() }),
@@ -2318,7 +2322,9 @@ impl<K, V> TieredObjectMap<K, V> {
 	pub fn sample_oldest_any(&self, n: usize, rand: u64, now: u32) -> Option<(HashedKey, u32, Tier, usize)> {
 		let c = &self.config;
 
-		if c.whole_shards() || c.buckets || c.all_cxl || c.bucket_slots.is_some() {
+		// icx: all-CXL and whole-shard maps keep every row of a shard in ONE of its two hashbrown tables; both are
+		// read below, so they are sampled as the split map is.
+		if c.buckets || c.bucket_slots.is_some() {
 			static SAID: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
 			SAID.get_or_init(|| eprintln!("SAMPLED WARNING: sample_oldest_any needs the split map's hashbrown tables"));
