@@ -692,6 +692,23 @@ fn prefetch_table<T>(hint: &TableHint, key: HashedKey) {
 	crate::read_path::prefetch_lines(low, ((high - 1) / 64 - low / 64 + 1) as u32);
 }
 
+/// cfi: `SPLIT_COPY_FORGET_ALL=1` clears the key's copy on every insert, as before; unset, only an insert that
+/// replaces an existing row clears it (a fresh key cannot have a copy). Read once; prints
+/// `SPLITCOPYFORGET all` when set.
+fn copy_forget_all_env() -> bool {
+	static ON: OnceLock<bool> = OnceLock::new();
+
+	*ON.get_or_init(|| {
+		let on = std::env::var("SPLIT_COPY_FORGET_ALL").is_ok_and(|v| v.trim() == "1");
+
+		if on {
+			eprintln!("SPLITCOPYFORGET all");
+		}
+
+		on
+	})
+}
+
 /// cpf: `SPLIT_COPY_PREFETCH=0` (or off / false / no) skips the copy line's prefetch before the shard lock; on by
 /// default. Read once; prints `SPLITCOPYPREFETCH off` when off.
 fn copy_prefetch_env() -> bool {
@@ -3048,7 +3065,11 @@ impl<K, V> TieredObjectMap<K, V> {
 		let new = object.value().tier();
 		let share = self.warm_share();
 		let mut shard = self.shard(key).write();
-		shard.copy_forget(key);
+
+		// cfi: a fresh key has no copy; only a replaced row's copy is cleared (below, same write lock).
+		if copy_forget_all_env() {
+			shard.copy_forget(key);
+		}
 
 		if let Some(pair) = shard.b8.as_mut() {
 			let rk = pair.rehash.as_deref().expect(NO_REHASH);
@@ -3066,6 +3087,7 @@ impl<K, V> TieredObjectMap<K, V> {
 				stat!(self.moves.fetch_add(1, Ordering::Relaxed););
 			}
 
+			shard.copy_forget(key);
 			return Some(old);
 		}
 
@@ -3076,6 +3098,7 @@ impl<K, V> TieredObjectMap<K, V> {
 			};
 			// SAFETY: the write lock is held and neither table changed since.
 			let old = std::mem::replace(unsafe { &mut *object_ptr.as_ptr() }, object);
+			shard.copy_forget(key);
 
 			if shard.refile(key, table, old.value().tier(), new, 0) {
 				stat!(self.moves.fetch_add(1, Ordering::Relaxed););
@@ -3092,6 +3115,7 @@ impl<K, V> TieredObjectMap<K, V> {
 			};
 			let was_fast = shard.bk.get(loc).is_fast();
 			let old = std::mem::replace(shard.bk.get_mut(loc), object);
+			shard.copy_forget(key);
 
 			if shard.bk.retier(loc, was_fast) {
 				stat!(self.moves.fetch_add(1, Ordering::Relaxed););
@@ -3102,6 +3126,7 @@ impl<K, V> TieredObjectMap<K, V> {
 
 		if let Some(row) = shard.fast.find_mut(key, eq(key)) {
 			let old = std::mem::replace(&mut row.1, object);
+			shard.copy_forget(key);
 
 			// A whole-shard home keeps the row where it is: `(new, new)` files
 			// nothing.
@@ -3125,6 +3150,7 @@ impl<K, V> TieredObjectMap<K, V> {
 		if shard.maybe_slow(key) {
 			if let Some(row) = shard.slow.find_mut(key, eq(key)) {
 				let old = std::mem::replace(&mut row.1, object);
+				shard.copy_forget(key);
 
 				if new == Tier::Fast && shard.home == RowHome::Object {
 					let row = shard.remove_from(Tier::Slow, key).expect("the row just replaced");
