@@ -311,6 +311,10 @@ pub(crate) use crate::worker::policy::migration_test_lock;
 #[cfg(feature = "hybrid_cache_common")]
 pub(crate) use crate::worker::policy::migration_queue::pending as pending_migrations;
 
+// SCRATCH (bp-promoload, sl): sampled LRU's inline demotion and its promotion queue (`crate::sampled`).
+#[cfg(feature = "hybrid_cache_common")]
+pub(crate) use crate::worker::policy::migration_queue::{MigrationQueue, apply_migration_with};
+
 // One cache's migration and eviction statistics (S8), which `AtomicStatus`
 // owns for its policy worker, its migration consumers and `hybrid_stats`.
 pub(crate) use crate::worker::policy::migstats::Stats as MigStats;

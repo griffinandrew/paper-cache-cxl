@@ -281,6 +281,11 @@ const VALUE_ALIGN: usize = 8;
 /// 0 without the feature, which leaves every layout as it was.
 pub(crate) const COUNT_PREFIX: usize = if cfg!(feature = "fused_thin") { 8 } else { 0 };
 
+/// SCRATCH (bp-promoload, sl): the count is the LOW 32 bits of the `fused_thin` count word; the high 32 are the
+/// item's access stamp (`crate::sampled`), written only by `TieredValue::touch` / `set_stamp`.
+#[cfg(feature = "fused_thin")]
+const COUNT_MASK: u64 = 0xffff_ffff;
+
 /// The allocation an item of `inner` layout is: `COUNT_PREFIX` bytes more.
 #[inline]
 fn full_layout(inner: Layout) -> Layout {
@@ -767,7 +772,8 @@ impl<K> Clone for TieredValue<K> {
 		{
 			// As `Arc`: relaxed, since a new handle is made from an existing one,
 			// and abort rather than wrap.
-			if self.count().fetch_add(1, Ordering::Relaxed) > isize::MAX as u64 {
+			// sl: the count is the word's low half (the stamp is the high one): abort at half its range.
+			if self.count().fetch_add(1, Ordering::Relaxed) & COUNT_MASK >= COUNT_MASK >> 1 {
 				std::process::abort();
 			}
 
@@ -783,7 +789,7 @@ impl<K> Clone for TieredValue<K> {
 impl<K> Drop for TieredValue<K> {
 	#[inline]
 	fn drop(&mut self) {
-		if self.count().fetch_sub(1, Ordering::Release) != 1 {
+		if self.count().fetch_sub(1, Ordering::Release) & COUNT_MASK != 1 {
 			return;
 		}
 
@@ -826,6 +832,73 @@ impl<K> TieredValue<K> {
 		// allocation is), and it lives as long as the item, which this handle
 		// keeps alive.
 		unsafe { &*self.inner.item_addr().sub(COUNT_PREFIX).cast::<std::sync::atomic::AtomicU64>() }
+	}
+
+	/// SCRATCH (bp-promoload, sl): the item's access stamp, the high half of its count word (`crate::sampled`).
+	/// 0 without `fused_thin`.
+	#[inline]
+	pub fn stamp(&self) -> u32 {
+		#[cfg(feature = "fused_thin")]
+		{
+			(self.count().load(Ordering::Relaxed) >> 32) as u32
+		}
+
+		#[cfg(not(feature = "fused_thin"))]
+		{
+			0
+		}
+	}
+
+	/// SCRATCH (bp-promoload, sl): a hit's stamp. Writes `tick` unless the item already holds it -- one
+	/// compare-exchange on the count's line, which the hit's clone has just written; a lost race is ignored (the
+	/// winner wrote a tick as recent, or a count change made the word differ). Returns the stamp it found.
+	#[inline]
+	pub fn touch(&self, tick: u32) -> u32 {
+		#[cfg(feature = "fused_thin")]
+		{
+			let word = self.count().load(Ordering::Relaxed);
+			let old = (word >> 32) as u32;
+
+			if old != tick {
+				let _ = self.count().compare_exchange_weak(
+					word,
+					(u64::from(tick) << 32) | (word & COUNT_MASK),
+					Ordering::Relaxed,
+					Ordering::Relaxed,
+				);
+			}
+
+			old
+		}
+
+		#[cfg(not(feature = "fused_thin"))]
+		{
+			let _ = tick;
+			0
+		}
+	}
+
+	/// SCRATCH (bp-promoload, sl): sets the stamp to `tick` whatever it holds (a new item, a migrated one),
+	/// keeping the count.
+	#[inline]
+	pub fn set_stamp(&self, tick: u32) {
+		#[cfg(feature = "fused_thin")]
+		{
+			let count = self.count();
+			let mut word = count.load(Ordering::Relaxed);
+
+			while let Err(now) = count.compare_exchange_weak(
+				word,
+				(u64::from(tick) << 32) | (word & COUNT_MASK),
+				Ordering::Relaxed,
+				Ordering::Relaxed,
+			) {
+				word = now;
+			}
+		}
+
+		#[cfg(not(feature = "fused_thin"))]
+		let _ = tick;
 	}
 
 	/// Builds a value: one item on `tier` holding the metadata, the key and a
@@ -1536,7 +1609,7 @@ impl<K> TieredValue<K> {
 
 		#[cfg(feature = "fused_thin")]
 		{
-			self.count().load(Ordering::Relaxed) as usize
+			(self.count().load(Ordering::Relaxed) & COUNT_MASK) as usize
 		}
 	}
 }
@@ -2496,6 +2569,30 @@ mod tests {
 		assert!(TieredValue::ptr_eq(&a, &copy), "a clone must name the same header");
 		assert_eq!(a.bytes().as_ptr(), copy.bytes().as_ptr(), "and the same item");
 		assert_eq!(a.strong_count(), 2);
+	}
+
+	/// sl: the access stamp shares the count word: the count reads its low half only, and the stamp survives
+	/// clones and drops.
+	#[test]
+	#[cfg(feature = "fused_thin")]
+	fn the_stamp_shares_the_count_word_without_touching_the_count() {
+		let _guard = routing_lock();
+
+		let a = TieredValue::new_fast(KEY, b"stamped", None);
+
+		assert_eq!(a.stamp(), 0, "a new item has no stamp");
+		a.set_stamp(u32::MAX);
+		assert_eq!(a.strong_count(), 1, "the count is the low half");
+
+		let b = a.clone();
+
+		assert_eq!((a.strong_count(), a.stamp()), (2, u32::MAX));
+		assert_eq!(b.touch(7), u32::MAX, "touch returns the stamp it found");
+		assert_eq!(a.stamp(), 7);
+		assert_eq!(a.touch(7), 7, "the same tick writes nothing");
+		drop(b);
+		assert_eq!((a.strong_count(), a.stamp()), (1, 7), "a drop takes one off the count and keeps the stamp");
+		assert_eq!(a.bytes(), b"stamped");
 	}
 
 	/// The free must pick its allocator from the TAG. The counters sit inside

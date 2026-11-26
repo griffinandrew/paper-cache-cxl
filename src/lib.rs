@@ -159,6 +159,13 @@ pub use crate::meta::DramMetadata;
 #[cfg(feature = "hybrid_cache_common")]
 pub mod gate;
 
+// SCRATCH (bp-promoload, lx): the total-size throttle and the eviction-call cap (off unless asked for).
+mod total_gate;
+
+// SCRATCH (bp-promoload, rg): the lossy read rings (off unless PAPER_READ_RING is set).
+#[cfg(feature = "hybrid_cache_common")]
+pub(crate) mod read_ring;
+
 #[cfg(feature = "hybrid_cache_common")]
 pub use crate::gate::{GateConfig, GateMode, GateState, MetadataModel, MetadataOverflow, OnStall, PromotionGate};
 
@@ -203,6 +210,9 @@ pub mod merged_store;
 /// the module doc.
 #[cfg(feature = "tiered_object_map")]
 pub mod tiered_object_map;
+
+// SCRATCH (bp-promoload, sl): sampled LRU (off unless PAPER_SAMPLED=1).
+pub mod sampled;
 
 #[cfg(all(feature = "tiered_object_map", feature = "merged_object_store"))]
 compile_error!("tiered_object_map and merged_object_store are two different object maps: enable one");
@@ -493,6 +503,10 @@ pub struct PaperCache<K, V, S = RandomState> {
 	worker_handles: WorkerHandles,
 	overhead_manager: OverheadManagerRef,
 
+	/// SCRATCH (bp-promoload, sl): sampled LRU's promotion queue, spawned at the first slow hit.
+	#[cfg(feature = "hybrid_cache_common")]
+	sampled_promoter: std::sync::OnceLock<crate::worker::MigrationQueue>,
+
 	hasher: S,
 }
 
@@ -563,6 +577,9 @@ impl<K, V, S> PaperCache<K, V, S> {
 			workers: Arc::new(worker_fanout),
 			worker_handles,
 			overhead_manager,
+
+			#[cfg(feature = "hybrid_cache_common")]
+			sampled_promoter: std::sync::OnceLock::new(),
 
 			hasher,
 		}
@@ -698,6 +715,13 @@ where
 		// on a miss: the policy worker's heal needs it (`WorkerEvent::Get`).
 		let served = snapshot.as_ref().map(|value| value.tier());
 
+		// sl: a hit's access stamp (`crate::sampled`), on the count's line the snapshot just wrote.
+		if crate::sampled::on() {
+			if let Some(value) = &snapshot {
+				value.touch(crate::sampled::now());
+			}
+		}
+
 		let result = match snapshot {
 			Some(value) => {
 				self.status.incr_hits();
@@ -770,6 +794,13 @@ where
 		// The tier the hit is served from -- the snapshot's tag -- or `None`
 		// on a miss: the policy worker's heal needs it (`WorkerEvent::Get`).
 		let served = snapshot.as_ref().map(|value| value.tier());
+
+		// sl: a hit's access stamp (`crate::sampled`), on the count's line the snapshot just wrote.
+		if crate::sampled::on() {
+			if let Some(value) = &snapshot {
+				value.touch(crate::sampled::now());
+			}
+		}
 
 		let result = match snapshot {
 			Some(value) => {
@@ -1180,6 +1211,30 @@ where
 	/// elsewhere, unconditionally.
 	#[inline]
 	fn send_get(&self, hashed_key: HashedKey, served: Option<Tier>) -> Result<(), CacheError> {
+		// sl: sampled LRU (`crate::sampled`): no policy events. A hit served from the slow tier queues its promotion.
+		#[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
+		if crate::sampled::on() {
+			if served == Some(Tier::Slow) {
+				self.sampled_promote(hashed_key);
+			}
+
+			return Ok(());
+		}
+
+		// ms: a miss -- no stack reads it (`PolicyStack::record_access` ignores a miss, and the heal looks only at
+		// slow-served hits). Skipped by default; `PAPER_SKIP_MISS_EVENTS=0` sends it (port of a187fc6).
+		if served.is_none() && skip_miss_events() {
+			return Ok(());
+		}
+
+		// rg: a hit goes to this thread's lossy read ring instead (`crate::read_ring`), when the rings are on.
+		#[cfg(feature = "hybrid_cache_common")]
+		if let (Some(rings), Some(tier)) = (self.status.read_rings(), served) {
+			rings.push(hashed_key, tier);
+
+			return Ok(());
+		}
+
 		#[cfg(feature = "hybrid_cache_common")]
 		if matches!(served, Some(Tier::Fast)) && self.status.gate().shedding() {
 			thread_local! {
@@ -1205,6 +1260,43 @@ where
 	fn hash_key(&self, key: &K) -> HashedKey {
 		self.hasher.hash_one(key)
 	}
+
+	/// SCRATCH (bp-promoload, sl): a slow hit's promotion, on sampled LRU's own migration queue (spawned at the
+	/// first; `PAPER_SAMPLED_PROMOTERS` threads). Not queued while a migration of the key's bucket is in flight
+	/// (most often this key's own promotion, from an earlier hit).
+	#[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
+	fn sampled_promote(&self, key: HashedKey) {
+		use crate::sampled::{self, Stat};
+
+		if self.status.migration_in_flight().pending(key) != 0 {
+			sampled::count(Stat::PromoteInFlight, 1);
+			return;
+		}
+
+		let queue = self.sampled_promoter.get_or_init(|| {
+			let threads = sampled::config().map_or(2, |c| c.promoters);
+
+			crate::worker::MigrationQueue::spawn(self.objects.clone(), threads, self.status.clone())
+				.expect("at least one promotion thread")
+		});
+
+		queue.push((key, Tier::Fast));
+		sampled::count(Stat::PromoteQueued, 1);
+	}
+}
+
+/// Whether a GET that misses skips its policy event (`PaperCache::send_get`): yes by default, since no stack reads
+/// one. `PAPER_SKIP_MISS_EVENTS=0` sends them again. Read once; prints `MISSEVENTS skip` or `MISSEVENTS send`.
+fn skip_miss_events() -> bool {
+	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+	*ON.get_or_init(|| {
+		let skip = std::env::var("PAPER_SKIP_MISS_EVENTS").map_or(true, |v| v.trim() != "0");
+
+		eprintln!("MISSEVENTS {}", if skip { "skip" } else { "send" });
+
+		skip
+	})
 }
 
 // ---------------------------------------------------------------------
@@ -2071,6 +2163,9 @@ where
 		#[cfg(feature = "tiered_object_map")]
 		crate::tiered_object_map::TieredObjectMap::start_heat_thread(&objects);
 		let status = Arc::new(AtomicStatus::new(max_size, &policies, policy)?);
+
+		// SCRATCH (bp-promoload, sl): sampled LRU's clock (`crate::sampled`; nothing unless PAPER_SAMPLED=1).
+		crate::sampled::start_ticker();
 		let overhead_manager = Arc::new(OverheadManager::new(&status));
 
 		// A TIERED cache: counted in `phys::live_tiered_caches` until its
@@ -2291,6 +2386,10 @@ where
 			return Err(CacheError::ExceedingValueSize);
 		}
 
+		// SCRATCH (bp-promoload, lx): the total-size throttle (`crate::total_gate`, PAPER_TOTAL_GATE=1): wait,
+		// before anything else is decided, while this object would put the cache over max_size, whatever its tier.
+		crate::total_gate::wait(&self.status, base as u64, deadline)?;
+
 		let sizes = gate::Sizes {
 			base,
 			resident: self.overhead_manager.dram_resident_size_with(key.key_size, ttl),
@@ -2368,6 +2467,16 @@ where
 		// place in the other.
 		drop(lane);
 
+		// SCRATCH (bp-promoload, sl): sampled LRU (`crate::sampled`): this set makes its own room -- evicts
+		// while it would put the cache over its limit, demotes while a fast value would put the fast tier over its
+		// target -- and takes no byte-gate reservation.
+		#[cfg(feature = "tiered_object_map")]
+		if crate::sampled::on() {
+			self.sampled_make_room(&sizes, tier);
+
+			return Ok(gate::Admission { hashed, tier, placement, len, ttl, sizes, reservation: gate::Reservation::none() });
+		}
+
 		// 4. The byte gate (B2), for a value to be built fast.
 		let (tier, placement, reservation) = match tier {
 			Tier::Fast => self.admit_bytes(hashed, &sizes, deadline)?,
@@ -2375,6 +2484,128 @@ where
 		};
 
 		Ok(gate::Admission { hashed, tier, placement, len, ttl, sizes, reservation })
+	}
+
+	/// SCRATCH (bp-promoload, sl): `begin_set`'s room in sampled mode (`crate::sampled`): evicts the oldest
+	/// sampled slow object while this set would put the cache over `high x max_size`, then -- for a value to be
+	/// built fast -- demotes the oldest sampled fast object while it would put the fast tier's value bytes over
+	/// `fast_frac x eff`. At most `max_per_set` victims in all; the next set carries on.
+	#[cfg(feature = "tiered_object_map")]
+	fn sampled_make_room(&self, sizes: &crate::gate::Sizes, tier: Tier) {
+		use crate::sampled::{self, Stat};
+
+		let Some(cfg) = sampled::config() else { return };
+		let mut left = cfg.max_per_set;
+		let policy = self.status.policy();
+		let limit = (self.status.max_size() as f64 * cfg.high) as u64;
+		let base = sizes.base as u64;
+
+		if self.status.used_size(&policy) as u64 + base > limit {
+			sampled::count(Stat::SetsOverMax, 1);
+
+			while self.status.used_size(&policy) as u64 + base > limit {
+				if left == 0 {
+					sampled::count(Stat::SetsCapped, 1);
+					return;
+				}
+
+				left -= 1;
+
+				if !self.sampled_evict_one(cfg.n) {
+					break;
+				}
+			}
+		}
+
+		if tier != Tier::Fast {
+			return;
+		}
+
+		let eff = match self.status.effective_fast_capacity() as u64 {
+			0 => self.status.whole_fast_tier_capacity() as u64,
+			eff => eff,
+		};
+		let target = (eff as f64 * cfg.fast_frac) as i64;
+		let value = sizes.value as i64;
+
+		// The folded total first (one load, within 2 MiB), then the exact one while demoting: the folded one need
+		// not move for a single demotion.
+		if crate::phys::fast_bytes_approx() + value <= target {
+			return;
+		}
+
+		sampled::count(Stat::SetsOverFast, 1);
+
+		while crate::phys::fast_bytes_signed() + value > target {
+			if left == 0 {
+				sampled::count(Stat::SetsCapped, 1);
+				return;
+			}
+
+			left -= 1;
+
+			if !self.sampled_demote_one(cfg.n) {
+				break;
+			}
+		}
+	}
+
+	/// SCRATCH (bp-promoload, sl): evicts the oldest of a sample of slow objects (of fast ones when no slow row
+	/// is found), as the policy worker's eviction does: the map's removal and the status refund. `false` when
+	/// the samples found nothing at all.
+	#[cfg(feature = "tiered_object_map")]
+	fn sampled_evict_one(&self, n: usize) -> bool {
+		use crate::sampled::{self, Stat};
+
+		let now = sampled::now();
+		let pick = match self.objects.sample_oldest(Tier::Slow, n, sampled::rand(), now) {
+			Some(pick) => Some(pick),
+			None => {
+				sampled::count(Stat::EvictFromFast, 1);
+				self.objects.sample_oldest(Tier::Fast, n, sampled::rand(), now)
+			},
+		};
+
+		let Some((key, _age, read)) = pick else {
+			sampled::count(Stat::EvictEmpty, 1);
+			return false;
+		};
+
+		sampled::count(Stat::EvictSamples, read as u64);
+
+		match erase_sized(&self.objects, &self.status, &self.overhead_manager, Some(EraseKey::Hashed(key))) {
+			Ok(_) => {
+				self.status.record_hybrid_eviction();
+				sampled::count(Stat::Evicted, 1);
+			},
+			Err(_) => sampled::count(Stat::EvictNoop, 1),
+		}
+
+		true
+	}
+
+	/// SCRATCH (bp-promoload, sl): demotes the oldest of a sample of fast objects, here and now, through the
+	/// migration consumers' own apply (copy to the slow tier, swap under the shard's write lock). `false` when
+	/// the samples found nothing at all.
+	#[cfg(feature = "tiered_object_map")]
+	fn sampled_demote_one(&self, n: usize) -> bool {
+		use crate::sampled::{self, Stat};
+
+		let Some((key, _age, read)) = self.objects.sample_oldest(Tier::Fast, n, sampled::rand(), sampled::now()) else {
+			sampled::count(Stat::DemoteEmpty, 1);
+			return false;
+		};
+
+		sampled::count(Stat::DemoteSamples, read as u64);
+
+		if crate::worker::apply_migration_with(&self.objects, key, Tier::Slow, self.status.migstats(), None) {
+			self.status.record_hybrid_demotion();
+			sampled::count(Stat::Demoted, 1);
+		} else {
+			sampled::count(Stat::DemoteNoop, 1);
+		}
+
+		true
 	}
 
 	/// Step 4 of `begin_set` (S5, commit B2): the byte gate, for a value to be
@@ -2583,6 +2814,11 @@ where
 		let key_heap = object.key_heap_bytes();
 		let mut old_key_heap = 0;
 
+		// sl: a new item's access stamp (`crate::sampled`): now.
+		if crate::sampled::on() {
+			object.value().set_stamp(crate::sampled::now());
+		}
+
 		let old_object_info = self.objects
 			.insert(hashed_key, object)
 			.map(|old_object| {
@@ -2611,6 +2847,11 @@ where
 		};
 
 		self.status.update_base_used_size(base_size_delta);
+		// sl: sampled LRU: the policy worker hears nothing (`crate::sampled`).
+		if crate::sampled::on() {
+			return Ok(());
+		}
+
 		self.broadcast(WorkerEvent::Set(
 			hashed_key,
 			base_size,

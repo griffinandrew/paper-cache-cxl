@@ -1547,3 +1547,37 @@ fn eight_byte_buckets_hold_the_rows_in_fewer_bytes() {
 		assert!(map.is_empty());
 	}
 }
+
+/// sl: the sampled victim is the oldest-stamped row of the tier asked for, among the rows of the shard it read --
+/// all of them when `n` is past the shard's count.
+#[test]
+fn sample_oldest_takes_the_oldest_stamp_of_its_tier_in_the_shard_it_read() {
+	let map = Map::with_shard_amount(4);
+	let now = 5_000u32;
+	let rows: Vec<(HashedKey, Tier, u32)> = (0..256u64)
+		.map(|i| (key(i), if i % 3 == 0 { Tier::Slow } else { Tier::Fast }, 100 + ((i * 7919) % 1000) as u32))
+		.collect();
+
+	for &(k, tier, stamp) in &rows {
+		let o = object(k, tier);
+
+		o.value().set_stamp(stamp);
+		assert!(map.insert(k, o).is_none());
+	}
+
+	for (tier, seed) in [(Tier::Fast, 1u64), (Tier::Slow, 2), (Tier::Fast, 0xdead_beef), (Tier::Slow, 0x1234_5678_9abc)] {
+		let (k, age, read) = map.sample_oldest(tier, usize::MAX >> 1, seed, now).expect("every shard has rows of each tier");
+		let shard = map.shard_index(k);
+		let in_shard: Vec<_> = rows.iter().filter(|r| r.1 == tier && map.shard_index(r.0) == shard).collect();
+
+		assert_eq!(rows.iter().find(|r| r.0 == k).map(|r| r.1), Some(tier));
+		assert_eq!(age, in_shard.iter().map(|r| now - r.2).max().unwrap());
+		assert_eq!(read, in_shard.len(), "n past the shard's rows reads them all");
+	}
+
+	// A small n reads n rows and answers the oldest of them.
+	let (_, _, read) = map.sample_oldest(Tier::Fast, 5, 3, now).unwrap();
+
+	assert_eq!(read, 5);
+	assert!(Map::with_shard_amount(4).sample_oldest(Tier::Fast, 8, 1, now).is_none());
+}

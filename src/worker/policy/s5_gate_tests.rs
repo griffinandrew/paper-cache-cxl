@@ -65,6 +65,12 @@ fn alone(test: &str, body: impl FnOnce()) {
 	alone_in(module_path!(), test, body);
 }
 
+/// `alone`, with a missed get sending its policy event (`PAPER_SKIP_MISS_EVENTS=0`;
+/// by default it sends none): for a test whose backlog is gets of absent keys.
+fn alone_sending_misses(test: &str, body: impl FnOnce()) {
+	super::test_support::alone_in_with_env(module_path!(), test, &[("PAPER_SKIP_MISS_EVENTS", "0")], body);
+}
+
 /// `alone`, at the drain target the test's byte budgets were sized at (0.95;
 /// `test_support::alone_at_fixture_ratio`): an oversize value is one over the
 /// settled tier's headroom `B - S`, 5% of eff there and 15% at the 0.85
@@ -1138,6 +1144,8 @@ fn a_backlogged_worker_is_not_a_stall() {
 /// and returns the passes it took to handle them and how many of those were
 /// WHOLE passes for the watchdog.
 fn passes_for_a_backlog(n: usize) -> (u64, u64) {
+	assert!(!crate::skip_miss_events(), "the backlog is gets of absent keys: run the test with PAPER_SKIP_MISS_EVENTS=0");
+
 	let cache = cache(PaperPolicy::LruCompactHybrid, gated(Duration::from_secs(2), OnStall::Error));
 	let gate = cache.status.gate();
 
@@ -1173,7 +1181,7 @@ fn a_pass_bound_takes_a_backlog_in_bounded_passes() {
 	super::test_support::alone_in_with_env(
 		module_path!(),
 		"a_pass_bound_takes_a_backlog_in_bounded_passes",
-		&[("PAPER_WORKER_PASS_EVENTS", "4096")],
+		&[("PAPER_SKIP_MISS_EVENTS", "0"), ("PAPER_WORKER_PASS_EVENTS", "4096")],
 		|| {
 			assert_eq!(super::worker_load::pass_events(), 4_096);
 
@@ -1191,7 +1199,7 @@ fn a_pass_bound_takes_a_backlog_in_bounded_passes() {
 /// backlog is one pass, and a whole one.
 #[test]
 fn without_a_pass_bound_a_backlog_is_one_pass() {
-	alone("without_a_pass_bound_a_backlog_is_one_pass", || {
+	alone_sending_misses("without_a_pass_bound_a_backlog_is_one_pass", || {
 		assert_eq!(super::worker_load::pass_events(), usize::MAX, "PAPER_WORKER_PASS_EVENTS is unset in the tests");
 
 		let n = 3 * 4_096 + 2_048;
@@ -1208,6 +1216,8 @@ fn without_a_pass_bound_a_backlog_is_one_pass() {
 /// (whether the gate shed while the backlog lasted, the fast gets it shed
 /// then, whether it still sheds after the backlog, the stats' spells).
 fn shedding_under_a_backlog(n: usize, reads: usize) -> (bool, u64, bool, u64) {
+	assert!(!crate::skip_miss_events(), "the backlog is gets of absent keys: run the test with PAPER_SKIP_MISS_EVENTS=0");
+
 	let _flush = test_hooks::no_flush();
 	let cache = cache(PaperPolicy::LruCompactHybrid, gated(Duration::from_secs(5), OnStall::Error));
 	let gate = cache.status.gate();
@@ -1264,7 +1274,7 @@ fn fast_gets_are_shed_while_the_worker_is_backlogged() {
 		module_path!(),
 		"fast_gets_are_shed_while_the_worker_is_backlogged",
 		// SAMPLE 0: every fast-served get shed (the default sends 1 in 8).
-		&[("PAPER_WORKER_SHED_EVENTS", "1000"), ("PAPER_WORKER_SHED_SAMPLE", "0")],
+		&[("PAPER_SKIP_MISS_EVENTS", "0"), ("PAPER_WORKER_SHED_EVENTS", "1000"), ("PAPER_WORKER_SHED_SAMPLE", "0")],
 		|| {
 			assert_eq!(super::worker_load::shed_events(), 1_000);
 			assert_eq!(super::worker_load::shed_off_events(), 250, "a quarter by default");
@@ -1289,7 +1299,7 @@ fn a_shed_sample_still_sends_one_get_in_k() {
 	super::test_support::alone_in_with_env(
 		module_path!(),
 		"a_shed_sample_still_sends_one_get_in_k",
-		&[("PAPER_WORKER_SHED_EVENTS", "1000"), ("PAPER_WORKER_SHED_SAMPLE", "4")],
+		&[("PAPER_SKIP_MISS_EVENTS", "0"), ("PAPER_WORKER_SHED_EVENTS", "1000"), ("PAPER_WORKER_SHED_SAMPLE", "4")],
 		|| {
 			assert_eq!(crate::worker::shed_sample(), 4);
 
@@ -1309,7 +1319,7 @@ fn a_shed_threshold_of_0_turns_shedding_off() {
 	super::test_support::alone_in_with_env(
 		module_path!(),
 		"a_shed_threshold_of_0_turns_shedding_off",
-		&[("PAPER_WORKER_SHED_EVENTS", "0")],
+		&[("PAPER_SKIP_MISS_EVENTS", "0"), ("PAPER_WORKER_SHED_EVENTS", "0")],
 		|| {
 			assert_eq!(super::worker_load::shed_events(), usize::MAX, "0 is off");
 
@@ -1326,7 +1336,7 @@ fn a_shed_threshold_of_0_turns_shedding_off() {
 /// test builds -- sheds nothing and every fast-served get reaches the policy.
 #[test]
 fn by_default_a_backlog_under_1m_sheds_nothing() {
-	alone("by_default_a_backlog_under_1m_sheds_nothing", || {
+	alone_sending_misses("by_default_a_backlog_under_1m_sheds_nothing", || {
 		assert_eq!(std::env::var_os("PAPER_WORKER_SHED_EVENTS"), None, "the tests run with the default");
 		assert_eq!(std::env::var_os("PAPER_WORKER_SHED_OFF_EVENTS"), None, "the tests run with the default");
 		assert_eq!(std::env::var_os("PAPER_WORKER_SHED_SAMPLE"), None, "the tests run with the default");
@@ -1351,6 +1361,7 @@ fn a_separate_off_threshold_ends_the_spell() {
 		module_path!(),
 		"a_separate_off_threshold_ends_the_spell",
 		&[
+			("PAPER_SKIP_MISS_EVENTS", "0"),
 			("PAPER_WORKER_SHED_EVENTS", "1000"),
 			("PAPER_WORKER_SHED_OFF_EVENTS", "1000"),
 			("PAPER_WORKER_SHED_SAMPLE", "0"),

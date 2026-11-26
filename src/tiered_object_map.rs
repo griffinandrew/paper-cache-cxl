@@ -2256,6 +2256,86 @@ impl<K, V> TieredObjectMap<K, V> {
 			.expect("spawn the index-heat thread");
 	}
 
+	/// SCRATCH (bp-promoload, sl): the sampled-LRU victim (`crate::sampled`). Reads up to `n` rows of `tier`'s
+	/// values, consecutively from a random bucket of a random shard's table for that tier (the fast table for
+	/// `Fast`, stepping over warm rows; the slow table for `Slow`), under the shard's read lock, and answers
+	/// the one whose access stamp is oldest: `(key, age, rows read)`. Up to four shards are tried when one has
+	/// none (the rows read count them all). `None` when none of them had one, or the layout is not the split
+	/// map's two hashbrown tables (buckets, F14, whole shards and all-CXL keep their rows elsewhere).
+	pub fn sample_oldest(&self, tier: Tier, n: usize, rand: u64, now: u32) -> Option<(HashedKey, u32, usize)> {
+		let c = &self.config;
+
+		if c.whole_shards() || c.buckets || c.f14 || c.all_cxl || c.bucket_slots.is_some() {
+			static SAID: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+			SAID.get_or_init(|| eprintln!("SAMPLED WARNING: sample_oldest needs the split map's hashbrown tables"));
+			return None;
+		}
+
+		let mut read = 0usize;
+
+		for attempt in 0..4u32 {
+			let r = rand.rotate_left(attempt * 16) ^ u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+			let shard = self.shards[(r as usize) & (self.shards.len() - 1)].0.lock.read();
+			let (best, got) = match tier {
+				Tier::Fast => Self::sample_table(&shard.fast, tier, n, r >> 32, now),
+				Tier::Slow => Self::sample_table(&shard.slow, tier, n, r >> 32, now),
+			};
+
+			read += got;
+
+			if let Some((key, age)) = best {
+				return Some((key, age, read));
+			}
+		}
+
+		None
+	}
+
+	/// SCRATCH (bp-promoload, sl): `sample_oldest`'s read of one table: up to `n` rows of `tier`'s values from
+	/// bucket `start % buckets` on (16 visits a row at most, 64 at least), and the oldest of them.
+	fn sample_table<A: Allocator>(
+		table: &HashTable<Row<K, V>, A>,
+		tier: Tier,
+		n: usize,
+		start: u64,
+		now: u32,
+	) -> (Option<(HashedKey, u32)>, usize) {
+		if table.is_empty() {
+			return (None, 0);
+		}
+
+		let buckets = table.num_buckets();
+		let start = (start as usize) % buckets;
+		let visits = buckets.min(n.saturating_mul(16).max(64));
+		let mut best: Option<(HashedKey, u32)> = None;
+		let mut got = 0usize;
+
+		for v in 0..visits {
+			if got >= n {
+				break;
+			}
+
+			let Some(row) = table.get_bucket((start + v) % buckets) else { continue };
+			let value = row.1.value();
+
+			// A warm row: a slow value's row kept in the fast table.
+			if value.tier() != tier {
+				continue;
+			}
+
+			got += 1;
+
+			let age = crate::sampled::age(now, value.stamp());
+
+			if best.is_none_or(|(_, b)| age > b) {
+				best = Some((row.0, age));
+			}
+		}
+
+		(best, got)
+	}
+
 	/// One shard's share of the warm-row budget.
 	#[inline]
 	fn warm_share(&self) -> u64 {

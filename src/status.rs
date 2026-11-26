@@ -152,6 +152,9 @@ pub struct AtomicStatus {
 	/// adding this feature doesn't require touching every other value type's
 	/// constructor throughout lib.rs — `AtomicStatus::new` is the only
 	/// construction site.
+	/// rg: the lossy read rings (`PAPER_READ_RING`), `None` when off.
+	#[cfg(feature = "hybrid_cache_common")]
+	read_rings: Option<crate::read_ring::ReadRings>,
 	#[cfg(feature = "hybrid_cache_common")]
 	hybrid_promotions: AtomicU64,
 	#[cfg(feature = "hybrid_cache_common")]
@@ -525,6 +528,8 @@ impl AtomicStatus {
 			#[cfg(feature = "hybrid_cache_common")]
 			fast_tier_capacity: AtomicCacheSize::default(),
 			#[cfg(feature = "hybrid_cache_common")]
+			read_rings: crate::read_ring::ReadRings::from_env(),
+			#[cfg(feature = "hybrid_cache_common")]
 			hybrid_promotions: AtomicU64::default(),
 			#[cfg(feature = "hybrid_cache_common")]
 			hybrid_demotions: AtomicU64::default(),
@@ -877,6 +882,13 @@ impl AtomicStatus {
 	#[must_use]
 	pub fn effective_fast_capacity(&self) -> CacheSize {
 		self.gate.eff()
+	}
+
+	/// rg: the lossy read rings, when on.
+	#[cfg(feature = "hybrid_cache_common")]
+	#[inline]
+	pub(crate) fn read_rings(&self) -> Option<&crate::read_ring::ReadRings> {
+		self.read_rings.as_ref()
 	}
 
 	/// The per-object model's figure from the status alone, `F - L * omega`,

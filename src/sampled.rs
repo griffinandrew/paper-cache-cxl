@@ -1,0 +1,331 @@
+/*
+ * Copyright (c) Kia Shakiba
+ *
+ * This source code is licensed under the GNU AGPLv3 license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+//! SCRATCH (bp-promoload, sl): SAMPLED LRU, after Redis's approximated LRU and CacheLib's inline eviction.
+//! Off unless `PAPER_SAMPLED=1`.
+//!
+//! No policy list and no per-access events. Every item carries a 32-bit ACCESS STAMP in the high half of its
+//! `fused_thin` count word (`value_thin`): the coarse clock below, written by the item's insert and by every hit
+//! (one compare-exchange, skipped when the stamp already holds the current tick), and carried by a migration.
+//! Victims are picked by SAMPLING: `n` consecutive rows from a random bucket of a random shard's FAST table (to
+//! demote) or SLOW table (to evict) -- `TieredObjectMap::sample_oldest` -- and the oldest stamp goes.
+//!
+//! The work runs in the threads that cause it, as in CacheLib's `allocate()`: a SET, before it allocates, evicts
+//! while it would put the cache over `high x max_size` and -- for a value built fast -- demotes while it would put
+//! the fast tier's value bytes over `fast_frac x eff`, at most `max_per_set` victims per SET (the next SET carries
+//! on). A hit served from the slow tier queues its promotion on this mode's own migration queue (LRU: every slow hit
+//! promotes). The policy worker receives no events: run with `PAPER_EVICT_NO_FALLBACK=1` so its passes, finding
+//! an empty stack, evict nothing.
+//!
+//! Knobs: `PAPER_SAMPLED_N` (rows per sample, 8), `PAPER_SAMPLED_TICK_US` (the clock's tick, 1000),
+//! `PAPER_SAMPLED_MAX_PER_SET` (8), `PAPER_SAMPLED_FAST_FRAC` (the fast tier's value target as a share of eff, the
+//! LRU stack's resting level: `FAST_TIER_DRAIN_TARGET` or 0.85), `PAPER_SAMPLED_HIGH` (evict above this share of
+//! max_size, the worker's 0.98 trigger), `PAPER_SAMPLED_PROMOTERS` (the promotion queue's threads, 2).
+
+use std::{
+	cell::Cell,
+	sync::{
+		OnceLock,
+		atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
+	},
+	time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+	pub n: usize,
+	pub tick: Duration,
+	pub max_per_set: usize,
+	pub fast_frac: f64,
+	pub high: f64,
+	pub promoters: usize,
+}
+
+fn parse<T: std::str::FromStr>(key: &str) -> Option<T> {
+	std::env::var(key).ok().and_then(|v| v.trim().parse::<T>().ok())
+}
+
+fn frac(key: &str) -> Option<f64> {
+	parse::<f64>(key).filter(|f| *f > 0.0 && *f <= 1.0)
+}
+
+/// The mode's settings, read once; `None` (off) unless `PAPER_SAMPLED=1`.
+pub fn config() -> Option<&'static Config> {
+	static C: OnceLock<Option<Config>> = OnceLock::new();
+
+	C.get_or_init(|| {
+		if !std::env::var("PAPER_SAMPLED").is_ok_and(|v| v.trim() == "1") {
+			return None;
+		}
+
+		let c = Config {
+			n: parse::<usize>("PAPER_SAMPLED_N").filter(|&n| n > 0).unwrap_or(8),
+			tick: Duration::from_micros(parse::<u64>("PAPER_SAMPLED_TICK_US").filter(|&t| t > 0).unwrap_or(1000)),
+			max_per_set: parse::<usize>("PAPER_SAMPLED_MAX_PER_SET").filter(|&m| m > 0).unwrap_or(8),
+			fast_frac: frac("PAPER_SAMPLED_FAST_FRAC").or_else(|| frac("FAST_TIER_DRAIN_TARGET")).unwrap_or(0.85),
+			high: frac("PAPER_SAMPLED_HIGH").unwrap_or(0.98),
+			promoters: parse::<usize>("PAPER_SAMPLED_PROMOTERS").filter(|&p| p > 0).unwrap_or(2),
+		};
+
+		eprintln!(
+			"SAMPLED on n={} tick_us={} max_per_set={} fast_frac={} high={} promoters={}",
+			c.n,
+			c.tick.as_micros(),
+			c.max_per_set,
+			c.fast_frac,
+			c.high,
+			c.promoters
+		);
+
+		Some(c)
+	})
+	.as_ref()
+}
+
+/// Whether the mode is on: one load after the first call.
+#[inline]
+pub fn on() -> bool {
+	static ON: OnceLock<bool> = OnceLock::new();
+
+	*ON.get_or_init(|| config().is_some())
+}
+
+/// The coarse clock, in ticks since the ticker started. Starts at 1 so a stamp of 0 (an item never stamped) reads
+/// as old.
+static TICK: AtomicU32 = AtomicU32::new(1);
+
+#[inline]
+pub fn now() -> u32 {
+	TICK.load(Relaxed)
+}
+
+/// The age of `stamp` now, wrapping (a 1 ms tick wraps after 49 days).
+#[inline]
+pub fn age(now: u32, stamp: u32) -> u32 {
+	now.wrapping_sub(stamp)
+}
+
+/// Of `(key, stamp)` candidates, the oldest as `(key, age)`: the largest age, the first of equals.
+pub fn oldest<K: Copy>(now: u32, candidates: &[(K, u32)]) -> Option<(K, u32)> {
+	let mut best: Option<(K, u32)> = None;
+
+	for &(k, s) in candidates {
+		let a = age(now, s);
+
+		if best.is_none_or(|(_, b)| a > b) {
+			best = Some((k, a));
+		}
+	}
+
+	best
+}
+
+/// Starts the process's ticker thread, once: the clock is the ticks elapsed since it started, plus one.
+pub fn start_ticker() {
+	static STARTED: OnceLock<()> = OnceLock::new();
+
+	let Some(cfg) = config().copied() else { return };
+
+	STARTED.get_or_init(|| {
+		std::thread::Builder::new()
+			.name("sampled-tick".into())
+			.spawn(move || {
+				let t0 = Instant::now();
+				let tick = cfg.tick.as_nanos().max(1);
+
+				loop {
+					std::thread::sleep(cfg.tick);
+					TICK.store(((t0.elapsed().as_nanos() / tick) as u32).wrapping_add(1).max(1), Relaxed);
+				}
+			})
+			.expect("spawn the sampled-tick thread");
+	});
+}
+
+/// What the mode did, counted per thread and folded into the totals every 4,096 counts and when the thread exits.
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub enum Stat {
+	/// SETs that found the cache over its limit.
+	SetsOverMax,
+	/// SETs that found the fast tier over its target.
+	SetsOverFast,
+	/// SETs that stopped at `max_per_set` with work left.
+	SetsCapped,
+	Demoted,
+	/// Demotions that moved nothing (the victim was gone, already slow, or replaced meanwhile).
+	DemoteNoop,
+	/// Rows read for demotions.
+	DemoteSamples,
+	/// Demotion samples that found no fast row (four shards tried).
+	DemoteEmpty,
+	Evicted,
+	EvictNoop,
+	EvictSamples,
+	EvictEmpty,
+	/// Eviction samples that found no slow row and took a fast one.
+	EvictFromFast,
+	/// Promotions queued (completed ones are the cache's `Promotions`).
+	PromoteQueued,
+	/// Slow hits not queued: a migration of the key's bucket was already in flight.
+	PromoteInFlight,
+}
+
+const STATS: usize = Stat::PromoteInFlight as usize + 1;
+const NAMES: [&str; STATS] = [
+	"sets_over_max",
+	"sets_over_fast",
+	"sets_capped",
+	"demoted",
+	"demote_noop",
+	"demote_samples",
+	"demote_empty",
+	"evicted",
+	"evict_noop",
+	"evict_samples",
+	"evict_empty",
+	"evict_from_fast",
+	"promote_queued",
+	"promote_in_flight",
+];
+
+static TOTALS: [AtomicU64; STATS] = [const { AtomicU64::new(0) }; STATS];
+
+/// One thread's counts.
+struct Local {
+	v: [Cell<u64>; STATS],
+	n: Cell<u32>,
+}
+
+impl Local {
+	fn flush(&self) {
+		for (i, x) in self.v.iter().enumerate() {
+			let x = x.replace(0);
+
+			if x != 0 {
+				TOTALS[i].fetch_add(x, Relaxed);
+			}
+		}
+
+		self.n.set(0);
+	}
+}
+
+impl Drop for Local {
+	fn drop(&mut self) {
+		self.flush();
+	}
+}
+
+thread_local! {
+	static LOCAL: Local = const { Local { v: [const { Cell::new(0) }; STATS], n: Cell::new(0) } };
+}
+
+#[inline]
+pub fn count(stat: Stat, by: u64) {
+	let _ = LOCAL.try_with(|l| {
+		let c = &l.v[stat as usize];
+
+		c.set(c.get() + by);
+
+		let n = l.n.get() + 1;
+
+		if n >= 4096 {
+			l.flush();
+		} else {
+			l.n.set(n);
+		}
+	});
+}
+
+/// The totals so far, this thread's folded in first (other live threads are short by under 4,096 counts each).
+pub fn totals() -> [u64; STATS] {
+	let _ = LOCAL.try_with(Local::flush);
+
+	std::array::from_fn(|i| TOTALS[i].load(Relaxed))
+}
+
+/// `SAMPLED_STATS ...`, with the samples per victim.
+pub fn dump() {
+	let t = totals();
+	let mut line = String::from("SAMPLED_STATS");
+
+	for (i, name) in NAMES.iter().enumerate() {
+		line.push_str(&format!(" {}={}", name, t[i]));
+	}
+
+	let per = |rows: u64, victims: u64| rows as f64 / victims.max(1) as f64;
+	let demotes = t[Stat::Demoted as usize] + t[Stat::DemoteNoop as usize];
+	let evicts = t[Stat::Evicted as usize] + t[Stat::EvictNoop as usize];
+
+	line.push_str(&format!(
+		" rows_per_demotion={:.2} rows_per_eviction={:.2} tick={}",
+		per(t[Stat::DemoteSamples as usize], demotes),
+		per(t[Stat::EvictSamples as usize], evicts),
+		now()
+	));
+	eprintln!("{line}");
+}
+
+/// A per-thread xorshift for the sample's shard and bucket.
+#[inline]
+pub fn rand() -> u64 {
+	thread_local! {
+		static S: Cell<u64> = const { Cell::new(0) };
+	}
+
+	S.with(|s| {
+		let mut x = s.get();
+
+		if x == 0 {
+			x = (s as *const Cell<u64> as u64 ^ 0x9E37_79B9_7F4A_7C15).wrapping_mul(0xBF58_476D_1CE4_E5B9) | 1;
+		}
+
+		x ^= x << 13;
+		x ^= x >> 7;
+		x ^= x << 17;
+		s.set(x);
+		x
+	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn oldest_is_the_largest_age_across_the_wrap() {
+		// now = 5 after a wrap: stamp u32::MAX - 2 is 8 ticks old, stamp 1 is 4, stamp 5 is 0.
+		let c = [(1u64, 1u32), (2, u32::MAX - 2), (3, 5)];
+
+		assert_eq!(oldest(5, &c), Some((2, 8)));
+		assert_eq!(oldest::<u64>(5, &[]), None);
+	}
+
+	#[test]
+	fn oldest_keeps_the_first_of_equal_ages() {
+		assert_eq!(oldest(10, &[(7u64, 3u32), (8, 3)]), Some((7, 7)));
+	}
+
+	#[test]
+	fn rand_moves_and_is_never_zero() {
+		let a = rand();
+		let b = rand();
+
+		assert_ne!(a, b);
+		assert_ne!(a, 0);
+		assert_ne!(b, 0);
+	}
+
+	#[test]
+	fn counts_reach_the_totals() {
+		let before = totals()[Stat::EvictEmpty as usize];
+
+		count(Stat::EvictEmpty, 3);
+		assert_eq!(totals()[Stat::EvictEmpty as usize], before + 3);
+	}
+}

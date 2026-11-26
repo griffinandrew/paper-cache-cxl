@@ -819,6 +819,11 @@ pub mod migration_queue {
 
 		let new_value = old_value.migrated_to(tier);
 
+		// sl: the copy keeps the access stamp (`crate::sampled`; a promotion's hit stamped it just before).
+		if crate::sampled::on() {
+			new_value.set_stamp(old_value.stamp());
+		}
+
 		// P against B, as this copy leaves it (a promotion's charge is in P).
 		if let Some(gate) = gate {
 			gate.observe_phys();
@@ -3657,9 +3662,33 @@ where
 			#[cfg(not(feature = "hybrid_cache_common"))]
 			let bound = usize::MAX;
 
+			// rf: with PAPER_READ_RING_FIRST=1, Caffeine's order -- every written slot of the read rings first (at most
+			// stripes x slots, outside the pass bound), then up to `bound` channel events. The pass is backlogged only
+			// when the CHANNEL filled the bound.
+			#[cfg(feature = "hybrid_cache_common")]
+			let ring_first = match self.status.read_rings() {
+				Some(rings) if rings.first() => {
+					rings.drain_into(&mut events, usize::MAX);
+					events.len()
+				}
+				_ => 0,
+			};
+			#[cfg(not(feature = "hybrid_cache_common"))]
+			let ring_first = 0usize;
+
 			events.extend(self.listener.try_iter().take(bound));
 
-			let backlogged = events.len() >= bound;
+			// rg: the read rings' hits, after the channel's events (sets first), in whatever room the pass bound left.
+			#[cfg(feature = "hybrid_cache_common")]
+			if let Some(rings) = self.status.read_rings() {
+				if !rings.first() {
+					let room = bound.saturating_sub(events.len());
+
+					rings.drain_into(&mut events, room);
+				}
+			}
+
+			let backlogged = events.len() - ring_first >= bound;
 
 			// Fast-served gets shed while the backlog is deep: by default
 			// from 1M events until it falls under 250K, every policy
@@ -3712,6 +3741,16 @@ where
 					WorkerEvent::Shutdown => {
 						// Real totals, whatever this run's call volume was.
 						self.status.migstats().dump_final();
+						crate::total_gate::dump();
+
+						if crate::sampled::on() {
+							crate::sampled::dump();
+						}
+
+						#[cfg(feature = "hybrid_cache_common")]
+						if let Some(rings) = self.status.read_rings() {
+							rings.dump();
+						}
 
 						return Ok(());
 					},
@@ -3888,7 +3927,8 @@ where
 			#[cfg(test)]
 			self.status.record_policy_worker_pass();
 
-			self.delay_event_loop(now, has_current_set, backlogged);
+			// lx: a pass whose eviction call stopped at `PAPER_EVICT_CALL_MAX` has evictions left: no sleep.
+			self.delay_event_loop(now, has_current_set, backlogged || crate::total_gate::last_call_capped());
 		}
 	}
 }
@@ -5306,12 +5346,22 @@ where
 		// effect.
 		let mut draining = false;
 
+		// SCRATCH (bp-promoload, lx): `PAPER_EVICT_CALL_MAX` (`crate::total_gate`): at most this many victims per
+		// call, missed ones included; 0 is no cap.
+		let cap = crate::total_gate::evict_call_max();
+		let (mut iters, mut capped) = (0usize, false);
+
 		// The capacity pass's own statistics (S8): what it evicted while armed.
 		#[cfg(feature = "hybrid_cache_common")]
 		let (mut capacity_objects, mut capacity_bytes) = (0u64, 0u64);
 
 		loop {
 			let used_size = self.status.used_size(&policy);
+
+			// lx: the peak in TOTALGATE_STATS.
+			if iters == 0 {
+				crate::total_gate::note_used(used_size as u64, max_cache_size as u64);
+			}
 
 			let over_max_size = match draining {
 				false => used_size > trigger_size,
@@ -5334,7 +5384,20 @@ where
 				break;
 			}
 
-			match self.evict_victim(true)? {
+			// The cap: stop here, counted as a call like any other; the pass is then backlogged (no sleep).
+			if cap > 0 && iters >= cap {
+				let stats = self.status.migstats();
+
+				migstats::rec(&stats.evict, &stats.evict_tot, _evicted_this_call);
+				stats.etick();
+				capped = true;
+				break;
+			}
+
+			iters += 1;
+
+			// nf: `PAPER_EVICT_NO_FALLBACK=1` (`crate::total_gate`) -- no random erase when the stack names no victim.
+			match self.evict_victim(!crate::total_gate::no_fallback())? {
 				Victim::Evicted(_base_size) => {
 					#[cfg(feature = "hybrid_cache_common")]
 					if draining {
@@ -5344,11 +5407,19 @@ where
 				},
 
 				Victim::Missed => continue,
-				Victim::Exhausted => break,
+				Victim::Exhausted => {
+					if crate::total_gate::no_fallback() {
+						crate::total_gate::note_exhausted();
+					}
+
+					break;
+				},
 			}
 
 			_evicted_this_call += 1;
 		}
+
+		crate::total_gate::note_call(capped);
 
 		// An armed pass, and what it took (S8): `draining` is set by the
 		// capacity condition alone, never by a stack's own budget.
