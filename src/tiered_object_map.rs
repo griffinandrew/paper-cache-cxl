@@ -2273,6 +2273,9 @@ impl<K, V> TieredObjectMap<K, V> {
 		}
 
 		let mut read = 0usize;
+		// q3i: with warm rows a slow object's row may sit in the fast table (every one of them under
+		// SPLIT_WARM_ROWS=inf, the slow table then empty).
+		let warm = self.warm_budget() > 0;
 
 		for attempt in 0..4u32 {
 			let r = rand.rotate_left(attempt * 16) ^ u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -2282,6 +2285,18 @@ impl<K, V> TieredObjectMap<K, V> {
 			} else {
 				match tier {
 					Tier::Fast => Self::sample_table(&shard.fast, tier, n, r >> 32, now),
+					// q3i: both tables' rows of slow values, each from its own start, the older kept.
+					Tier::Slow if warm => {
+						let (a, got_a) = Self::sample_table(&shard.slow, tier, n, r >> 32, now);
+						let (b, got_b) =
+							Self::sample_table(&shard.fast, tier, n, r.wrapping_mul(0xD6E8_FEB8_6659_FD93) >> 32, now);
+						let best = match (a, b) {
+							(Some(x), Some(y)) => Some(if y.1 > x.1 { y } else { x }),
+							(x, y) => x.or(y),
+						};
+
+						(best, got_a + got_b)
+					},
 					Tier::Slow => Self::sample_table(&shard.slow, tier, n, r >> 32, now),
 				}
 			};
