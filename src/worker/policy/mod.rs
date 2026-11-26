@@ -4237,13 +4237,14 @@ where
 
 			if let Some(mover) = &worker.row_mover {
 				eprintln!(
-					"ROWSTACK on: policy={policy} rows={} row_unit={} stack_fast_capacity={budget} drain_target={} movers={} queue={} sample_every={} (the stack's fast part is the rows kept in DRAM, objects static; its moves go to the row movers)",
+					"ROWSTACK on: policy={policy} rows={} row_unit={} stack_fast_capacity={budget} drain_target={} movers={} queue={} sample_every={} table={} (the stack's fast part is the rows kept in DRAM, objects static; its moves go to the row movers)",
 					mover.rows(),
 					crate::row_mover::ROW_UNIT,
 					policy_stack::drain_target::ratio(),
 					mover.movers(),
 					crate::row_mover::QUEUE,
 					crate::row_mover::SAMPLE_EVERY,
+					mover.note,
 				);
 			}
 		}
@@ -4572,12 +4573,17 @@ where
 
 		let (apply, probe) = (objects.clone(), objects.clone());
 
-		Some(crate::row_mover::RowMover::spawn(
+		let mut mover = crate::row_mover::RowMover::spawn(
 			rows,
 			crate::row_mover::movers(),
 			std::sync::Arc::new(move |key: HashedKey, tier: Tier| apply.move_row(key, tier)),
 			std::sync::Arc::new(move |key: HashedKey| probe.table_of(&key)),
-		))
+		);
+
+		// rsa: which DRAM row table, for the ROWSTACK line.
+		mover.note = objects.row_table_note();
+
+		Some(mover)
 	}
 
 	/// rtp phase 2: no row movers without the per-tier map.

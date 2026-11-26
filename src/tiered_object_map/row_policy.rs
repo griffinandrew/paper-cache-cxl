@@ -676,6 +676,8 @@ impl<K, V> Shard<K, V> {
 		self.rp_halve_if_due();
 
 		match kind {
+			// rsa: the stack's rows on the set-associative DRAM table.
+			RowPolicyKind::Stack if self.sa.is_some() => self.sa_place(row),
 			RowPolicyKind::Stack => hb_insert(&mut self.fast, &mut self.hb_fast, row),
 			RowPolicyKind::Lru => {
 				if self.fast.len() >= cap {
@@ -1009,7 +1011,7 @@ impl<K, V> TieredObjectMap<K, V> {
 	/// `amount` shards under `config` with the row policy `kind` and a budget of `rows` DRAM rows, all shards
 	/// together (refused, and none, as the environment's would be: see the module doc). No copy cache.
 	pub fn with_row_policy(amount: usize, config: SplitConfig, kind: RowPolicyKind, rows: u64) -> Self {
-		Self::with_parts(amount, config, 0, Some((kind, rows)), false)
+		Self::with_parts(amount, config, 0, Some((kind, rows)), false, None)
 	}
 
 	/// The row policy, if one is on.
@@ -1026,6 +1028,11 @@ impl<K, V> TieredObjectMap<K, V> {
 	/// gone, or a row already there, is answered and nothing done.
 	pub fn move_row(&self, key: HashedKey, to: Tier) -> RowMove {
 		let mut shard = self.shard(key).write();
+
+		// rsa: on the set-associative DRAM table (lazy demotions, conflicts).
+		if shard.sa.is_some() {
+			return shard.sa_move(key, to);
+		}
 
 		let Some((table, _)) = shard.find(key) else { return RowMove::Gone };
 
@@ -1153,7 +1160,7 @@ mod tests {
 			assert_eq!(Map::with_row_policy(4, config, RowPolicyKind::Lru, 1000).row_policy(), None, "{config:?}");
 		}
 
-		let copy = Map::with_parts(4, SplitConfig { all_cxl: true, ..SplitConfig::ORIGINAL }, 64 * 1024, Some((RowPolicyKind::Lfu, 1000)), false);
+		let copy = Map::with_parts(4, SplitConfig { all_cxl: true, ..SplitConfig::ORIGINAL }, 64 * 1024, Some((RowPolicyKind::Lfu, 1000)), false, None);
 		assert_eq!(copy.row_policy(), None);
 		assert!(copy.split_stats().copy_lines > 0, "the copy cache stays");
 

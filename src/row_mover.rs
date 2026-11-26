@@ -36,6 +36,10 @@ pub enum RowMove {
 	InPlace,
 	/// The key is gone.
 	Gone,
+	/// rsa: a demotion recorded lazily (the row stays in DRAM, unwanted, until its way is needed).
+	Lazy,
+	/// rsa: a promotion whose DRAM line had all 4 ways wanted: the row stays on CXL.
+	Conflict,
 }
 
 /// What the stack charges a key in this mode (an object size, in the stack's bytes).
@@ -89,6 +93,8 @@ struct Local {
 	to_cxl: u64,
 	in_place: u64,
 	gone: u64,
+	lazy: u64,
+	conflict: u64,
 	delay_sum: u64,
 	delay_max: u64,
 	hist: Vec<u64>,
@@ -96,13 +102,13 @@ struct Local {
 
 impl Default for Local {
 	fn default() -> Self {
-		Local { to_dram: 0, to_cxl: 0, in_place: 0, gone: 0, delay_sum: 0, delay_max: 0, hist: vec![0; BUCKETS] }
+		Local { to_dram: 0, to_cxl: 0, in_place: 0, gone: 0, lazy: 0, conflict: 0, delay_sum: 0, delay_max: 0, hist: vec![0; BUCKETS] }
 	}
 }
 
 impl Local {
 	fn applied(&self) -> u64 {
-		self.to_dram + self.to_cxl + self.in_place + self.gone
+		self.to_dram + self.to_cxl + self.in_place + self.gone + self.lazy + self.conflict
 	}
 
 	fn merge(&mut self, other: &Local) {
@@ -110,6 +116,8 @@ impl Local {
 		self.to_cxl += other.to_cxl;
 		self.in_place += other.in_place;
 		self.gone += other.gone;
+		self.lazy += other.lazy;
+		self.conflict += other.conflict;
 		self.delay_sum += other.delay_sum;
 		self.delay_max = self.delay_max.max(other.delay_max);
 
@@ -149,6 +157,8 @@ pub(crate) struct RowMover {
 	applied: Arc<AtomicU64>,
 	probe: ProbeFn,
 	rows: u64,
+	/// The DRAM row table, for the `ROWSTACK` line (`TieredObjectMap::row_table_note`).
+	pub(crate) note: String,
 
 	submitted: Cell<u64>,
 	/// Of them, LFU's latched new keys, which its stack files slow without a push (`submit_unpushed`).
@@ -191,6 +201,8 @@ impl RowMover {
 								(RowMove::Moved, Tier::Slow) => local.to_cxl += 1,
 								(RowMove::InPlace, _) => local.in_place += 1,
 								(RowMove::Gone, _) => local.gone += 1,
+								(RowMove::Lazy, _) => local.lazy += 1,
+								(RowMove::Conflict, _) => local.conflict += 1,
 							}
 
 							let ns = stamp.elapsed().as_nanos() as u64;
@@ -212,6 +224,7 @@ impl RowMover {
 			applied,
 			probe,
 			rows,
+			note: String::new(),
 			submitted: Cell::new(0),
 			unpushed: Cell::new(0),
 			depth_max: Cell::new(0),
@@ -322,7 +335,7 @@ impl RowMover {
 		let applied = total.applied();
 
 		format!(
-			"ROWMOVES rows={} movers={} queue_cap={QUEUE} submitted={} unpushed_sets={} applied={applied} moved_to_dram={} moved_to_cxl={} stale_in_place={} stale_gone={} delay_mean_us={:.2} delay_p50_us={:.2} delay_p99_us={:.2} delay_p999_us={:.2} delay_max_us={:.2} queue_max={} full_waits={} full_wait_ms={:.2} get_samples={} get_agree={} get_row_cxl_stack_dram={} get_row_dram_stack_cxl={} get_untracked={} get_absent={} (1 in {SAMPLE_EVERY} GET hits, before the stack hears the hit)",
+			"ROWMOVES rows={} movers={} queue_cap={QUEUE} submitted={} unpushed_sets={} applied={applied} moved_to_dram={} moved_to_cxl={} stale_in_place={} stale_gone={} lazy_demotions={} conflicts={} delay_mean_us={:.2} delay_p50_us={:.2} delay_p99_us={:.2} delay_p999_us={:.2} delay_max_us={:.2} queue_max={} full_waits={} full_wait_ms={:.2} get_samples={} get_agree={} get_row_cxl_stack_dram={} get_row_dram_stack_cxl={} get_untracked={} get_absent={} (1 in {SAMPLE_EVERY} GET hits, before the stack hears the hit)",
 			self.rows,
 			movers,
 			self.submitted.get(),
@@ -331,6 +344,8 @@ impl RowMover {
 			total.to_cxl,
 			total.in_place,
 			total.gone,
+			total.lazy,
+			total.conflict,
 			if applied == 0 { 0.0 } else { total.delay_sum as f64 / applied as f64 / 1000.0 },
 			total.quantile_us(0.50),
 			total.quantile_us(0.99),
