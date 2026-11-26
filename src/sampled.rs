@@ -38,6 +38,9 @@
 //! mr: `PAPER_SAMPLED_PROMOTER_ROOM`, `PAPER_SAMPLED_BG_FAST_LOW`, `PAPER_SAMPLED_BG_TOTAL_LOW`,
 //! `PAPER_SAMPLED_BG_SLEEP_US`, `PAPER_SAMPLED_BG_THREADS`: room made off the set path (`crate::sampled_room`).
 //!
+//! nd: `PAPER_SAMPLED_LFU_DECAY_MS=0`: LFU counters never decay (with `PAPER_SAMPLED_LFU_LOG_FACTOR=0`, every hit
+//! counts: exact LFU's order up to 255 hits, ties oldest first at 1 s).
+//!
 //! po: THE POOL, after Redis's eviction pool. Each thread keeps two pools (fast and slow) of the oldest-stamped
 //! candidates its samples have seen. A victim's sample offers every row it read to the pool, which keeps the
 //! `pool` oldest; the pool's oldest then goes -- once a fresh read of its stamp agrees: a candidate gone or now in
@@ -68,6 +71,9 @@ pub struct Config {
 	pub lfu_log_factor: f64,
 	/// sq: one decay period in ticks (`PAPER_SAMPLED_LFU_DECAY_MS`, 1000 ms).
 	pub lfu_decay_ticks: u32,
+	/// nd: whether counters decay (`PAPER_SAMPLED_LFU_DECAY_MS=0`: never, as exact LFU; the periods then only
+	/// order equal counters, oldest first, at 1 s).
+	pub lfu_decay: bool,
 	/// pg: when a slow hit promotes (`PAPER_SAMPLED_PROMOTE`: every, second, gap).
 	pub promote: Promote,
 	/// pg: `gap`'s window, as a multiple of `dram_life` (`PAPER_SAMPLED_GAP_SCALE`, 1).
@@ -101,13 +107,16 @@ pub fn config() -> Option<&'static Config> {
 		}
 
 		let tick_us = parse::<u64>("PAPER_SAMPLED_TICK_US").filter(|&t| t > 0).unwrap_or(1000);
-		let decay_ms = parse::<u64>("PAPER_SAMPLED_LFU_DECAY_MS").filter(|&d| d > 0).unwrap_or(1000);
+		let decay_ms_set = parse::<u64>("PAPER_SAMPLED_LFU_DECAY_MS");
+		let lfu_decay = decay_ms_set != Some(0);
+		let decay_ms = decay_ms_set.filter(|&d| d > 0).unwrap_or(1000);
 		let c = Config {
 			n: parse::<usize>("PAPER_SAMPLED_N").filter(|&n| n > 0).unwrap_or(8),
 			tick: Duration::from_micros(tick_us),
 			lfu: std::env::var("PAPER_SAMPLED_POLICY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("lfu")),
 			lfu_log_factor: parse::<f64>("PAPER_SAMPLED_LFU_LOG_FACTOR").filter(|f| *f >= 0.0).unwrap_or(10.0),
 			lfu_decay_ticks: (decay_ms.saturating_mul(1000) / tick_us).clamp(1, u64::from(u32::MAX)) as u32,
+			lfu_decay,
 			promote: match std::env::var("PAPER_SAMPLED_PROMOTE").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
 				Ok("second") => Promote::Second,
 				Ok("gap") => Promote::Gap,
@@ -127,7 +136,7 @@ pub fn config() -> Option<&'static Config> {
 		};
 
 		eprintln!(
-			"SAMPLED on n={} tick_us={} max_per_set={} fast_frac={} high={} promoters={} pool={} policy={} lfu_log_factor={} lfu_decay_ticks={} promote={} gap_scale={} promoter_room={} bg_fast_low={} bg_total_low={} bg_threads={}",
+			"SAMPLED on n={} tick_us={} max_per_set={} fast_frac={} high={} promoters={} pool={} policy={} lfu_log_factor={} lfu_decay_ticks={} promote={} gap_scale={} promoter_room={} bg_fast_low={} bg_total_low={} bg_threads={} lfu_decay={}",
 			c.n,
 			c.tick.as_micros(),
 			c.max_per_set,
@@ -147,7 +156,8 @@ pub fn config() -> Option<&'static Config> {
 			c.promoter_room,
 			c.bg_fast_low,
 			c.bg_total_low,
-			c.bg_threads
+			c.bg_threads,
+			c.lfu_decay
 		);
 
 		Some(c)
@@ -353,10 +363,24 @@ pub fn lfu_pack(counter: u8, period: u32) -> u32 {
 /// `LFUDecrAndReturn`).
 #[inline]
 pub fn lfu_decayed(period_now: u32, stamp: u32) -> (u32, u8) {
+	lfu_decayed_with(period_now, stamp, lfu_decays())
+}
+
+/// nd: `lfu_decayed` with the decay on or off (off: the counter as stored, the periods still counted).
+#[inline]
+pub fn lfu_decayed_with(period_now: u32, stamp: u32, decay: bool) -> (u32, u8) {
 	let periods = period_now.wrapping_sub(stamp) & LFU_TIME;
 	let counter = (stamp >> 24) as u8;
 
-	(periods, counter.saturating_sub(periods.min(255) as u8))
+	(periods, if decay { counter.saturating_sub(periods.min(255) as u8) } else { counter })
+}
+
+/// nd: whether LFU counters decay (on unless `PAPER_SAMPLED_LFU_DECAY_MS=0`): one load after the first call.
+#[inline]
+pub fn lfu_decays() -> bool {
+	static D: OnceLock<bool> = OnceLock::new();
+
+	*D.get_or_init(|| config().is_none_or(|c| c.lfu_decay))
 }
 
 /// A hit's new stamp: the decay, then Redis's `LFULogIncr` (+1 with probability 1 / ((counter - 5) x factor + 1),
@@ -745,6 +769,15 @@ mod tests {
 		assert_eq!(lfu_decayed(300, s), (297, 0));
 		// Across the 24-bit wrap: last access at period 0xFF_FFFE, now 1, three periods.
 		assert_eq!(lfu_decayed(1, lfu_pack(10, 0xFF_FFFE)), (3, 7));
+	}
+
+	#[test]
+	fn without_decay_a_counter_stays_and_its_periods_still_order_ties() {
+		assert_eq!(lfu_decayed_with(300, lfu_pack(10, 3), false), (297, 10));
+		assert_eq!(lfu_decayed_with(300, lfu_pack(10, 3), true), (297, 0));
+		assert!(lfu_decays(), "mode off: the default decays");
+		// A log factor of 0 counts every hit, as exact LFU does (up to 255).
+		assert_eq!(lfu_hit_with(lfu_pack(40, 2), 2, 0.0, 0.999), lfu_pack(41, 2));
 	}
 
 	#[test]
