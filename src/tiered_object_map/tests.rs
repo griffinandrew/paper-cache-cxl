@@ -1937,3 +1937,24 @@ fn cpc_concurrent_reads_and_writes_never_see_a_stale_or_foreign_object() {
 	assert!(reads > 0 && stats.copy_hits > 0 && stats.copy_evictions > 0 && stats.copy_invalidations > 0, "{stats:?}");
 	assert_eq!(map.len(), KEYS as usize);
 }
+
+#[test]
+fn cpc_a_line_count_that_is_not_a_power_of_two_works() {
+	// Three lines a shard: every line used, every read right.
+	let map = copy_map(3 * 64 * 4);
+	assert_eq!(map.split_stats().copy_lines, 12);
+
+	for i in 0..48 {
+		map.insert(key(i), keyed(key(i), i, Tier::Fast));
+	}
+
+	for _ in 0..2 {
+		for i in 0..48 {
+			assert_eq!(read_back(&map, key(i)), Some((key(i), i)));
+		}
+	}
+
+	let stats = map.split_stats();
+	assert!(stats.copy_hits > 0 && stats.copy_valid > 8 && stats.copy_valid <= 12 * 4, "{stats:?}");
+	assert_eq!(stats.copy_hits + stats.cold_hits, 96, "{stats:?}");
+}

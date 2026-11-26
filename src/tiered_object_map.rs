@@ -742,15 +742,11 @@ fn copy_array<K, V>(dram: &Counted<Global>, lines: usize) -> DramVec<CopyLine<K,
 	copy
 }
 
-/// cpc: the copy line `key` maps to, of `1 << bits` (a multiplicative hash's high bits, apart from the shard's and
-/// hashbrown's bits).
+/// cpc: the copy line `key` maps to, of `lines` (any count): a multiplicative hash of the key, scaled to the line
+/// count by its high 64 bits (apart from the shard's and hashbrown's bits).
 #[inline]
-fn copy_index_of(key: HashedKey, bits: u32) -> usize {
-	if bits == 0 {
-		0
-	} else {
-		(key.wrapping_mul(0xD6E8_FEB8_6659_FD93) >> (64 - bits)) as usize
-	}
+fn copy_index_of(key: HashedKey, lines: usize) -> usize {
+	((u128::from(key.wrapping_mul(0xD6E8_FEB8_6659_FD93)) * lines as u128) >> 64) as usize
 }
 
 /// cpc: `SPLIT_COPY_CACHE_MB=<MiB>`, read once: the copy cache's DRAM bytes, all shards together (0: off).
@@ -763,7 +759,7 @@ fn copy_cache_env_bytes() -> u64 {
 	})
 }
 
-/// cpc: copy lines a shard for `bytes` over `amount` shards (a power of two, at least 1; 0 when off or refused).
+/// cpc: copy lines a shard for `bytes` over `amount` shards (rounded down, at least 1; 0 when off or refused).
 fn copy_lines_for<K, V>(config: &SplitConfig, amount: usize, bytes: u64) -> usize {
 	if bytes == 0 {
 		return 0;
@@ -778,7 +774,7 @@ fn copy_lines_for<K, V>(config: &SplitConfig, amount: usize, bytes: u64) -> usiz
 	}
 
 	let per_shard = (bytes / 64 / amount as u64).max(1);
-	let lines = 1usize << (63 - per_shard.leading_zeros());
+	let lines = per_shard as usize;
 
 	static SAID: std::sync::Once = std::sync::Once::new();
 	SAID.call_once(|| eprintln!("COPYCACHE on: {lines} lines x {amount} shards = {} B DRAM, {COPY_WAYS} ways, random eviction", lines * amount * 64));
@@ -1201,7 +1197,7 @@ impl<K, V> Shard<K, V> {
 	/// cpc: the copy line `key` maps to.
 	#[inline]
 	fn copy_index(&self, key: HashedKey) -> usize {
-		copy_index_of(key, self.copy_bits)
+		copy_index_of(key, self.copy.len())
 	}
 
 	/// cpc: `key`'s object from the copy cache, if a way of its line holds it. Under the read lock.
@@ -2824,7 +2820,7 @@ impl<K, V> TieredObjectMap<K, V> {
 
 		// cpc: the key's copy line, also before the lock.
 		if self.copy_lines != 0 {
-			crate::read_path::prefetch_lines(slot.copy_base + copy_index_of(key, self.copy_bits) * 64, 1);
+			crate::read_path::prefetch_lines(slot.copy_base + copy_index_of(key, self.copy_lines) * 64, 1);
 		}
 
 		&slot.lock
