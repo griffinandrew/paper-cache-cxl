@@ -692,6 +692,23 @@ fn prefetch_table<T>(hint: &TableHint, key: HashedKey) {
 	crate::read_path::prefetch_lines(low, ((high - 1) / 64 - low / 64 + 1) as u32);
 }
 
+/// cpf: `SPLIT_COPY_PREFETCH=0` (or off / false / no) skips the copy line's prefetch before the shard lock; on by
+/// default. Read once; prints `SPLITCOPYPREFETCH off` when off.
+fn copy_prefetch_env() -> bool {
+	static ON: OnceLock<bool> = OnceLock::new();
+
+	*ON.get_or_init(|| {
+		let off = std::env::var("SPLIT_COPY_PREFETCH")
+			.is_ok_and(|v| ["0", "off", "false", "no"].iter().any(|o| v.trim().eq_ignore_ascii_case(o)));
+
+		if off {
+			eprintln!("SPLITCOPYPREFETCH off");
+		}
+
+		!off
+	})
+}
+
 /// `SPLIT_PREFETCH_SLOW=1` (`TieredObjectMap::prefetch_slow`), read once;
 /// prints `SPLITPREFETCH slow=1` when on.
 fn prefetch_slow_env() -> bool {
@@ -2819,7 +2836,7 @@ impl<K, V> TieredObjectMap<K, V> {
 		}
 
 		// cpc: the key's copy line, also before the lock.
-		if self.copy_lines != 0 {
+		if self.copy_lines != 0 && copy_prefetch_env() {
 			crate::read_path::prefetch_lines(slot.copy_base + copy_index_of(key, self.copy_lines) * 64, 1);
 		}
 
