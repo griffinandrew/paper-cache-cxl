@@ -89,6 +89,8 @@ pub struct Config {
 	pub bg_threads: usize,
 	/// st: static placement (`PAPER_SAMPLED_STATIC=1`): no promotion, no demotion, evictions from both tables.
 	pub fixed: bool,
+	/// sv: with `fixed`, slow hits promote again under `promote`; the promoter makes its own room (`PAPER_SAMPLED_STATIC_PROMOTE=1`).
+	pub fixed_promote: bool,
 }
 
 fn parse<T: std::str::FromStr>(key: &str) -> Option<T> {
@@ -136,6 +138,7 @@ pub fn config() -> Option<&'static Config> {
 			promoters: parse::<usize>("PAPER_SAMPLED_PROMOTERS").filter(|&p| p > 0).unwrap_or(2),
 			pool: parse::<usize>("PAPER_SAMPLED_POOL").unwrap_or(0).min(256),
 			fixed: std::env::var("PAPER_SAMPLED_STATIC").is_ok_and(|v| v.trim() == "1"),
+			fixed_promote: std::env::var("PAPER_SAMPLED_STATIC_PROMOTE").is_ok_and(|v| v.trim() == "1"),
 		};
 
 		eprintln!(
@@ -170,6 +173,13 @@ pub fn config() -> Option<&'static Config> {
 			);
 		}
 
+		if c.fixed && c.fixed_promote {
+			eprintln!(
+				"SAMPLED STATIC promotions on: slow hits promote by the rule; demotions only for a promotion's room (promoter_room={})",
+				c.promoter_room
+			);
+		}
+
 		Some(c)
 	})
 	.as_ref()
@@ -190,6 +200,14 @@ pub fn fixed() -> bool {
 	static F: OnceLock<bool> = OnceLock::new();
 
 	*F.get_or_init(|| config().is_some_and(|c| c.fixed))
+}
+
+/// sv: static placement that still promotes (`PAPER_SAMPLED_STATIC_PROMOTE=1`). One load after the first call.
+#[inline]
+pub fn fixed_promotes() -> bool {
+	static F: OnceLock<bool> = OnceLock::new();
+
+	*F.get_or_init(|| config().is_some_and(|c| c.fixed && c.fixed_promote))
 }
 
 /// The coarse clock, in ticks since the ticker started. Starts at 1 so a stamp of 0 (an item never stamped) reads

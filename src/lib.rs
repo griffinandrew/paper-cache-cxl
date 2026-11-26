@@ -1230,7 +1230,7 @@ where
 		// sl: sampled LRU (`crate::sampled`): no policy events. A hit served from the slow tier queues its promotion.
 		#[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
 		if crate::sampled::on() {
-			if served == Some(Tier::Slow) && !crate::sampled::fixed() {
+			if served == Some(Tier::Slow) && (!crate::sampled::fixed() || crate::sampled::fixed_promotes()) {
 				self.sampled_promote(hashed_key);
 			}
 
