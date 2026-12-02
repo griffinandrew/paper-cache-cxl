@@ -726,6 +726,22 @@ fn copy_prefetch_env() -> bool {
 	})
 }
 
+/// pff: `SPLIT_PREFETCH_FAST=1` (`TieredObjectMap::prefetch_fast`), read once;
+/// prints `SPLITPREFETCH fast=1` when on.
+fn prefetch_fast_env() -> bool {
+	static ON: OnceLock<bool> = OnceLock::new();
+
+	*ON.get_or_init(|| {
+		let on = std::env::var("SPLIT_PREFETCH_FAST").is_ok_and(|v| v.trim() == "1");
+
+		if on {
+			eprintln!("SPLITPREFETCH fast=1");
+		}
+
+		on
+	})
+}
+
 /// `SPLIT_PREFETCH_SLOW=1` (`TieredObjectMap::prefetch_slow`), read once;
 /// prints `SPLITPREFETCH slow=1` when on.
 fn prefetch_slow_env() -> bool {
@@ -1991,6 +2007,10 @@ pub struct TieredObjectMap<K, V> {
 	/// fast hits inside the ~40 ns noise). Off for whole shards, whose rows
 	/// are in one table.
 	prefetch_slow: bool,
+	/// pff: `SPLIT_PREFETCH_FAST=1`: every lookup first prefetches where its key would be in the shard's FAST (DRAM)
+	/// table, before it takes the shard's lock, as `prefetch_slow` does for the slow table. With every row in DRAM
+	/// (`SPLIT_WARM_ROWS=inf`) that is the whole index. Not for the bucket, F14 or bucket-slot tables.
+	prefetch_fast: bool,
 	/// `SplitConfig::ctrl_dram`'s shared state (`None` when off).
 	ctrl_split: Option<Arc<CtrlSplit>>,
 
@@ -2299,6 +2319,7 @@ impl<K, V> TieredObjectMap<K, V> {
 			shift: 64 - amount.trailing_zeros(),
 			heat: Mutex::new(heat),
 			prefetch_slow: prefetch_slow_env() && (!config.whole_shards() || config.all_cxl) && !config.buckets && !config.f14 && config.bucket_slots.is_none(),
+			prefetch_fast: prefetch_fast_env() && !config.buckets && !config.f14 && config.bucket_slots.is_none(),
 			ctrl_split: ctrl,
 			fast_bytes,
 			slow_bytes,
@@ -2845,6 +2866,11 @@ impl<K, V> TieredObjectMap<K, V> {
 		// Every access counts toward its shard's heat (heat ranking only).
 		if self.config.heat_ms.is_some() {
 			slot.heat.fetch_add(1, Ordering::Relaxed);
+		}
+
+		// pff: the fast (DRAM) table's line, also before the lock.
+		if self.prefetch_fast {
+			prefetch_table::<Row<K, V>>(&slot.hints[0], key);
 		}
 
 		// The slow table's line, started before the lock and the fast probe.

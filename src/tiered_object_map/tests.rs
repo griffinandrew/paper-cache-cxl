@@ -1220,6 +1220,46 @@ fn prefetching_the_slow_table_before_every_lookup_changes_nothing() {
 	assert!(!map.prefetch_slow);
 }
 
+/// pff: the fast-table prefetch before every lookup (`prefetch_fast`), alone or with the slow one, is a hint too:
+/// the same rows, counters and values with it as without -- split placement, tags on or off, and every row warm in
+/// the fast table (`warm_rows: u64::MAX`, the all-DRAM index).
+#[test]
+fn pff_prefetching_the_fast_table_before_every_lookup_changes_nothing() {
+	for config in [split(false, 0, false), split(true, 0, false), split(false, u64::MAX, false)] {
+		let run = |fast: bool, slow: bool| {
+			let mut map = Map::with_config(8, config);
+			map.prefetch_fast = fast;
+			map.prefetch_slow = slow;
+
+			for i in 0..10_000 {
+				let tier = if i % 2 == 0 { Tier::Slow } else { Tier::Fast };
+				assert!(map.insert(key(i), object(key(i), tier)).is_none());
+			}
+
+			for i in (0..10_000).filter(|i| i % 3 == 0) {
+				let to = if i % 2 == 0 { Tier::Fast } else { Tier::Slow };
+				retier(&map, key(i), to);
+			}
+
+			for i in (0..10_000).step_by(7) {
+				assert!(map.take_evict(&key(i)).is_some());
+			}
+
+			for i in 0..12_000 {
+				if let Some(got) = map.get_ref(&key(i)) {
+					assert_eq!(got.bytes()[0], key(i) as u8);
+				}
+			}
+
+			(assert_consistent(&map), map.split_stats().without_times())
+		};
+
+		let off = run(false, false);
+		assert_eq!(off, run(true, false));
+		assert_eq!(off, run(true, true));
+	}
+}
+
 /// The node of the page at `ptr` (faulted in by its range's policy if it is
 /// not yet), by `get_mempolicy(MPOL_F_NODE | MPOL_F_ADDR)`.
 fn node_of_addr(ptr: *const u8) -> i32 {
