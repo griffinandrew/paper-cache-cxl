@@ -107,7 +107,7 @@ use std::{
 	ptr::NonNull,
 	sync::{
 		Arc, OnceLock, Weak,
-		atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering},
+		atomic::{AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 	},
 	time::Duration,
 };
@@ -775,6 +775,9 @@ struct CopyWay<K, V> {
 	key: HashedKey,
 	/// A bitwise copy of the row's object: never dropped (the row owns the object) and valid exactly while `key` is
 	/// set, because every change to the row's object clears `key` first, under the same write lock.
+	///
+	/// ict (`Shard::copy_owned`): instead an OWNED object, onto a DRAM copy of the row's CXL item (`crate::ict`):
+	/// initialized exactly while `key` is set, dropped when the way is cleared (`Shard::ict_drop_way`).
 	object: core::mem::MaybeUninit<Object<K, V>>,
 }
 
@@ -1116,6 +1119,104 @@ pub struct Shard<K, V> {
 	copy_bits: u32,
 	/// cpc: random eviction's generator, advanced under the write lock.
 	copy_rng: u64,
+	/// ict: whether the ways OWN their objects -- DRAM copies of the CXL items (`crate::ict`) -- rather than holding
+	/// bitwise copies of the rows' objects (the copy cache). Fixed at construction.
+	copy_owned: bool,
+	/// ict: the copies' charges (P's unit), the whole map's: shared by its shards.
+	ict_bytes: Arc<AtomicI64>,
+	/// ict: copies this shard holds, shared with its slot so the evictor skips an empty shard without its lock.
+	/// Written under the write lock.
+	ict_count: Arc<AtomicU64>,
+	/// ict: CLOCK's reference bits, one byte a line (bit i: way i), set by a DRAM hit under the read lock. Empty
+	/// unless the rule reads them.
+	ict_refs: DramVec<AtomicU8>,
+	/// ict: the sampled rule's stamps, one a way: the logical clock at its last DRAM hit (`crate::ict::tick`). Empty
+	/// unless the rule reads them.
+	ict_stamps: DramVec<[AtomicU32; COPY_WAYS]>,
+	/// ict: CLOCK's hand, a line. Under the write lock.
+	ict_hand: usize,
+}
+
+/// ict: the copies' own drops: copy-dropping happens in the shard's `Drop` (its map's), which a copy cache of bitwise
+/// copies must not run.
+impl<K, V> Drop for Shard<K, V> {
+	fn drop(&mut self) {
+		if self.copy_owned {
+			self.copy_clear();
+		}
+	}
+}
+
+/// ict: what [`TieredObjectMap::ict_source`] found for the copier.
+pub(crate) enum IctSource<K> {
+	/// The row's CXL item (a strong handle: it stays readable with no lock held).
+	Slow(TieredValue<K>),
+	/// The key already has a copy.
+	Copied,
+	/// No row, or its item not on CXL.
+	Gone,
+}
+
+/// ict: what [`TieredObjectMap::ict_install`] did with a copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IctInstall {
+	Installed,
+	/// The row went.
+	Gone,
+	/// The row holds another item now (an overwrite during the copy).
+	Superseded,
+	/// A copy of the key was installed meanwhile.
+	Already,
+}
+
+/// ict: the copy table at a moment (`TieredObjectMap::ict_table`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IctTable {
+	pub lines: u64,
+	pub ways: u64,
+	pub valid: u64,
+	/// The table's DRAM: lines, reference bits, stamps.
+	pub table_bytes: u64,
+	/// The valid ways' charges, summed from the ways themselves.
+	pub copy_bytes: i64,
+}
+
+/// ict: the evictor's random numbers (any thread's own).
+fn ict_rand() -> u64 {
+	use std::cell::Cell;
+
+	thread_local! {
+		static STATE: Cell<u64> = Cell::new({
+			// A different seed a thread: its stack's address and the clock.
+			let local = 0u8;
+			let addr = &local as *const u8 as u64;
+			let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+			((addr ^ now) ^ 0x9E37_79B9_7F4A_7C15).wrapping_mul(0xD6E8_FEB8_6659_FD93) | 1
+		});
+	}
+
+	STATE.with(|state| {
+		let mut x = state.get();
+		x ^= x << 13;
+		x ^= x >> 7;
+		x ^= x << 17;
+		state.set(x);
+		x
+	})
+}
+
+/// ict: a random set bit of a way mask (non-zero).
+#[inline]
+fn ict_random_way(mask: u8, random: u64) -> usize {
+	let mut k = (random % u64::from(mask.count_ones())) as u32;
+	let mut m = mask;
+
+	while k > 0 {
+		m &= m - 1;
+		k -= 1;
+	}
+
+	m.trailing_zeros() as usize
 }
 
 /// The most buckets one sweep visits beyond four per row it must spill.
@@ -1227,10 +1328,24 @@ impl<K, V> Shard<K, V> {
 		dram_only: bool,
 		copy_lines: usize,
 		seed: u64,
+		ict: Option<(bool, bool)>,
+		ict_bytes: &Arc<AtomicI64>,
+		ict_count: &Arc<AtomicU64>,
 	) -> Self {
 		let dram = Counted { inner: crate::numa_alloc::DramIndex, bytes: fast_bytes.clone() };
 		let slow = SlowAlloc::for_rows::<Row<K, V>>(Counted { inner: crate::numa_alloc::IndexSlow, bytes: slow_bytes.clone() }, ctrl.clone());
 		let copy = copy_array::<K, V>(&dram, copy_lines);
+		let (refs, stamps) = ict.unwrap_or((false, false));
+		let mut ict_refs = DramVec::with_capacity_in(if refs { copy_lines } else { 0 }, dram.clone());
+		let mut ict_stamps = DramVec::with_capacity_in(if stamps { copy_lines } else { 0 }, dram.clone());
+
+		for _ in 0..ict_refs.capacity().min(copy_lines) {
+			ict_refs.push(AtomicU8::new(0));
+		}
+
+		for _ in 0..ict_stamps.capacity().min(copy_lines) {
+			ict_stamps.push([const { AtomicU32::new(0) }; COPY_WAYS]);
+		}
 
 		Shard {
 			fast: HashTable::new_in(Hinted { inner: dram.clone(), hint: hints[0].clone() }),
@@ -1260,6 +1375,12 @@ impl<K, V> Shard<K, V> {
 			copy,
 			copy_bits: copy_lines.max(1).trailing_zeros(),
 			copy_rng: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+			copy_owned: ict.is_some() && copy_lines != 0,
+			ict_bytes: ict_bytes.clone(),
+			ict_count: ict_count.clone(),
+			ict_refs,
+			ict_stamps,
+			ict_hand: 0,
 			dram,
 			counters: ShardCounters::default(),
 			home,
@@ -1296,7 +1417,7 @@ impl<K, V> Shard<K, V> {
 	/// cpc: copies `key`'s row's object into its line: an empty way first, else a random one. Under the write lock.
 	/// Whether it copied.
 	fn copy_fill(&mut self, key: HashedKey) -> bool {
-		if self.copy.is_empty() || key == COPY_EMPTY {
+		if self.copy.is_empty() || key == COPY_EMPTY || self.copy_owned {
 			return false;
 		}
 
@@ -1334,6 +1455,17 @@ impl<K, V> Shard<K, V> {
 
 		let index = self.copy_index(key);
 
+		if self.copy_owned {
+			for way in 0..COPY_WAYS {
+				if self.copy[index].ways[way].key == key {
+					self.ict_drop_way(index, way, crate::ict::Stat::Invalidated, crate::ict::Stat::InvalidatedBytes);
+					bump(&self.counters.copy_invalidations);
+				}
+			}
+
+			return;
+		}
+
 		for way in self.copy[index].ways.iter_mut() {
 			if way.key == key {
 				way.key = COPY_EMPTY;
@@ -1344,6 +1476,18 @@ impl<K, V> Shard<K, V> {
 
 	/// cpc: drops every copy. Under the write lock.
 	fn copy_clear(&mut self) {
+		if self.copy_owned {
+			for line in 0..self.copy.len() {
+				for way in 0..COPY_WAYS {
+					if self.copy[line].ways[way].key != COPY_EMPTY {
+						self.ict_drop_way(line, way, crate::ict::Stat::Invalidated, crate::ict::Stat::InvalidatedBytes);
+					}
+				}
+			}
+
+			return;
+		}
+
 		for line in self.copy.iter_mut() {
 			for way in line.ways.iter_mut() {
 				way.key = COPY_EMPTY;
@@ -1354,6 +1498,277 @@ impl<K, V> Shard<K, V> {
 	/// cpc: ways holding a copy.
 	fn copy_valid(&self) -> u64 {
 		self.copy.iter().map(|line| line.ways.iter().filter(|way| way.key != COPY_EMPTY).count() as u64).sum()
+	}
+
+	/// ict: `key`'s copy -- its line, way and object -- if a way holds it. Under the read lock.
+	#[inline]
+	fn copy_find_way(&self, key: HashedKey) -> Option<(usize, usize, &Object<K, V>)> {
+		if self.copy.is_empty() || key == COPY_EMPTY {
+			return None;
+		}
+
+		let line = self.copy_index(key);
+
+		for (way, slot) in self.copy[line].ways.iter().enumerate() {
+			if slot.key == key {
+				// SAFETY: as `copy_find`: set together with its object, cleared under the write lock before the
+				// object goes; the caller holds the shard.
+				return Some((line, way, unsafe { slot.object.assume_init_ref() }));
+			}
+		}
+
+		None
+	}
+
+	/// ict: a DRAM hit's mark for the eviction rule -- CLOCK's bit, the sampled stamp -- each written only when it
+	/// changes. Under the read lock (atomics).
+	#[inline]
+	fn ict_touch(&self, line: usize, way: usize) {
+		if let Some(bits) = self.ict_refs.get(line) {
+			let bit = 1u8 << way;
+
+			if bits.load(Ordering::Relaxed) & bit == 0 {
+				bits.fetch_or(bit, Ordering::Relaxed);
+			}
+		}
+
+		if let Some(stamps) = self.ict_stamps.get(line) {
+			let now = crate::ict::tick();
+
+			if stamps[way].load(Ordering::Relaxed) != now {
+				stamps[way].store(now, Ordering::Relaxed);
+			}
+		}
+	}
+
+	/// ict: the mask of a line's valid ways.
+	#[inline]
+	fn ict_valid_mask(&self, line: usize) -> u8 {
+		let mut mask = 0u8;
+
+		for (way, slot) in self.copy[line].ways.iter().enumerate() {
+			if slot.key != COPY_EMPTY {
+				mask |= 1 << way;
+			}
+		}
+
+		mask
+	}
+
+	/// ict: clears a valid owned way and drops its copy, counted as `count` / `bytes`; the charge it gave back.
+	/// Under the write lock.
+	fn ict_drop_way(&mut self, line: usize, way: usize, count: crate::ict::Stat, bytes: crate::ict::Stat) -> u64 {
+		let slot = &mut self.copy[line].ways[way];
+
+		debug_assert!(self.copy_owned && slot.key != COPY_EMPTY);
+		slot.key = COPY_EMPTY;
+
+		// SAFETY: an owned way's object is initialized exactly while its key is set; the key was set and is now
+		// cleared, so this is the one read that takes it.
+		let object = unsafe { slot.object.assume_init_read() };
+		let charge = object.value().fast_charge();
+
+		drop(object);
+		self.ict_bytes.fetch_sub(charge as i64, Ordering::Relaxed);
+		self.ict_count.fetch_sub(1, Ordering::Relaxed);
+		crate::ict::add(count, 1);
+		crate::ict::add(bytes, charge);
+
+		charge
+	}
+
+	/// ict: the way of a FULL line a new copy displaces, by the rule. Under the write lock.
+	fn ict_line_victim(&mut self, line: usize, evict: crate::ict::Evict) -> usize {
+		use crate::ict::Evict;
+
+		match evict {
+			Evict::Clock if !self.ict_refs.is_empty() => {
+				let bits = self.ict_refs[line].load(Ordering::Relaxed);
+
+				match (0..COPY_WAYS).find(|way| bits & (1 << way) == 0) {
+					Some(way) => way,
+					None => {
+						// Every way hit since the hand passed: their second chance is used up.
+						self.ict_refs[line].store(0, Ordering::Relaxed);
+						ict_random_way(0b1111, ict_rand())
+					},
+				}
+			},
+
+			Evict::Sampled if !self.ict_stamps.is_empty() => {
+				let now = crate::ict::tick();
+				let stamps = &self.ict_stamps[line];
+
+				(0..COPY_WAYS).max_by_key(|&way| now.wrapping_sub(stamps[way].load(Ordering::Relaxed))).unwrap_or(0)
+			},
+
+			_ => ict_random_way(0b1111, ict_rand()),
+		}
+	}
+
+	/// ict: drops one of this shard's copies by the rule, for room: its charge (none if the shard holds none), and
+	/// the lines the search read. Under the write lock.
+	fn ict_evict_here(&mut self, evict: crate::ict::Evict, samples: usize) -> (Option<u64>, u64) {
+		use crate::ict::{Evict, Stat};
+
+		let lines = self.copy.len();
+
+		if lines == 0 || !self.copy_owned || self.ict_count.load(Ordering::Relaxed) == 0 {
+			return (None, 0);
+		}
+
+		match evict {
+			// The hand: a line's referenced ways lose their bit as it passes, its first unreferenced way goes. Two
+			// passes at most: the first may only clear bits (no reader runs under the write lock to set them again).
+			Evict::Clock if !self.ict_refs.is_empty() => {
+				for probe in 0..2 * lines {
+					let line = self.ict_hand;
+					self.ict_hand = (self.ict_hand + 1) % lines;
+
+					let mask = self.ict_valid_mask(line);
+
+					if mask == 0 {
+						continue;
+					}
+
+					let bits = self.ict_refs[line].fetch_and(!mask, Ordering::Relaxed);
+					let unreferenced = mask & !bits;
+
+					if unreferenced != 0 {
+						let way = unreferenced.trailing_zeros() as usize;
+
+						return (Some(self.ict_drop_way(line, way, Stat::Evicted, Stat::EvictedBytes)), probe as u64 + 1);
+					}
+				}
+
+				(None, 2 * lines as u64)
+			},
+
+			// The least recently hit of `samples` valid ways, read from consecutive lines from a random one (the
+			// keys are hashed to lines, so neighbours are unrelated).
+			Evict::Sampled if !self.ict_stamps.is_empty() => {
+				let now = crate::ict::tick();
+				let start = (ict_rand() % lines as u64) as usize;
+				let mut best: Option<(u32, usize, usize)> = None;
+				let mut seen = 0;
+				let mut probes = 0;
+
+				for i in 0..lines {
+					let line = (start + i) % lines;
+					let mask = self.ict_valid_mask(line);
+
+					probes += 1;
+
+					for way in 0..COPY_WAYS {
+						if mask & (1 << way) == 0 {
+							continue;
+						}
+
+						let age = now.wrapping_sub(self.ict_stamps[line][way].load(Ordering::Relaxed));
+
+						if best.is_none_or(|(oldest, _, _)| age > oldest) {
+							best = Some((age, line, way));
+						}
+
+						seen += 1;
+					}
+
+					if seen >= samples {
+						break;
+					}
+				}
+
+				match best {
+					Some((_, line, way)) => (Some(self.ict_drop_way(line, way, Stat::Evicted, Stat::EvictedBytes)), probes),
+					None => (None, probes),
+				}
+			},
+
+			// A random way of a random line: four random lines, then the first valid line from a random one.
+			_ => {
+				for probe in 0..4u64 {
+					let line = (ict_rand() % lines as u64) as usize;
+					let mask = self.ict_valid_mask(line);
+
+					if mask != 0 {
+						let way = ict_random_way(mask, ict_rand());
+
+						return (Some(self.ict_drop_way(line, way, Stat::Evicted, Stat::EvictedBytes)), probe + 1);
+					}
+				}
+
+				let start = (ict_rand() % lines as u64) as usize;
+
+				for i in 0..lines {
+					let line = (start + i) % lines;
+					let mask = self.ict_valid_mask(line);
+
+					if mask != 0 {
+						let way = ict_random_way(mask, ict_rand());
+
+						return (Some(self.ict_drop_way(line, way, Stat::Evicted, Stat::EvictedBytes)), 5 + i as u64);
+					}
+				}
+
+				(None, 4 + lines as u64)
+			},
+		}
+	}
+
+	/// ict: installs `copy` as `key`'s copy if the row still holds `source` (the item it was copied from) and the
+	/// key has none: a free way of its line, else one the rule displaces (a conflict). The copy takes the row's expiry
+	/// now (a TTL change between the read and here). Under the write lock; a copy not installed is dropped.
+	fn ict_install_here(&mut self, key: HashedKey, source: &TieredValue<K>, copy: TieredValue<K>, evict: crate::ict::Evict) -> IctInstall {
+		use crate::ict::Stat;
+
+		if !self.copy_owned || key == COPY_EMPTY {
+			return IctInstall::Gone;
+		}
+
+		let expiry = match self.find(key) {
+			None => return IctInstall::Gone,
+			Some((_, object)) if !TieredValue::ptr_eq(object.value(), source) => return IctInstall::Superseded,
+			Some((_, object)) => object.value().expiry(),
+		};
+
+		if copy.expiry() != expiry {
+			copy.set_expiry(expiry);
+		}
+
+		let line = self.copy_index(key);
+
+		if self.copy[line].ways.iter().any(|way| way.key == key) {
+			return IctInstall::Already;
+		}
+
+		let way = match self.copy[line].ways.iter().position(|way| way.key == COPY_EMPTY) {
+			Some(way) => way,
+			None => {
+				let way = self.ict_line_victim(line, evict);
+
+				self.ict_drop_way(line, way, Stat::Conflicts, Stat::ConflictBytes);
+				way
+			},
+		};
+
+		let charge = copy.fast_charge();
+
+		// The way is empty: nothing to drop under the new one.
+		self.copy[line].ways[way] = CopyWay { key, object: core::mem::MaybeUninit::new(Object::from_value(copy)) };
+
+		if let Some(bits) = self.ict_refs.get(line) {
+			bits.fetch_and(!(1u8 << way), Ordering::Relaxed);
+		}
+
+		if let Some(stamps) = self.ict_stamps.get(line) {
+			stamps[way].store(crate::ict::tick(), Ordering::Relaxed);
+		}
+
+		self.ict_bytes.fetch_add(charge as i64, Ordering::Relaxed);
+		self.ict_count.fetch_add(1, Ordering::Relaxed);
+		bump(&self.counters.copy_fills);
+
+		IctInstall::Installed
 	}
 
 	/// A read's own bucket lookup: counts what it touched past the head.
@@ -1995,6 +2410,8 @@ struct Slot<K, V> {
 	/// cpc: the address of the shard's first copy line (0: no copy cache), fixed for the map's life: the copy line
 	/// is prefetched before the lock.
 	copy_base: usize,
+	/// ict: the shard's copies (`Shard::ict_count`), read without the lock.
+	ict_count: Arc<AtomicU64>,
 }
 
 /// The heat thread's state (`SplitConfig::heat_ms`): its scores, which shards
@@ -2051,6 +2468,12 @@ pub struct TieredObjectMap<K, V> {
 	/// cpc: copy lines a shard (0: no copy cache), and their log2.
 	copy_lines: usize,
 	copy_bits: u32,
+	/// ict: the inclusive copy tier (`crate::ict`): the copy table's ways own DRAM copies of CXL items.
+	ict: bool,
+	/// ict: the copies' charges, all shards.
+	ict_bytes: Arc<AtomicI64>,
+	/// ict: CLOCK's shard cursor.
+	ict_cursor: AtomicUsize,
 }
 
 /// What [`TieredObjectMap::audit`] found: rows per table, and the rows filed
@@ -2299,14 +2722,37 @@ impl<K, V> TieredObjectMap<K, V> {
 
 	/// `amount` shards (a power of two, at least 2) under `config`.
 	pub fn with_config(amount: usize, config: SplitConfig) -> Self {
-		Self::with_config_copy(amount, config, copy_cache_env_bytes())
+		// ict: with the mode on, the copy table's ways own DRAM copies, with the arrays its eviction rule reads.
+		let ict = crate::ict::config().map(|cfg| (cfg.evict == crate::ict::Evict::Clock, cfg.evict == crate::ict::Evict::Sampled));
+
+		Self::with_config_mode(amount, config, copy_cache_env_bytes(), ict)
 	}
 
 	/// cpc: [`Self::with_config`] with a DRAM copy cache of `copy_bytes` in all (0: none; refused unless
 	/// `config.all_cxl` on hashbrown tables).
 	pub fn with_config_copy(amount: usize, config: SplitConfig, copy_bytes: u64) -> Self {
+		Self::with_config_mode(amount, config, copy_bytes, None)
+	}
+
+	/// ict: [`Self::with_config_copy`] in the inclusive copy tier's mode, with both eviction arrays (any rule runs):
+	/// the tests' map.
+	#[cfg(test)]
+	pub(crate) fn with_config_ict(amount: usize, config: SplitConfig, copy_bytes: u64) -> Self {
+		Self::with_config_mode(amount, config, copy_bytes, Some((true, true)))
+	}
+
+	/// The constructor: `ict` is the inclusive copy tier's mode (`Some`: owned copies, with CLOCK's bits and the
+	/// sampled stamps as asked) or the copy cache's (`None`).
+	fn with_config_mode(amount: usize, config: SplitConfig, copy_bytes: u64, ict: Option<(bool, bool)>) -> Self {
 		assert!(amount >= 2 && amount.is_power_of_two(), "shard amount must be a power of two >= 2");
 		let copy_lines = copy_lines_for::<K, V>(&config, amount, copy_bytes);
+
+		assert!(
+			ict.is_none() || copy_lines != 0,
+			"ICT: the inclusive copy tier needs its DRAM copy table: SPLIT_ALL_CXL=1 and SPLIT_COPY_CACHE_MB on hashbrown tables (see COPYCACHE refused)",
+		);
+
+		let ict_bytes = Arc::new(AtomicI64::new(0));
 
 		let fast_bytes = Arc::new(AtomicI64::new(0));
 		let slow_bytes = Arc::new(AtomicI64::new(0));
@@ -2317,10 +2763,11 @@ impl<K, V> TieredObjectMap<K, V> {
 				let home = config.home(index, amount);
 				let hints = [Arc::new(TableHint::default()), Arc::new(TableHint::default())];
 				let dram_only = config.buckets && config.bucket_dram_pct.is_some_and(|pct| index < dram_shard_count(pct, amount));
-				let shard = Shard::new(&fast_bytes, &slow_bytes, config, home, &hints, &ctrl, dram_only, copy_lines, index as u64);
+				let ict_count = Arc::new(AtomicU64::new(0));
+				let shard = Shard::new(&fast_bytes, &slow_bytes, config, home, &hints, &ctrl, dram_only, copy_lines, index as u64, ict, &ict_bytes, &ict_count);
 				let copy_base = if copy_lines == 0 { 0 } else { shard.copy.as_ptr() as usize };
 
-				Padded(Slot { heat: AtomicU64::new(0), lock: RwLock::new(shard), hints, copy_base })
+				Padded(Slot { heat: AtomicU64::new(0), lock: RwLock::new(shard), hints, copy_base, ict_count })
 			})
 			.collect::<Vec<_>>()
 			.into_boxed_slice();
@@ -2350,6 +2797,9 @@ impl<K, V> TieredObjectMap<K, V> {
 			warm_budget: AtomicU64::new(config.warm_rows),
 			copy_lines,
 			copy_bits: copy_lines.max(1).trailing_zeros(),
+			ict: ict.is_some() && copy_lines != 0,
+			ict_bytes,
+			ict_cursor: AtomicUsize::new(0),
 		};
 
 		#[cfg(test)]
@@ -3086,7 +3536,7 @@ impl<K, V> TieredObjectMap<K, V> {
 
 		let mut cold = false;
 		// cpc: the DRAM copy cache first; a copy is always its row's current object (`Shard::copy_find`).
-		let copy_on = self.copy_lines != 0;
+		let copy_on = self.copy_lines != 0 && !self.ict;
 		let mut copied = false;
 
 		let found = RwLockReadGuard::try_map(lock.read(), |shard| {
@@ -3157,6 +3607,145 @@ impl<K, V> TieredObjectMap<K, V> {
 		};
 
 		RwLockReadGuard::try_map(guard, |shard| shard.find(key).map(|(_, object)| object)).ok()
+	}
+
+	/// ict: a GET's lookup. With the inclusive copy tier on, the key's DRAM copy if its line holds one (a DRAM hit
+	/// marks it for the eviction rule), else its row; otherwise [`Self::get_ref`]. Every other reader keeps
+	/// `get_ref`, the row: the copy is a cache of it, never the object the cache changes.
+	#[inline]
+	pub fn get_read_ref(&self, key: &HashedKey) -> Option<MappedRwLockReadGuard<'_, Object<K, V>>> {
+		if !self.ict {
+			return self.get_ref(key);
+		}
+
+		let key = *key;
+		let lock = self.shard(key);
+
+		RwLockReadGuard::try_map(lock.read(), |shard| {
+			#[cfg(feature = "get_stages")]
+			crate::get_stages::mark(crate::get_stages::LOCK);
+
+			if let Some((line, way, object)) = shard.copy_find_way(key) {
+				shard.ict_touch(line, way);
+
+				#[cfg(feature = "get_stages")]
+				crate::get_stages::mark(crate::get_stages::FAST_PROBE);
+
+				return Some(object);
+			}
+
+			shard.lookup(key, true).map(|(_, row)| &row.1)
+		})
+		.ok()
+	}
+
+	/// ict: the copier's read: `key`'s CXL item (a strong handle), unless the key has a copy or no CXL item.
+	pub(crate) fn ict_source(&self, key: HashedKey) -> IctSource<K> {
+		let shard = self.shard(key).read();
+
+		if shard.copy_find_way(key).is_some() {
+			return IctSource::Copied;
+		}
+
+		match shard.find(key) {
+			Some((_, object)) if object.value().tier() == Tier::Slow => IctSource::Slow(object.snapshot()),
+			_ => IctSource::Gone,
+		}
+	}
+
+	/// ict: the copier's install (`Shard::ict_install_here`), under the key's shard's write lock.
+	pub(crate) fn ict_install(&self, key: HashedKey, source: &TieredValue<K>, copy: TieredValue<K>, cfg: &crate::ict::Config) -> IctInstall {
+		if !self.ict {
+			return IctInstall::Gone;
+		}
+
+		self.shard(key).write().ict_install_here(key, source, copy, cfg.evict)
+	}
+
+	/// ict: drops one copy for room, by the rule: from the first shard holding any, from a random one (CLOCK: from
+	/// the cursor, which then moves past the shard it took from); its charge, none if no copy was found.
+	pub(crate) fn ict_evict_one(&self, cfg: &crate::ict::Config) -> Option<u64> {
+		use crate::ict::{Evict, Stat, add};
+
+		if !self.ict {
+			return None;
+		}
+
+		let n = self.shards.len();
+		let start = match cfg.evict {
+			Evict::Clock => self.ict_cursor.load(Ordering::Relaxed) % n,
+			_ => (ict_rand() % n as u64) as usize,
+		};
+
+		for i in 0..n {
+			let index = (start + i) % n;
+			let slot = &self.shards[index].0;
+
+			if slot.ict_count.load(Ordering::Relaxed) == 0 {
+				continue;
+			}
+
+			add(Stat::EvictLocks, 1);
+			let (dropped, probes) = slot.lock.write().ict_evict_here(cfg.evict, cfg.samples);
+			add(Stat::EvictProbes, probes);
+
+			if dropped.is_some() {
+				if cfg.evict == Evict::Clock {
+					self.ict_cursor.store(index + 1, Ordering::Relaxed);
+				}
+
+				return dropped;
+			}
+		}
+
+		None
+	}
+
+	/// ict: whether `key` has a copy.
+	pub(crate) fn ict_has_copy(&self, key: HashedKey) -> bool {
+		self.ict && self.shard(key).read().copy_find_way(key).is_some()
+	}
+
+	/// ict: the copies' charges now, all shards.
+	pub(crate) fn ict_bytes(&self) -> i64 {
+		self.ict_bytes.load(Ordering::Relaxed)
+	}
+
+	/// ict: the copies' counter itself (a test reads it after the map is gone).
+	#[cfg(test)]
+	pub(crate) fn ict_bytes_handle(&self) -> Arc<AtomicI64> {
+		self.ict_bytes.clone()
+	}
+
+	/// ict: the copy table now, shard by shard under each read lock.
+	pub(crate) fn ict_table(&self) -> IctTable {
+		let mut table = IctTable::default();
+
+		for slot in self.shards.iter() {
+			let shard = slot.0.lock.read();
+
+			table.lines += shard.copy.len() as u64;
+			table.ways += (shard.copy.len() * COPY_WAYS) as u64;
+			table.valid += shard.copy_valid();
+			table.table_bytes += vec_bytes(&shard.copy) + vec_bytes(&shard.ict_refs) + vec_bytes(&shard.ict_stamps);
+
+			if shard.copy_owned {
+				for line in shard.copy.iter() {
+					for way in line.ways.iter().filter(|way| way.key != COPY_EMPTY) {
+						// SAFETY: a valid owned way's object is initialized; the read lock is held.
+						table.copy_bytes += unsafe { way.object.assume_init_ref() }.value().fast_charge() as i64;
+					}
+				}
+			}
+		}
+
+		table
+	}
+
+	/// ict: the shard `key` is in (tests).
+	#[cfg(test)]
+	pub(crate) fn shard_of(&self, key: HashedKey) -> usize {
+		self.shard_index(key)
 	}
 
 	/// A mutable handle to `key`'s object, under the shard's write lock. The
