@@ -103,6 +103,25 @@ const K_STALE: u8 = 0;
 static COHORTS_JUDGED: AtomicU64 = AtomicU64::new(0);
 static COHORTS_STALE: AtomicU64 = AtomicU64::new(0);
 static COHORTS_LATE: AtomicU64 = AtomicU64::new(0);
+/// v5: each class's cost per promotion (f64 bits, ns): an EWMA of each epoch's (`epoch`), 0 before any.
+static PCOST: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+
+/// v5: a class's cost per promotion in ns, for density-gated promotion (`crate::dens::admit`): measured (`PCOST`),
+/// or before any promotion of the class twice a demotion's model (the copy and one room demotion).
+pub fn promo_cost_ns(c: usize, len: u32) -> f64 {
+	let x = f64::from_bits(PCOST[c].load(Relaxed));
+
+	if x > 0.0 { x } else { 2.0 * (3200.0 + 0.37 * f64::from(len)) }
+}
+
+/// v5: whether S is timed without the GET's event step (`PAPER_LEDGER_S_NOEVENT=1`): the promotion request a slow
+/// hit makes there is the ledger's own cost, not the tier's.
+#[inline]
+pub fn s_no_event() -> bool {
+	static SNE: OnceLock<bool> = OnceLock::new();
+
+	*SNE.get_or_init(|| on() && set("PAPER_LEDGER_S_NOEVENT"))
+}
 
 /// ldg5: whether the ledger judges promotions by cohort (`PAPER_LEDGER_COHORT=1`): one load after the first call;
 /// never without the ledger.
@@ -357,6 +376,12 @@ pub fn config() -> Option<&'static Config> {
 		eprintln!(
 			"LEDGER v3 on: cohort={} horizon={COHORT_H} tag_bits=26-27 tick_bits=26",
 			u8::from(set("PAPER_LEDGER_COHORT"))
+		);
+		// v5: density-gated promotion (`crate::dens`) and S without the event step (`s_no_event`).
+		eprintln!(
+			"LEDGER v5 on: density_promote={} s_noevent={}",
+			u8::from(set("PAPER_DENSITY_PROMOTE")),
+			u8::from(set("PAPER_LEDGER_S_NOEVENT"))
 		);
 
 		// ldg2: the cost mode's and the victim comparison's settings (`crate::ledger_cost`, `crate::ledger_victim`).
@@ -878,7 +903,7 @@ pub fn hit_stamp(prev: u32, now: u32, slow: bool) -> u32 {
 
 	// dn: a DRAM hit, for density demotion's counts (`crate::dens`).
 	if !slow && crate::dens::on() {
-		crate::dens::note_hit(HIT_LEN.with(Cell::get), gap);
+		crate::dens::note_hit(HIT_LEN.with(Cell::get), r_of(prev), gap);
 	}
 
 	HIT_R.with(|r| r.set(r_of(new)));
@@ -924,13 +949,18 @@ pub fn admits() -> bool {
 	let c = class(HIT_LEN.with(Cell::get));
 	let r = HIT_R.with(Cell::get);
 	let k = K[c].load(Relaxed);
-	let mut g = EXPLORE_N.with(|n| {
-		let mut x = n[c].get();
-		let g = gate_with(k, r, &mut x, explore_every(c));
+	// v5: density-gated promotion once its table exists (`crate::dens::admit`), instead of the k gate (kept before).
+	let mut g = if crate::dens::promote_on() && crate::dens::ready() {
+		if crate::dens::admit(HIT_LEN.with(Cell::get), r) { Gate::Admit } else { Gate::Refuse }
+	} else {
+		EXPLORE_N.with(|n| {
+			let mut x = n[c].get();
+			let g = gate_with(k, r, &mut x, explore_every(c));
 
-		n[c].set(x);
-		g
-	});
+			n[c].set(x);
+			g
+		})
+	};
 	// ldg2: a promotion the gate admits waits while the cost budget is spent (`crate::ledger_cost`; other modes:
 	// never).
 	let budget_refused = g != Gate::Refuse && !crate::ledger_cost::budget_admits();
@@ -1208,6 +1238,14 @@ pub fn epoch() {
 		let charged = crate::ledger_cost::charge(d[COST_NS], factor);
 
 		CHARGED_NS[c].fetch_add(charged, Relaxed);
+
+		// v5: the class's cost per promotion this epoch into its EWMA (`promo_cost_ns`).
+		if d[PROMOS] > 0 {
+			let x = d[COST_NS] as f64 / d[PROMOS] as f64;
+			let old = f64::from_bits(PCOST[c].load(Relaxed));
+
+			PCOST[c].store((if old > 0.0 { 0.5 * old + 0.5 * x } else { x }).to_bits(), Relaxed);
+		}
 
 		// ldg5: under the cohort ledger, the counts of this class's cohorts judged this epoch, begun under the k it has
 		// now only; no such cohort, no judgment.

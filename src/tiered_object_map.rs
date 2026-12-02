@@ -2320,9 +2320,9 @@ impl<K, V> TieredObjectMap<K, V> {
 		n: usize,
 		rand: u64,
 		now: u32,
-		mut seen: impl FnMut(u32, u32),
-		score: impl Fn(u32, u32) -> f32,
-	) -> Option<(HashedKey, u32, usize, bool)> {
+		mut seen: impl FnMut(u32, u32, u32),
+		score: impl Fn(u32, u32, u32) -> f32,
+	) -> Option<(HashedKey, u32, usize, bool, f32)> {
 		let c = &self.config;
 
 		if c.whole_shards() || c.buckets || c.all_cxl || c.bucket_slots.is_some() {
@@ -2347,8 +2347,8 @@ impl<K, V> TieredObjectMap<K, V> {
 
 			read += got;
 
-			if let Some((key, age, oldest)) = best {
-				return Some((key, age, read, oldest));
+			if let Some((key, age, oldest, sc)) = best {
+				return Some((key, age, read, oldest, sc));
 			}
 		}
 
@@ -2362,9 +2362,9 @@ impl<K, V> TieredObjectMap<K, V> {
 		n: usize,
 		start: u64,
 		now: u32,
-		seen: &mut impl FnMut(u32, u32),
-		score: &impl Fn(u32, u32) -> f32,
-	) -> (Option<(HashedKey, u32, bool)>, usize) {
+		seen: &mut impl FnMut(u32, u32, u32),
+		score: &impl Fn(u32, u32, u32) -> f32,
+	) -> (Option<(HashedKey, u32, bool, f32)>, usize) {
 		if table.is_empty() {
 			return (None, 0);
 		}
@@ -2394,9 +2394,11 @@ impl<K, V> TieredObjectMap<K, V> {
 			let age = crate::sampled::rank(now, value.stamp());
 			let len = u32::try_from(value.len()).unwrap_or(u32::MAX);
 
-			seen(len, age);
+			let stamp = value.stamp();
 
-			let sc = score(len, age);
+			seen(len, age, stamp);
+
+			let sc = score(len, age, stamp);
 
 			if best.is_none_or(|(_, _, b)| sc < b) {
 				best = Some((row.0, age, sc));
@@ -2405,7 +2407,7 @@ impl<K, V> TieredObjectMap<K, V> {
 			oldest = oldest.max(age);
 		}
 
-		(best.map(|(key, age, _)| (key, age, age >= oldest)), got)
+		(best.map(|(key, age, sc)| (key, age, age >= oldest, sc)), got)
 	}
 
 	/// SCRATCH (bp-promoload, st): static placement's victim (`PAPER_SAMPLED_STATIC=1`): up to `n` rows from EACH
@@ -2469,6 +2471,8 @@ impl<K, V> TieredObjectMap<K, V> {
 		let start = (start as usize) % buckets;
 		let visits = buckets.min(n.saturating_mul(16).max(64));
 		let mut best: Option<(HashedKey, u32, Tier)> = None;
+		// v5: one in a few eviction samples' DRAM rows join density's census (`crate::dens::census_now`).
+		let census = crate::dens::census_now();
 		let mut got = 0usize;
 
 		for v in 0..visits {
@@ -2482,6 +2486,10 @@ impl<K, V> TieredObjectMap<K, V> {
 			got += 1;
 
 			let age = crate::sampled::rank(now, value.stamp());
+
+			if census && value.tier() == Tier::Fast {
+				crate::dens::note_resident(u32::try_from(value.len()).unwrap_or(u32::MAX), age, value.stamp());
+			}
 
 			if best.is_none_or(|(_, b, _)| age > b) {
 				best = Some((row.0, age, value.tier()));

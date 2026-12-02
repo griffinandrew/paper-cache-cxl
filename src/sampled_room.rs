@@ -74,12 +74,12 @@ fn pick_fast<K: Clone, V>(objects: &ObjectMapRef<K, V>, n: usize, now: u32) -> O
 		let got = if ready {
 			objects.sample_min_by(Tier::Fast, n, sampled::rand(), now, crate::dens::note_resident, crate::dens::score)
 		} else {
-			objects.sample_min_by(Tier::Fast, n, sampled::rand(), now, crate::dens::note_resident, |_, age| -(age as f32))
+			objects.sample_min_by(Tier::Fast, n, sampled::rand(), now, crate::dens::note_resident, |_, age, _| -(age as f32))
 		};
 
-		if let Some((key, age, read, oldest)) = got {
+		if let Some((key, age, read, oldest, sc)) = got {
 			if ready {
-				crate::dens::note_pick(!oldest);
+				crate::dens::note_pick(!oldest, sc);
 			} else {
 				crate::dens::note_fallback();
 			}

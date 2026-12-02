@@ -163,8 +163,14 @@ pub fn finish(served: Option<Tier>) {
 	AT.with(|at| {
 		let start = at[0].get();
 		let mut last = start;
+		// v5: the time before the event step, for S without the promotion request (`ledger::s_no_event`).
+		let mut pre_event = start;
 
 		for step in 0..STEPS {
+			if step + 1 == STEPS {
+				pre_event = last;
+			}
+
 			let t = at[step + 1].get();
 			let ticks = if t != 0 && t >= last {
 				let d = t - last;
@@ -181,7 +187,7 @@ pub fn finish(served: Option<Tier>) {
 
 		// ldg: a timed hit's total, for the promotion ledger's measured S (`crate::ledger::get_sample`).
 		if outcome < 2 {
-			crate::ledger::get_sample(outcome == 1, last - start);
+			crate::ledger::get_sample(outcome == 1, if crate::ledger::s_no_event() { pre_event - start } else { last - start });
 		}
 	});
 
