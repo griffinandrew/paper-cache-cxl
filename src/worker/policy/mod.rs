@@ -1094,7 +1094,13 @@ pub mod migration_queue {
 								crate::sampled_room::make_room_for_promotion(&objects, &status, key);
 							}
 
-							if apply_migration_with(&objects, key, tier, status.migstats(), Some(status.gate())) {
+							// puf: promote until full (`crate::puf`): its promotions copy only with room, the latch open.
+							let puf = crate::puf::consumer_admit(&objects, &status, key, tier);
+							let applied = puf.go() && apply_migration_with(&objects, key, tier, status.migstats(), Some(status.gate()));
+
+							puf.done(applied);
+
+							if applied {
 								finish.landed = true;
 
 								// S5 B2: a landed demotion freed fast bytes (the old
@@ -3767,6 +3773,9 @@ where
 						crate::total_gate::dump();
 						crate::event_batch::dump();
 
+						#[cfg(feature = "hybrid_cache_common")]
+						crate::puf::dump(self.status.whole_fast_tier_capacity() as u64, self.status.effective_fast_capacity() as u64);
+
 						if crate::sampled::on() {
 							crate::sampled::dump();
 						}
@@ -4209,6 +4218,8 @@ where
 				&format!("{:?} trigger={trigger} drain_to={drain} max_size={max_size}", worker.eviction_watermarks),
 				worker.status.read_rings().is_some(),
 			);
+
+			crate::puf::announce(worker.status.whole_fast_tier_capacity() as u64);
 		}
 		worker.publish_metadata(true);
 		worker.publish_gate();
@@ -5175,6 +5186,13 @@ where
 
 		let whole = status.whole_fast_tier_capacity();
 		let eff = whole.saturating_sub(m_model);
+
+		// pux: an explicit cap on eff, when set (`PAPER_EFF_CAP_BYTES`, `worker_fixed::eff_cap`).
+		#[cfg(feature = "hybrid_cache_common")]
+		let eff = match crate::worker_fixed::eff_cap() {
+			Some(cap) => eff.min(cap),
+			None => eff,
+		};
 
 		let (eff_small, eff_large) = match status.policy() {
 			PaperPolicy::LruSizedCompactHybrid => {

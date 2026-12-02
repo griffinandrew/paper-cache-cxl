@@ -77,6 +77,47 @@ pub(crate) fn fast_frac() -> f64 {
 	})
 }
 
+/// SCRATCH (bp-promoload, pux): an explicit cap in bytes on the fast tier's value bytes (`PAPER_WORKER_FIXED_BYTES`,
+/// whole bytes, at least 1), on top of `fast_frac x eff`: a set is built fast only while P + v is within both. Unset:
+/// no cap, the mode as before. For a DRAM budget that still holds at the end of a run, when the index and the LRU
+/// list keep growing after the fast tier filled: the cap = the fast tier less their size at the end. Read once.
+pub(crate) fn fast_bytes_cap() -> Option<i64> {
+	static CAP: OnceLock<Option<i64>> = OnceLock::new();
+
+	*CAP.get_or_init(|| match std::env::var("PAPER_WORKER_FIXED_BYTES") {
+		Err(_) => None,
+		Ok(v) if v.trim().is_empty() => None,
+		Ok(v) => match v.trim().parse::<i64>() {
+			Ok(n) if n > 0 => Some(n),
+			_ => panic!("PAPER_WORKER_FIXED_BYTES={v}: whole bytes, at least 1"),
+		},
+	})
+}
+
+/// SCRATCH (bp-promoload, pux): an explicit cap on eff, the published fast value budget (`PAPER_EFF_CAP_BYTES`, whole
+/// bytes, at least 1): `PolicyWorker::publish_gate` publishes min(F - M, cap). Any mode, not only this one. Unset:
+/// eff as before. Read once; the first read prints the `EFFCAP on:` line.
+pub(crate) fn eff_cap() -> Option<CacheSize> {
+	static CAP: OnceLock<Option<CacheSize>> = OnceLock::new();
+
+	*CAP.get_or_init(|| {
+		let cap = match std::env::var("PAPER_EFF_CAP_BYTES") {
+			Err(_) => None,
+			Ok(v) if v.trim().is_empty() => None,
+			Ok(v) => match v.trim().parse::<CacheSize>() {
+				Ok(n) if n > 0 => Some(n),
+				_ => panic!("PAPER_EFF_CAP_BYTES={v}: whole bytes, at least 1"),
+			},
+		};
+
+		if let Some(cap) = cap {
+			eprintln!("EFFCAP on: eff = min(F - M, {cap} B) (PAPER_EFF_CAP_BYTES): the moving stacks' budget, the byte gate, worker-fixed placement and PUF's eff budget get at most {cap} B of fast values");
+		}
+
+		cap
+	})
+}
+
 /// Static placement's rule, `sampled_fixed_tier`'s: whether a value of `value` bytes the design would build fast is
 /// built fast -- the fast tier's value bytes plus it within `fast_frac x eff`, eff the published `eff` or, while none
 /// is (0), the `whole` tier; the folded P (`approx`) first, the exact one (`exact`) only when that is over.
@@ -93,6 +134,12 @@ pub(crate) fn fits_fast(
 		eff => eff,
 	};
 	let target = (eff as f64 * fast_frac) as i64;
+
+	// pux: the explicit cap, when set (`fast_bytes_cap`).
+	let target = match fast_bytes_cap() {
+		Some(cap) => target.min(cap),
+		None => target,
+	};
 
 	approx() + value <= target || exact() + value <= target
 }
@@ -113,6 +160,14 @@ pub(crate) fn announce(policy: PaperPolicy, eviction: &str, read_rings: bool) {
 		fast_frac(),
 		no_fast_tier(),
 	);
+
+	if let Some(cap) = fast_bytes_cap() {
+		eprintln!("WORKER FIXED BYTES on: a value is built fast only while P + v <= min(fast_frac x eff, {cap} B) (PAPER_WORKER_FIXED_BYTES)");
+
+		if no_fast_tier() {
+			eprintln!("WORKER FIXED WARNING: PAPER_WORKER_FIXED_BYTES does nothing with PAPER_NO_FAST_TIER=1: every value is built slow");
+		}
+	}
 
 	if !matches!(policy, PaperPolicy::LruCompactHybrid | PaperPolicy::FifoCompactHybrid | PaperPolicy::ClockCompactHybrid) {
 		eprintln!("WORKER FIXED WARNING: {policy} is not one queue over both tiers: its victims follow that design, and every move it decides is dropped");

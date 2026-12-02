@@ -218,6 +218,10 @@ pub mod sampled;
 #[cfg(feature = "hybrid_cache_common")]
 pub mod worker_fixed;
 
+// SCRATCH (bp-promoload, puf): promote until full (off unless PAPER_PUF=1, with the fixed mode and no fast tier).
+#[cfg(feature = "hybrid_cache_common")]
+pub mod puf;
+
 // SCRATCH (bp-promoload, mr): sampled tiering's room off the set path.
 #[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
 pub(crate) mod sampled_room;
@@ -713,6 +717,10 @@ where
 		// bump and drop: every path that removes, replaces or moves an object takes the shard's write lock, so the
 		// map's own reference keeps the object alive for as long as the guard is held, and the bytes are immutable.
 		if crate::read_path::under_lock() && !crate::sampled::on() {
+			// puf: the promotion this hit makes (`crate::puf`), once the guard is gone.
+			#[cfg(feature = "hybrid_cache_common")]
+			let mut puf_charge: Option<u64> = None;
+
 			let (served, result) = match self.objects.get_ref(&hashed_key) {
 				Some(object) => {
 					object.value().prefetch(knobs);
@@ -727,6 +735,12 @@ where
 
 							self.status.incr_hits();
 							V::hit_served(&self.status, tier);
+
+							// puf: a slow hit marks the item, and its second promotes (`crate::puf`).
+							#[cfg(feature = "hybrid_cache_common")]
+							if tier == Tier::Slow && crate::puf::on_slow_hit(|| value.mark_slow_hit()) {
+								puf_charge = Some(value.fast_charge());
+							}
 
 							(Some(tier), Ok(value.bytes().to_vec()))
 						},
@@ -754,6 +768,11 @@ where
 			{
 				crate::get_stages::mark(crate::get_stages::EVENT);
 				crate::get_stages::finish(served);
+			}
+
+			#[cfg(feature = "hybrid_cache_common")]
+			if let Some(charge) = puf_charge {
+				self.puf_promote(hashed_key, charge);
 			}
 
 			return result;
@@ -789,6 +808,13 @@ where
 			}
 		}
 
+		// puf: promote until full (`crate::puf`): a slow hit marks the item, and its second promotes -- after the copy.
+		#[cfg(feature = "hybrid_cache_common")]
+		let puf_charge = match (&snapshot, served) {
+			(Some(value), Some(Tier::Slow)) if crate::puf::on_slow_hit(|| value.mark_slow_hit()) => Some(value.fast_charge()),
+			_ => None,
+		};
+
 		let result = match snapshot {
 			Some(value) => {
 				self.status.incr_hits();
@@ -813,6 +839,11 @@ where
 		{
 			crate::get_stages::mark(crate::get_stages::EVENT);
 			crate::get_stages::finish(served);
+		}
+
+		#[cfg(feature = "hybrid_cache_common")]
+		if let Some(charge) = puf_charge {
+			self.puf_promote(hashed_key, charge);
 		}
 
 		result
@@ -872,6 +903,13 @@ where
 			}
 		}
 
+		// puf: promote until full (`crate::puf`): a slow hit marks the item, and its second promotes -- after the copy.
+		#[cfg(feature = "hybrid_cache_common")]
+		let puf_charge = match (&snapshot, served) {
+			(Some(value), Some(Tier::Slow)) if crate::puf::on_slow_hit(|| value.mark_slow_hit()) => Some(value.fast_charge()),
+			_ => None,
+		};
+
 		let result = match snapshot {
 			Some(value) => {
 				self.status.incr_hits();
@@ -896,6 +934,11 @@ where
 		{
 			crate::get_stages::mark(crate::get_stages::EVENT);
 			crate::get_stages::finish(served);
+		}
+
+		#[cfg(feature = "hybrid_cache_common")]
+		if let Some(charge) = puf_charge {
+			self.puf_promote(hashed_key, charge);
 		}
 
 		result
@@ -1369,6 +1412,52 @@ where
 
 		queue.push((key, Tier::Fast));
 		sampled::count(Stat::PromoteQueued, 1);
+	}
+
+	/// SCRATCH (bp-promoload, puf): a promoting slow hit's promotion (`crate::puf`): the client copies it now
+	/// (`inline`), or queues it on the mode's migration queue (`thread`, spawned at the first: the sampled mode's
+	/// field, which the fixed mode never uses), unless a migration of the key's bucket is in flight.
+	#[cfg(feature = "hybrid_cache_common")]
+	#[inline(never)]
+	fn puf_promote(&self, key: HashedKey, charge: u64) {
+		let Some(cfg) = crate::puf::config() else { return };
+
+		match cfg.promoter {
+			crate::puf::Promoter::Inline => {
+				if !crate::puf::room(&self.status, charge) {
+					return;
+				}
+
+				let landed = crate::worker::apply_migration_with(
+					&self.objects,
+					key,
+					Tier::Fast,
+					self.status.migstats(),
+					Some(self.status.gate()),
+				);
+
+				if landed {
+					self.status.record_hybrid_promotion();
+				}
+
+				crate::puf::landed(landed, charge);
+			},
+
+			crate::puf::Promoter::Thread => {
+				if self.status.migration_in_flight().pending(key) != 0 {
+					crate::puf::in_flight();
+					return;
+				}
+
+				let queue = self.sampled_promoter.get_or_init(|| {
+					crate::worker::MigrationQueue::spawn(self.objects.clone(), cfg.threads, self.status.clone())
+						.expect("PAPER_PUF_THREADS is at least 1")
+				});
+
+				queue.push((key, Tier::Fast));
+				crate::puf::queued();
+			},
+		}
 	}
 }
 
