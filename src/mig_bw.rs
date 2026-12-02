@@ -47,6 +47,8 @@ static ADMITTED_BYTES: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 static REFUSED_BYTES: AtomicU64 = AtomicU64::new(0);
 static SLOW_SETS: AtomicU64 = AtomicU64::new(0);
+static CHARGED: AtomicU64 = AtomicU64::new(0);
+static CHARGED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a budget is set.
 #[inline]
@@ -90,6 +92,24 @@ pub fn admit(bytes: u64) -> bool {
 	}
 }
 
+/// bw2: charges `bytes` to the budget without refusing (demotions): the clock moves on from max(clock, now).
+pub fn charge(bytes: u64) {
+	let Some(c) = cfg() else { return };
+	let cost = (bytes as f64 * c.ns_per_byte) as u64;
+	let now = now_ns();
+	let mut v = CLOCK.load(Relaxed);
+
+	loop {
+		match CLOCK.compare_exchange_weak(v, v.max(now) + cost, Relaxed, Relaxed) {
+			Ok(_) => break,
+			Err(seen) => v = seen,
+		}
+	}
+
+	CHARGED.fetch_add(1, Relaxed);
+	CHARGED_BYTES.fetch_add(bytes, Relaxed);
+}
+
 /// A set built slow because its room was refused.
 pub fn count_slow_set() {
 	SLOW_SETS.fetch_add(1, Relaxed);
@@ -99,13 +119,15 @@ pub fn count_slow_set() {
 pub fn dump() {
 	if let Some(c) = cfg() {
 		eprintln!(
-			"MIGBW_STATS mbps={} admitted={} admitted_bytes={} refused={} refused_bytes={} slow_sets={}",
+			"MIGBW_STATS mbps={} admitted={} admitted_bytes={} refused={} refused_bytes={} slow_sets={} demotions_charged={} demotion_bytes_charged={} refuses=promotions_only",
 			c.mbps,
 			ADMITTED.load(Relaxed),
 			ADMITTED_BYTES.load(Relaxed),
 			REFUSED.load(Relaxed),
 			REFUSED_BYTES.load(Relaxed),
-			SLOW_SETS.load(Relaxed)
+			SLOW_SETS.load(Relaxed),
+			CHARGED.load(Relaxed),
+			CHARGED_BYTES.load(Relaxed)
 		);
 	}
 }
