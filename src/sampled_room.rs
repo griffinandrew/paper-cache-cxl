@@ -68,6 +68,12 @@ pub(crate) fn fast_mark(status: &StatusRef, frac: f64) -> i64 {
 
 /// Demotes the fast tier's sampled oldest, as `PaperCache::sampled_demote_one`. `false` when the sample found nothing.
 pub(crate) fn demote_one<K: Clone, V>(objects: &ObjectMapRef<K, V>, status: &StatusRef, n: usize) -> bool {
+	// bw: no move budget left (`crate::mig_bw`): no sample, no demotion (the background pass ends, the promoter stops
+	// making room).
+	if !crate::mig_bw::has_budget() {
+		return false;
+	}
+
 	// q3: the hot pool's own CLOCK (`s3_hot_victim`).
 	let picked = if sampled::s3() { s3_hot_victim(objects, n) } else { pick(objects, Tier::Fast, n, sampled::now()) };
 	let Some((key, rank, read)) = picked else {

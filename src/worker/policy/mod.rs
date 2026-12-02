@@ -806,6 +806,13 @@ pub mod migration_queue {
 			return false;
 		}
 
+		// bw: the migration bandwidth budget (`crate::mig_bw`, `PAPER_MIG_BW_MBPS`): a copy over it is not built.
+		if !crate::mig_bw::admit(old_value.len() as u64) {
+			#[cfg(feature = "mig_stages")]
+			crate::mig_stages::finish(crate::mig_stages::NOT_APPLIED);
+			return false;
+		}
+
 		// The promotion gate: a copy that would take P past the promotion level
 		// is not built. Asked after the decline above (a value already fast
 		// charges nothing) and before the copy (nothing to free, no CXL read).
@@ -3753,6 +3760,7 @@ where
 
 						if crate::sampled::on() {
 							crate::sampled::dump();
+crate::mig_bw::dump();
 						}
 
 						#[cfg(feature = "hybrid_cache_common")]
