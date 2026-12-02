@@ -2861,6 +2861,83 @@ impl<K, V> TieredObjectMap<K, V> {
 		self.shard(key).read().find(key).map(|(_, object)| (object.value().tier(), object.value().stamp()))
 	}
 
+	/// SCRATCH (bp-promoload, epr): `sampled_peek` with the value's length.
+	pub fn sampled_peek_sized(&self, key: HashedKey) -> Option<(Tier, u32, u32)> {
+		self.shard(key).read().find(key).map(|(_, object)| (object.value().tier(), object.value().stamp(), object.value().len()))
+	}
+
+	/// SCRATCH (bp-promoload, epr): `sample_each` with each row's value length, `f(key, stamp, length)`, for the
+	/// re-placement mover (`crate::epoch`). The split map's two hashbrown tables only (0 rows otherwise, once warned).
+	pub fn sample_each_sized(&self, tier: Tier, n: usize, rand: u64, mut f: impl FnMut(HashedKey, u32, u32)) -> usize {
+		let c = &self.config;
+
+		if c.whole_shards() || c.buckets || c.all_cxl || c.bucket_slots.is_some() {
+			static SAID: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+			SAID.get_or_init(|| eprintln!("EPOCH WARNING: sample_each_sized needs the split map's hashbrown tables"));
+			return 0;
+		}
+
+		for attempt in 0..4u32 {
+			let r = rand.rotate_left(attempt * 16) ^ u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+			let shard = self.shards[(r as usize) & (self.shards.len() - 1)].0.lock.read();
+
+			if shard.f14.is_some() {
+				static SAID: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+				SAID.get_or_init(|| eprintln!("EPOCH WARNING: sample_each_sized does not read F14 tables"));
+				return 0;
+			}
+
+			let got = match tier {
+				Tier::Fast => Self::sample_rows_sized(&shard.fast, tier, n, r >> 32, &mut f),
+				Tier::Slow => Self::sample_rows_sized(&shard.slow, tier, n, r >> 32, &mut f),
+			};
+
+			if got > 0 {
+				return got;
+			}
+		}
+
+		0
+	}
+
+	/// SCRATCH (bp-promoload, epr): `sample_rows` with each row's value length.
+	fn sample_rows_sized<A: Allocator>(
+		table: &HashTable<Row<K, V>, A>,
+		tier: Tier,
+		n: usize,
+		start: u64,
+		f: &mut impl FnMut(HashedKey, u32, u32),
+	) -> usize {
+		if table.is_empty() {
+			return 0;
+		}
+
+		let buckets = table.num_buckets();
+		let start = (start as usize) % buckets;
+		let visits = buckets.min(n.saturating_mul(16).max(64));
+		let mut got = 0usize;
+
+		for v in 0..visits {
+			if got >= n {
+				break;
+			}
+
+			let Some(row) = table.get_bucket((start + v) % buckets) else { continue };
+			let value = row.1.value();
+
+			if value.tier() != tier {
+				continue;
+			}
+
+			got += 1;
+			f(row.0, value.stamp(), value.len());
+		}
+
+		got
+	}
+
 	/// One shard's share of the warm-row budget.
 	#[inline]
 	fn warm_share(&self) -> u64 {

@@ -3771,6 +3771,9 @@ where
 							crate::sampled::dump();
 						}
 
+						// epr: periodic re-placement's totals (mode on only).
+						crate::epoch::dump();
+
 						#[cfg(feature = "hybrid_cache_common")]
 						if self.fixed {
 							eprintln!("{}", self.fixed_stats.line(self.policy_stack.len(), self.status.live_num_objects()));
