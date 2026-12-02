@@ -105,6 +105,16 @@ static COHORTS_STALE: AtomicU64 = AtomicU64::new(0);
 static COHORTS_LATE: AtomicU64 = AtomicU64::new(0);
 /// v5: each class's cost per promotion (f64 bits, ns): an EWMA of each epoch's (`epoch`), 0 before any.
 static PCOST: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+/// v5b: each class's measured benefit per promotion (f64 bits, ns): an EWMA over its cohorts judged on time.
+static MEASB: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+
+/// v5b: a class's measured benefit per promotion in ns (density's calibration, `crate::dens::admit`), once a cohort
+/// of 20 or more of its promotions was judged on time (a measured 0 is kept as 1 ps, so it stays a measurement).
+pub fn measured_benefit_ns(c: usize) -> Option<f64> {
+	let x = f64::from_bits(MEASB[c].load(Relaxed));
+
+	(x > 0.0).then_some(x)
+}
 
 /// v5: a class's cost per promotion in ns, for density-gated promotion (`crate::dens::admit`): measured (`PCOST`),
 /// or before any promotion of the class twice a demotion's model (the copy and one room demotion).
@@ -379,7 +389,7 @@ pub fn config() -> Option<&'static Config> {
 		);
 		// v5: density-gated promotion (`crate::dens`) and S without the event step (`s_no_event`).
 		eprintln!(
-			"LEDGER v5 on: density_promote={} s_noevent={}",
+			"LEDGER v5 on: density_promote={} s_noevent={} v5b=calibrated+trickle",
 			u8::from(set("PAPER_DENSITY_PROMOTE")),
 			u8::from(set("PAPER_LEDGER_S_NOEVENT"))
 		);
@@ -949,18 +959,44 @@ pub fn admits() -> bool {
 	let c = class(HIT_LEN.with(Cell::get));
 	let r = HIT_R.with(Cell::get);
 	let k = K[c].load(Relaxed);
-	// v5: density-gated promotion once its table exists (`crate::dens::admit`), instead of the k gate (kept before).
-	let mut g = if crate::dens::promote_on() && crate::dens::ready() {
-		if crate::dens::admit(HIT_LEN.with(Cell::get), r) { Gate::Admit } else { Gate::Refuse }
+	// v5b: density-gated promotion, calibrated to the class's measured benefit (`crate::dens::admit`); a refused
+	// candidate with R = 3 still explores at the ledger's rate for its class (`explore_every`), so cost and benefit
+	// stay measured; with no measured benefit for the class yet (or no table), the k gate.
+	let verdict = if crate::dens::promote_on() && crate::dens::ready() {
+		crate::dens::admit(HIT_LEN.with(Cell::get), r)
 	} else {
-		EXPLORE_N.with(|n| {
+		crate::dens::Verdict::NoData
+	};
+	let mut g = match verdict {
+		crate::dens::Verdict::Admit => Gate::Admit,
+		crate::dens::Verdict::Refuse => EXPLORE_N.with(|n| {
+			if r < 3 {
+				return Gate::Refuse;
+			}
+
+			let x = n[c].get() + 1;
+
+			if x >= explore_every(c) {
+				n[c].set(0);
+				Gate::Explore
+			} else {
+				n[c].set(x);
+				Gate::Refuse
+			}
+		}),
+		crate::dens::Verdict::NoData => EXPLORE_N.with(|n| {
 			let mut x = n[c].get();
 			let g = gate_with(k, r, &mut x, explore_every(c));
 
 			n[c].set(x);
 			g
-		})
+		}),
 	};
+
+	// v5b: every promotion's predicted gain, for the calibration (`crate::dens::note_prediction`).
+	if g != Gate::Refuse && crate::dens::promote_on() {
+		crate::dens::note_prediction(HIT_LEN.with(Cell::get), r);
+	}
 	// ldg2: a promotion the gate admits waits while the cost budget is spent (`crate::ledger_cost`; other modes:
 	// never).
 	let budget_refused = g != Gate::Refuse && !crate::ledger_cost::budget_admits();
@@ -1265,6 +1301,14 @@ pub fn epoch() {
 
 				if x.iter().all(|&v| v == 0) {
 					continue;
+				}
+
+				// v5b: the class's measured benefit per promotion, from cohorts judged on time (`measured_benefit_ns`).
+				if !late[t] && x[1] >= 20 {
+					let m = (x[0] as f64 / x[1] as f64).max(1e-3);
+					let old = f64::from_bits(MEASB[c].load(Relaxed));
+
+					MEASB[c].store((if old > 0.0 { 0.75 * old + 0.25 * m } else { m }).to_bits(), Relaxed);
 				}
 
 				if late[t] {

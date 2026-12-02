@@ -23,6 +23,13 @@
 //!   displace, for T = the fast tier's life (`sampled::dram_life`, 1 s before it is measured), beats the class's
 //!   measured cost per promotion (`ledger::promo_cost_ns`, copy + room).
 //!
+//! * v5b: CALIBRATION. The model's gain (D x len x T) is checked against what promotions really earn: each class's
+//!   mean predicted gross gain of the promotions it made (`note_prediction`, an EWMA per epoch, `PRED_G`) and its
+//!   measured benefit per promotion (`ledger::measured_benefit_ns`, from the cohort ledger's books). A candidate
+//!   promotes iff its net gain (over the victims) x measured / predicted beats the class's cost per promotion;
+//!   without a measurement yet, `Verdict::NoData` and the ledger's k gate decides. A refused candidate with R = 3
+//!   still explores at the ledger's rate for its class (`ledger::admits`), so cost and benefit stay measured.
+//!
 //! No per-object state. Lines: `DENSITY on: ...` (start), `DENSITY table: ...` (every 10 epochs), `DENSITY_STATS ...`
 //! (shutdown, from the ledger's).
 
@@ -132,6 +139,20 @@ static NOT_OLDEST: AtomicU64 = AtomicU64::new(0);
 static FALLBACK: AtomicU64 = AtomicU64::new(0);
 static ADMIT_CALLS: AtomicU64 = AtomicU64::new(0);
 static ADMITTED: AtomicU64 = AtomicU64::new(0);
+static NODATA: AtomicU64 = AtomicU64::new(0);
+/// v5b: the predicted gross gains (ns) of the promotions made, and how many, per class.
+static PRED_NS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+static PRED_N: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+/// v5b: each class's mean predicted gross gain per promotion (f64 bits, ns): an EWMA of each epoch's.
+static PRED_G: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+
+/// v5b: a CXL hit's verdict: promote, not, or no measured benefit for its class yet (the k gate decides).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+	Admit,
+	Refuse,
+	NoData,
+}
 
 struct Local {
 	hits: [[Cell<u32>; BINS]; ROWS],
@@ -141,6 +162,8 @@ struct Local {
 	epoch: Cell<u32>,
 	census: Cell<u32>,
 	admits: Cell<(u32, u32)>,
+	pred_ns: [Cell<u64>; CLASSES],
+	pred_n: [Cell<u32>; CLASSES],
 }
 
 impl Local {
@@ -163,6 +186,16 @@ impl Local {
 				if y != 0 {
 					BYTES[r][b].fetch_add(y, Relaxed);
 				}
+			}
+		}
+
+		for c in 0..CLASSES {
+			let n = self.pred_n[c].replace(0);
+			let x = self.pred_ns[c].replace(0);
+
+			if n != 0 {
+				PRED_N[c].fetch_add(u64::from(n), Relaxed);
+				PRED_NS[c].fetch_add(x, Relaxed);
 			}
 		}
 
@@ -208,6 +241,8 @@ thread_local! {
 			epoch: Cell::new(0),
 			census: Cell::new(0),
 			admits: Cell::new((0, 0)),
+			pred_ns: [const { Cell::new(0) }; CLASSES],
+			pred_n: [const { Cell::new(0) }; CLASSES],
 		}
 	};
 }
@@ -307,12 +342,33 @@ fn life_ns() -> f64 {
 	}
 }
 
-/// v5: whether a CXL hit of a `len`-byte object that left R = `r` promotes (`ledger::admits`, once `ready`).
+/// v5: the model's gain (ns) for a `len`-byte object that left R = `r`: its density at age 0 over `thr` (0 for the
+/// gross gain), times its bytes and the fast tier's life.
 #[inline]
-pub fn admit(len: u32, r: u32) -> bool {
+fn predict(len: u32, r: u32, thr: f64) -> f64 {
 	let d = f64::from(f32::from_bits(TABLE[row(len, r)][0].load(Relaxed)));
-	let thr = f64::from_bits(THR.load(Relaxed));
-	let ok = admit_with(d, thr, len, life_ns(), crate::ledger::promo_cost_ns(crate::ledger::class(len), len));
+
+	(d - thr) * f64::from(len) * life_ns()
+}
+
+/// v5b: the calibrated rule: the net gain `net` scaled by the class's measured benefit per promotion `mb` over its
+/// mean predicted gross gain `pg`, against `cost_ns`.
+#[inline]
+pub fn calibrated_admit(net: f64, mb: f64, pg: f64, cost_ns: f64) -> bool {
+	pg > 0.0 && net > 0.0 && net * mb / pg > cost_ns
+}
+
+/// v5b: the verdict on a CXL hit of a `len`-byte object that left R = `r` (`ledger::admits`, once `ready`).
+#[inline]
+pub fn admit(len: u32, r: u32) -> Verdict {
+	let c = crate::ledger::class(len);
+	let pg = f64::from_bits(PRED_G[c].load(Relaxed));
+	let Some(mb) = crate::ledger::measured_benefit_ns(c).filter(|_| pg > 0.0) else {
+		NODATA.fetch_add(1, Relaxed);
+		return Verdict::NoData;
+	};
+	let net = predict(len, r, f64::from_bits(THR.load(Relaxed)));
+	let ok = calibrated_admit(net, mb, pg, crate::ledger::promo_cost_ns(c, len));
 
 	let _ = LOCAL.try_with(|l| {
 		let (calls, admitted) = l.admits.get();
@@ -320,7 +376,24 @@ pub fn admit(len: u32, r: u32) -> bool {
 		l.admits.set((calls + 1, admitted + u32::from(ok)));
 	});
 
-	ok
+	if ok { Verdict::Admit } else { Verdict::Refuse }
+}
+
+/// v5b: a promotion made (admitted or explored, by density or the k gate): its predicted gross gain joins its class's
+/// (`PRED_G`), the calibration's denominator.
+#[inline]
+pub fn note_prediction(len: u32, r: u32) {
+	if !ready() {
+		return;
+	}
+
+	let c = crate::ledger::class(len);
+	let g = predict(len, r, 0.0).max(0.0);
+
+	let _ = LOCAL.try_with(|l| {
+		l.pred_ns[c].set(l.pred_ns[c].get() + g as u64);
+		l.pred_n[c].set(l.pred_n[c].get() + 1);
+	});
 }
 
 fn suffix_ratio(n: &[f64; BINS], d: &[f64; BINS]) -> [f64; BINS] {
@@ -407,6 +480,7 @@ struct State {
 	sm_raw: [[f64; BINS]; ROWS],
 	epochs: u32,
 	at: Option<Instant>,
+	last_pred: [(u64, u64); CLASSES],
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -417,6 +491,7 @@ static STATE: Mutex<State> = Mutex::new(State {
 	sm_raw: [[0.0; BINS]; ROWS],
 	epochs: 0,
 	at: None,
+	last_pred: [(0, 0); CLASSES],
 });
 
 /// The epoch's table (from `ledger::epoch`): the counts since the last one into the decayed sums (the census scaled
@@ -454,6 +529,20 @@ pub fn epoch() {
 	}
 
 	let scale = census_scale(crate::phys::fast_bytes(), epoch_ns, census);
+
+	// v5b: each class's mean predicted gross gain of this epoch's promotions into its EWMA (20 or more).
+	for c in 0..CLASSES {
+		let (x, n) = (PRED_NS[c].load(Relaxed), PRED_N[c].load(Relaxed));
+		let (dx, dn) = (x.wrapping_sub(st.last_pred[c].0), n.wrapping_sub(st.last_pred[c].1));
+
+		if dn >= 20 {
+			let m = dx as f64 / dn as f64;
+			let old = f64::from_bits(PRED_G[c].load(Relaxed));
+
+			PRED_G[c].store((if old > 0.0 { 0.75 * old + 0.25 * m } else { m }).to_bits(), Relaxed);
+			st.last_pred[c] = (x, n);
+		}
+	}
 
 	for w in 0..ROWS {
 		for b in 0..BINS {
@@ -503,13 +592,18 @@ pub fn epoch() {
 			}
 
 			let len = class_len(c);
-			let gain = |r: usize| (t[c * RS + r][0] - thr) * f64::from(len) * life / 1e3;
+			let pg = f64::from_bits(PRED_G[c].load(Relaxed));
+			let mb = crate::ledger::measured_benefit_ns(c).unwrap_or(0.0);
+			let kappa = if pg > 0.0 { mb / pg } else { 0.0 };
+			let gain = |r: usize| (t[c * RS + r][0] - thr) * f64::from(len) * life * kappa / 1e3;
 
 			line.push_str(&format!(
-				" c{c}[r3_gain_us={:.1} r0_gain_us={:.1} cost_us={:.1}]",
+				" c{c}[r3_gain_us={:.1} r0_gain_us={:.1} cost_us={:.1} kappa={kappa:.2} measured_us={:.1} predicted_us={:.1}]",
 				gain(3),
 				gain(0),
-				crate::ledger::promo_cost_ns(c, len) / 1e3
+				crate::ledger::promo_cost_ns(c, len) / 1e3,
+				mb / 1e3,
+				pg / 1e3
 			));
 		}
 
@@ -542,7 +636,7 @@ pub fn dump() {
 
 	eprintln!(
 		"DENSITY_STATS picks={picks} not_oldest={not_oldest} not_oldest_pct={:.1} fallback_oldest={} victims={} \
-		 victims_density={:.3e} promote={} admit_calls={calls} admitted={admitted} admitted_pct={:.2} table_epochs={} \
+		 victims_density={:.3e} promote={} admit_calls={calls} admitted={admitted} admitted_pct={:.2} nodata={} table_epochs={} \
 		 hits={hits} census_gib={:.2}",
 		if picks == 0 { 0.0 } else { 100.0 * not_oldest as f64 / picks as f64 },
 		FALLBACK.load(Relaxed),
@@ -550,6 +644,7 @@ pub fn dump() {
 		f64::from_bits(THR.load(Relaxed)),
 		u8::from(promote_on()),
 		if calls == 0 { 0.0 } else { 100.0 * admitted as f64 / calls as f64 },
+		NODATA.load(Relaxed),
 		STATE.lock().unwrap_or_else(PoisonError::into_inner).epochs,
 		bytes as f64 / 1_073_741_824.0
 	);
@@ -557,7 +652,7 @@ pub fn dump() {
 
 #[cfg(test)]
 mod dn_tests {
-	use super::{BINS, MIN_CENSUS, ROWS, RS, admit_with, bin, census_scale, densities};
+	use super::{BINS, MIN_CENSUS, ROWS, RS, admit_with, bin, calibrated_admit, census_scale, densities};
 	use crate::ledger::CLASSES;
 
 	const Z: [[f64; BINS]; ROWS] = [[0.0; BINS]; ROWS];
@@ -652,6 +747,17 @@ mod dn_tests {
 		assert!(!admit_with(1e-10, 1e-10, 65536, 1e9, 0.0));
 		// 100 B with the same density gap: 0.02 us, far under a 4 us move.
 		assert!(!admit_with(3e-10, 1e-10, 100, 1e9, 4_000.0));
+	}
+
+	#[test]
+	fn dn_calibration_scales_the_model_to_the_books() {
+		// c49's case: the model says 20 us net, its promotions predicted 25 us and earned 100 us: 80 us, over a 30 us move.
+		assert!(calibrated_admit(20_000.0, 100_000.0, 25_000.0, 30_000.0));
+		// ... but not over a 90 us one.
+		assert!(!calibrated_admit(20_000.0, 100_000.0, 25_000.0, 90_000.0));
+		// No denser than the victims, or nothing predicted yet: never.
+		assert!(!calibrated_admit(0.0, 100_000.0, 25_000.0, 0.0));
+		assert!(!calibrated_admit(20_000.0, 100_000.0, 0.0, 0.0));
 	}
 
 	#[test]
