@@ -166,6 +166,17 @@ pub(crate) fn make_room_for_promotion<K: Clone, V>(objects: &ObjectMapRef<K, V>,
 
 	// Read and let go (the guard holds the shard's read lock; a demotion may want its write lock).
 	let found = objects.get_ref(&key).map(|object| (object.value().tier(), i64::from(object.value().len())));
+
+	// ldg: the promoted object's length, for the promotion ledger's class, and the fast tier's capacity, for its
+	// warm band (`crate::ledger`).
+	if let Some((_, len)) = found {
+		crate::ledger::note_promotion_len(len as u32);
+	}
+
+	if crate::ledger::warm() {
+		crate::ledger::note_fast_capacity(fast_mark(status, 1.0) as u64);
+	}
+
 	let Some((Tier::Slow, value)) = found else { return };
 	let target = fast_mark(status, cfg.fast_frac);
 
@@ -176,7 +187,8 @@ pub(crate) fn make_room_for_promotion<K: Clone, V>(objects: &ObjectMapRef<K, V>,
 	sampled::count(Stat::PromoterRoomCalls, 1);
 
 	for _ in 0..cfg.max_per_set {
-		if crate::phys::fast_bytes_signed() + value <= target || !demote_one(objects, status, cfg.n) {
+		// ldg: a demotion for this room is timed into the promotion's cost (`crate::ledger::time_room`; off: the call).
+		if crate::phys::fast_bytes_signed() + value <= target || !crate::ledger::time_room(|| demote_one(objects, status, cfg.n)) {
 			break;
 		}
 

@@ -1,0 +1,1170 @@
+/*
+ * Copyright (c) Kia Shakiba
+ *
+ * This source code is licensed under the GNU AGPLv3 license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+//! SCRATCH (bp-promoload, ldg): THE PROMOTION LEDGER (`PAPER_LEDGER=1`). Valid only with `PAPER_SAMPLED=1
+//! PAPER_SAMPLED_STATIC=1 PAPER_SAMPLED_STATIC_PROMOTE=1 PAPER_SAMPLED_PROMOTER_ROOM=1` and the LRU policy (no
+//! `PAPER_SAMPLED_POLICY`); otherwise `LEDGER WARNING: ...` and off. It replaces static placement's promotion rule
+//! (`PAPER_SAMPLED_PROMOTE`, then ignored) with a per-size-class gate learned online from a ledger of what
+//! promotions cost and what they earn:
+//!
+//! * THE STAMP (`crate::sampled`'s LRU stamp, under the ledger): bit 31 the promotion flag ("promoted, not hit
+//!   since", as without the ledger), bit 30 P ("arrived by promotion": set when a promotion's copy lands fast,
+//!   cleared when it is demoted), bits 28-29 R (the short-reuse counter), bits 0-27 the tick (a 1 ms tick wraps
+//!   after 74 hours).
+//! * R, on every hit (`hit_stamp`): short iff `sampled::dram_life()` is 0 (not measured yet) or the gap since the
+//!   previous access is under it; R = short ? min(3, R + 1) : 0.
+//! * THE SIZE CLASS of a `len`-byte value: clamp(floor(log2(max(len, 1))) - 6, 0, 15): class 0 under 128 B, class
+//!   c in [2^(c+6), 2^(c+7)) B, class 15 2 MiB and up.
+//! * THE GATE (`admits`), on a slow-tier hit: promote iff the R this hit leaves is >= k[class]; k in 1..=4,
+//!   initially 2. k = 4 never promotes, but for EXPLORATION: one in 64 of a thread's slow hits with R = 3 in that
+//!   class promotes anyway.
+//! * BENEFIT: every fast-tier hit of an object with P set credits its class S ns (per thread, no shared atomic).
+//!   S[class] is the class's measured mean slow-hit minus mean fast-hit GET time -- the GET-stage sampler's timed
+//!   hits (`get_stages`, every `GET_STAGES_EVERY`-th GET; their total, hash to event), a running sum per tier
+//!   halved past 65,536 samples, at least 0 -- once each tier has 1,000 samples; until then 250 ns + 0.14 ns x
+//!   len, the hit's length.
+//! * COST: a promotion's consumer times its `apply_migration_with` call (landed or not) and each demotion it makes
+//!   for the promotion's room (`sampled_room::make_room_for_promotion`), and charges the sum to the promoted
+//!   object's class. NOT charged: lock waits other requests suffer, bandwidth contention, the queue's wait.
+//! * THE CONTROLLER (`epoch`), every `PAPER_LEDGER_EPOCH_MS` (1000) on the sampled tick thread: each class adds the
+//!   epoch's benefit, cost and promotions to its window; a window holding >= 200 promotions is judged -- v =
+//!   (benefit - cost) per promotion; v < 0: k = min(4, k + 1); else benefit > 2 x cost: k = max(1, k - 1) -- and
+//!   restarts. A window under 200 is carried into the next epoch (`PAPER_LEDGER_CARRY=0`: dropped, so that only a
+//!   class with 200 promotions within one epoch is judged -- and a class at k = 4 then needs 12,800 slow hits with
+//!   R = 3 in an epoch for its explorations to count).
+//!
+//! THE WARM BAND (`PAPER_LEDGER_WARM=1`, with the ledger): a reuse that comes back very soon is served from the
+//! CPU cache whatever the tier, so it neither makes an object look worth promoting nor earns a DRAM hit anything.
+//! t_L, the CPU cache's lifetime in ticks, is `dram_life() x (LLC bytes / the fast tier's capacity)` -- the LLC
+//! from `PAPER_LEDGER_LLC_MB` (MiB), else cpu0's L3 in sysfs, else 32 MiB; the capacity the status' effective one
+//! (the whole one before that is measured), as `sampled_room::fast_mark` reads it, noted at the cache's start and
+//! at each promotion -- and 0 while `dram_life()` is 0. A hit whose gap is under t_L leaves R as it was; t_L <=
+//! gap < `dram_life()` (or `dram_life()` 0) counts, R = min(3, R + 1); a longer gap resets R. A fast hit of a P
+//! object under t_L credits nothing and counts as a `burst_hit`. Off, t_L is 0 and both rules are the ones above.
+//!
+//! Counts are per thread, folded into the totals every 128 events, at a thread's first event after an epoch
+//! boundary, and when it exits. Lines: `LEDGER on: ...` (start), `LEDGER warm on: ...` (start, with the warm
+//! band), `LEDGER k ...` (a class's k changes), `LEDGER_STATS ...` (shutdown, after `SAMPLED_STATS`).
+
+use std::{
+	cell::Cell,
+	sync::{
+		Mutex, OnceLock, PoisonError,
+		atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed},
+	},
+	time::{Duration, Instant},
+};
+
+/// The promotion flag: "promoted, not hit since" (`crate::sampled`'s LRU flag, unchanged).
+pub const FLAG: u32 = 1 << 31;
+/// P: the object arrived by promotion (set when a promotion's copy lands fast, cleared when it is demoted).
+pub const P: u32 = 1 << 30;
+/// R, the short-reuse counter (0..=3), in bits 28-29.
+pub const R_SHIFT: u32 = 28;
+pub const R: u32 = 3 << R_SHIFT;
+/// The tick, in the low 28 bits.
+pub const TIME: u32 = (1 << R_SHIFT) - 1;
+
+/// Size classes: class 0 under 128 B, class c in [2^(c+6), 2^(c+7)) B, class 15 2 MiB and up.
+pub const CLASSES: usize = 16;
+/// A class's k at start; at `K_NEVER` it promotes only by exploration.
+pub const K0: u8 = 2;
+pub const K_NEVER: u8 = 4;
+/// At k = 4, one in this many of a thread's slow hits with R = 3 in the class promotes.
+pub const EXPLORE: u32 = 64;
+/// A class's window is judged once it holds this many promotions.
+pub const MIN_PROMOS: u64 = 200;
+/// A class's S is measured once each tier has this many timed hits in it.
+pub const MIN_SAMPLES: u64 = 1000;
+/// The warm band's LLC when neither `PAPER_LEDGER_LLC_MB` nor sysfs gives one.
+pub const LLC_DEFAULT: u64 = 32 << 20;
+/// A tier's running GET sums are halved past this many samples.
+const HALVE_PAST: u64 = 1 << 16;
+/// A thread folds its counts into the totals every this many events (and at its first after an epoch boundary).
+const FLUSH_EVERY: u32 = 128;
+/// `S_NS` of a class not measured yet.
+const UNMEASURED: u32 = u32::MAX;
+/// Where cpu0's L3 size is read from for the warm band.
+const LLC_SYSFS: &str = "/sys/devices/system/cpu/cpu0/cache/index3/size";
+
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+	/// The controller's period (`PAPER_LEDGER_EPOCH_MS`, 1000).
+	pub epoch: Duration,
+	/// A window under `MIN_PROMOS` is carried into the next epoch (`PAPER_LEDGER_CARRY`, 1; 0: dropped).
+	pub carry: bool,
+	/// The warm band (`PAPER_LEDGER_WARM=1`): the LLC's bytes and where they are from; `None` off.
+	pub warm: Option<(u64, &'static str)>,
+}
+
+fn parse<T: std::str::FromStr>(key: &str) -> Option<T> {
+	std::env::var(key).ok().and_then(|v| v.trim().parse::<T>().ok())
+}
+
+fn set(key: &str) -> bool {
+	std::env::var(key).is_ok_and(|v| v.trim() == "1")
+}
+
+/// A sysfs cache size: bytes, or with a K, M or G suffix (powers of 1024).
+pub fn parse_size(s: &str) -> Option<u64> {
+	let s = s.trim();
+	let (digits, unit) = match s.as_bytes().last().copied()? {
+		b'K' | b'k' => (&s[..s.len() - 1], 1u64 << 10),
+		b'M' | b'm' => (&s[..s.len() - 1], 1 << 20),
+		b'G' | b'g' => (&s[..s.len() - 1], 1 << 30),
+		_ => (s, 1),
+	};
+
+	digits.trim().parse::<u64>().ok().map(|n| n.saturating_mul(unit))
+}
+
+/// The warm band's LLC bytes and their source: `PAPER_LEDGER_LLC_MB` (MiB), else cpu0's L3 in sysfs, else 32 MiB.
+fn llc() -> (u64, &'static str) {
+	if let Some(mb) = parse::<f64>("PAPER_LEDGER_LLC_MB").filter(|m| *m > 0.0) {
+		return ((mb * 1_048_576.0) as u64, "env");
+	}
+
+	match std::fs::read_to_string(LLC_SYSFS).ok().as_deref().and_then(parse_size) {
+		Some(bytes) if bytes > 0 => (bytes, "sysfs"),
+		_ => (LLC_DEFAULT, "default"),
+	}
+}
+
+/// The ledger's settings, read once: `None` (off) unless `PAPER_LEDGER=1` with the sampled settings it needs
+/// (`LEDGER WARNING` when those are missing, or when `PAPER_LEDGER_WARM=1` comes without the ledger).
+pub fn config() -> Option<&'static Config> {
+	static C: OnceLock<Option<Config>> = OnceLock::new();
+
+	C.get_or_init(|| {
+		if !set("PAPER_LEDGER") {
+			if set("PAPER_LEDGER_WARM") {
+				eprintln!("LEDGER WARNING: PAPER_LEDGER_WARM=1 without PAPER_LEDGER=1: the warm band is ignored");
+			}
+
+			return None;
+		}
+
+		let sampled = crate::sampled::config();
+		let Some(s) = sampled.filter(|c| c.fixed && c.fixed_promote && c.promoter_room && !c.lfu && !c.s3) else {
+			eprintln!(
+				"LEDGER WARNING: PAPER_LEDGER=1 needs PAPER_SAMPLED=1 PAPER_SAMPLED_STATIC=1 PAPER_SAMPLED_STATIC_PROMOTE=1 PAPER_SAMPLED_PROMOTER_ROOM=1 and the LRU policy (no PAPER_SAMPLED_POLICY); found sampled={} static={} static_promote={} promoter_room={} policy={}: the ledger stays OFF (and PAPER_LEDGER_WARM with it)",
+				sampled.is_some(),
+				sampled.is_some_and(|c| c.fixed),
+				sampled.is_some_and(|c| c.fixed_promote),
+				sampled.is_some_and(|c| c.promoter_room),
+				sampled.map_or("-", |c| if c.lfu { "lfu" } else if c.s3 { "s3" } else { "lru" })
+			);
+			return None;
+		};
+
+		let epoch_ms = parse::<u64>("PAPER_LEDGER_EPOCH_MS").filter(|&e| e > 0).unwrap_or(1000);
+		let carry = std::env::var("PAPER_LEDGER_CARRY").map_or(true, |v| v.trim() != "0");
+		let warm = set("PAPER_LEDGER_WARM").then(llc);
+
+		eprintln!(
+			"LEDGER on: epoch_ms={epoch_ms} k0={K0} explore=1/{EXPLORE} fallback_S=250ns+0.14ns/B min_promos={MIN_PROMOS} carry={} min_samples={MIN_SAMPLES} S_from={} classes={CLASSES} stamp=flag31,P30,R28-29,tick0-27 warm={} replaces_promote={}",
+			u8::from(carry),
+			if cfg!(feature = "get_stages") { "get_stages" } else { "fallback_only(no_get_stages)" },
+			u8::from(warm.is_some()),
+			match s.promote {
+				crate::sampled::Promote::Every => "every",
+				crate::sampled::Promote::Second => "second",
+				crate::sampled::Promote::Gap => "gap",
+			}
+		);
+
+		Some(Config { epoch: Duration::from_millis(epoch_ms), carry, warm })
+	})
+	.as_ref()
+}
+
+/// Whether the ledger is on: one load after the first call.
+#[inline]
+pub fn on() -> bool {
+	static ON: OnceLock<bool> = OnceLock::new();
+
+	*ON.get_or_init(|| config().is_some())
+}
+
+/// Whether the ledger's warm band is on (`PAPER_LEDGER_WARM=1`): one load after the first call.
+#[inline]
+pub fn warm() -> bool {
+	static W: OnceLock<bool> = OnceLock::new();
+
+	*W.get_or_init(|| config().is_some_and(|c| c.warm.is_some()))
+}
+
+/// The controller's period when the ledger is on (`sampled::start_ticker` runs `epoch` at it).
+pub fn epoch_period() -> Option<Duration> {
+	config().map(|c| c.epoch)
+}
+
+/// The warm band's t_L / `dram_life()` ratio, LLC bytes over the fast tier's capacity, as f64 bits (0: the band is
+/// off, or no capacity noted yet), and that capacity.
+static RATIO: AtomicU64 = AtomicU64::new(0);
+static FAST_CAP: AtomicU64 = AtomicU64::new(0);
+
+/// The fast tier's capacity in bytes, for the warm band's ratio (the cache's start, each promotion's room): a
+/// change is stored, the first prints `LEDGER warm on: ...`. Nothing unless the warm band is on.
+pub fn note_fast_capacity(bytes: u64) {
+	if !warm() || bytes == 0 || FAST_CAP.load(Relaxed) == bytes {
+		return;
+	}
+
+	let Some((llc, from)) = config().and_then(|c| c.warm) else { return };
+	let ratio = llc as f64 / bytes as f64;
+
+	RATIO.store(ratio.to_bits(), Relaxed);
+
+	if FAST_CAP.swap(bytes, Relaxed) == 0 {
+		eprintln!(
+			"LEDGER warm on: llc_mb={:.1} llc_from={from} fast_cap_mib={:.1} t_L=dram_life x {ratio:.6} (reuses under t_L leave R as it was and credit no benefit)",
+			llc as f64 / 1_048_576.0,
+			bytes as f64 / 1_048_576.0
+		);
+	}
+}
+
+/// t_L in ticks for a fast-tier life of `life` ticks at `ratio`: 0 while `life` is 0.
+#[inline]
+pub fn t_l_with(life: u32, ratio: f64) -> u32 {
+	if life == 0 { 0 } else { (f64::from(life) * ratio) as u32 }
+}
+
+/// t_L now, at a fast-tier life of `life`: 0 with the warm band off.
+#[inline]
+fn t_l(life: u32) -> u32 {
+	match RATIO.load(Relaxed) {
+		0 => 0,
+		bits => t_l_with(life, f64::from_bits(bits)),
+	}
+}
+
+/// The R in a stamp.
+#[inline]
+pub fn r_of(stamp: u32) -> u32 {
+	(stamp & R) >> R_SHIFT
+}
+
+/// The age of `stamp` now, in ticks, wrapping in 28 bits (the flag, P and R are above the tick).
+#[inline]
+pub fn age(now: u32, stamp: u32) -> u32 {
+	now.wrapping_sub(stamp) & TIME
+}
+
+/// A new item's stamp: the tick now; no flag, P or R.
+#[inline]
+pub fn new_stamp(now: u32) -> u32 {
+	now & TIME
+}
+
+/// R after a hit `gap` ticks after the previous access. In the warm band (gap < `t_l`; `t_l` is 0 with the band off)
+/// R stays as it was; else one more (at most 3) when the gap is short -- under the fast tier's life `life`, or
+/// `life` not measured yet (0) -- else 0.
+#[inline]
+pub fn next_r(r: u32, gap: u32, t_l: u32, life: u32) -> u32 {
+	if gap < t_l {
+		r
+	} else if life == 0 || gap < life {
+		(r + 1).min(3)
+	} else {
+		0
+	}
+}
+
+/// A hit's stamp from the one it found: the flag kept by a slow hit and cleared by a fast one, P kept, R updated
+/// (`next_r`), the tick now.
+#[inline]
+pub fn hit_stamp_with(prev: u32, now: u32, slow: bool, t_l: u32, life: u32) -> u32 {
+	let r = next_r(r_of(prev), age(now, prev), t_l, life);
+
+	(if slow { prev & FLAG } else { 0 }) | (prev & P) | (r << R_SHIFT) | (now & TIME)
+}
+
+/// What a hit earns its class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Credit {
+	/// A slow hit, or a fast hit of an object that did not arrive by promotion.
+	Nothing,
+	/// A fast hit of a P object: S.
+	Benefit,
+	/// The same within the warm band (gap < t_L): served from the CPU cache whatever the tier, so nothing.
+	Burst,
+}
+
+/// What a hit that found `prev`, `gap` ticks after the previous access, earns (t_L `t_l`, 0 off).
+#[inline]
+pub fn credit(prev: u32, slow: bool, gap: u32, t_l: u32) -> Credit {
+	if slow || prev & P == 0 {
+		Credit::Nothing
+	} else if gap < t_l {
+		Credit::Burst
+	} else {
+		Credit::Benefit
+	}
+}
+
+/// The stamp of a copy landing fast (a promotion: the flag and P set) or slow (a demotion: both cleared); R and the
+/// tick are kept.
+#[inline]
+pub fn landed(stamp: u32, fast: bool) -> u32 {
+	if fast { stamp | FLAG | P } else { stamp & !(FLAG | P) }
+}
+
+/// The size class of a `len`-byte value: clamp(floor(log2(max(len, 1))) - 6, 0, 15).
+#[inline]
+pub fn class(len: u32) -> usize {
+	((31 - len.max(1).leading_zeros()) as usize).saturating_sub(6).min(CLASSES - 1)
+}
+
+/// The fallback S of a `len`-byte hit: 250 ns + 0.14 ns a byte.
+#[inline]
+pub fn fallback_s_ns(len: u32) -> u64 {
+	250 + u64::from(len) * 14 / 100
+}
+
+/// Each class's measured S, in ns (`UNMEASURED`: not yet).
+static S_NS: [AtomicU32; CLASSES] = [const { AtomicU32::new(UNMEASURED) }; CLASSES];
+
+/// The S a fast hit of a `len`-byte object of class `c` credits: the class's measured S, else the fallback.
+#[inline]
+pub fn s_ns(c: usize, len: u32) -> u64 {
+	match S_NS[c].load(Relaxed) {
+		UNMEASURED => fallback_s_ns(len),
+		s => u64::from(s),
+	}
+}
+
+/// S from a class's running timed-GET sums (`ticks` over `n` hits, per tier; `per_ns` TSC ticks a ns): the slow
+/// mean less the fast one, at least 0; `None` until each tier has `MIN_SAMPLES`.
+pub fn measured_s(fast_ticks: u64, fast_n: u64, slow_ticks: u64, slow_n: u64, per_ns: f64) -> Option<u32> {
+	if fast_n < MIN_SAMPLES || slow_n < MIN_SAMPLES || !(per_ns > 0.0) {
+		return None;
+	}
+
+	let fast = fast_ticks as f64 / fast_n as f64 / per_ns;
+	let slow = slow_ticks as f64 / slow_n as f64 / per_ns;
+
+	Some((slow - fast).clamp(0.0, f64::from(UNMEASURED - 1)) as u32)
+}
+
+/// Each class's k, in 1..=4.
+static K: [AtomicU8; CLASSES] = [const { AtomicU8::new(K0) }; CLASSES];
+
+/// Class `c`'s k now.
+#[inline]
+pub fn k(c: usize) -> u8 {
+	K[c].load(Relaxed)
+}
+
+/// The gate's answer to a slow hit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gate {
+	Refuse,
+	Admit,
+	/// At k = 4: admitted by exploration.
+	Explore,
+}
+
+/// The gate for a slow hit that left R = `r` in a class at `k`: admit iff r >= k. At k = 4 (never), the
+/// `EXPLORE`-th slow hit with R = 3 since the last (`explore_n`, the thread's count for the class) explores.
+#[inline]
+pub fn gate(k: u8, r: u32, explore_n: &mut u32) -> Gate {
+	if k < K_NEVER {
+		return if r >= u32::from(k) { Gate::Admit } else { Gate::Refuse };
+	}
+
+	if r < 3 {
+		return Gate::Refuse;
+	}
+
+	*explore_n += 1;
+
+	if *explore_n >= EXPLORE {
+		*explore_n = 0;
+		Gate::Explore
+	} else {
+		Gate::Refuse
+	}
+}
+
+/// The controller's step on a class's window of `promos` promotions: `None` (not judged) under `MIN_PROMOS`;
+/// else v = (benefit - cost) / promos: v < 0, k + 1 (at most 4); else benefit > 2 x cost, k - 1 (at least 1);
+/// else k.
+pub fn step(k: u8, benefit_ns: u64, cost_ns: u64, promos: u64) -> Option<u8> {
+	if promos < MIN_PROMOS {
+		return None;
+	}
+
+	let v = (benefit_ns as f64 - cost_ns as f64) / promos as f64;
+
+	Some(if v < 0.0 {
+		(k + 1).min(K_NEVER)
+	} else if benefit_ns as f64 > 2.0 * cost_ns as f64 {
+		k.saturating_sub(1).max(1)
+	} else {
+		k
+	})
+}
+
+/// A class's window: what its promotions earned and cost since it was last judged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Window {
+	pub benefit_ns: u64,
+	pub cost_ns: u64,
+	pub promos: u64,
+	pub epochs: u32,
+}
+
+impl Window {
+	const ZERO: Window = Window { benefit_ns: 0, cost_ns: 0, promos: 0, epochs: 0 };
+}
+
+/// One epoch of a class's controller: adds the epoch's `d` to the window `w` and, once it holds `MIN_PROMOS`
+/// promotions, judges it (`step`) and restarts it -- `Some((the k after, the window judged))`. A window under that
+/// is carried into the next epoch, or dropped without `carry`.
+pub fn control(k: u8, w: &mut Window, d: Window, carry: bool) -> Option<(u8, Window)> {
+	w.benefit_ns += d.benefit_ns;
+	w.cost_ns += d.cost_ns;
+	w.promos += d.promos;
+	w.epochs += 1;
+
+	match step(k, w.benefit_ns, w.cost_ns, w.promos) {
+		Some(next) => Some((next, std::mem::take(w))),
+		None => {
+			if !carry {
+				*w = Window::ZERO;
+			}
+
+			None
+		},
+	}
+}
+
+// A class's counts (`TOTALS`, and each thread's `Local`).
+/// S credited by fast hits of objects with P set, and those hits; with the warm band, such hits under t_L, which
+/// credit nothing.
+const BENEFIT_NS: usize = 0;
+const P_HITS: usize = 1;
+const BURST_HITS: usize = 2;
+/// Slow hits the gate judged, those it admitted (explorations included), and its explorations.
+const SLOW_HITS: usize = 3;
+const ADMITTED: usize = 4;
+const EXPLORED: usize = 5;
+/// Promotions charged (a consumer's `apply_migration_with` call, landed or not), those that moved the value, their
+/// time (the call's and its room's), the rooms' share of it, the promoted values' bytes.
+const PROMOS: usize = 6;
+const LANDED: usize = 7;
+const COST_NS: usize = 8;
+const ROOM_NS: usize = 9;
+const PROMO_BYTES: usize = 10;
+/// Timed GET hits (`get_stages`) served fast and slow: total ticks and hits.
+const FAST_TICKS: usize = 11;
+const FAST_N: usize = 12;
+const SLOW_TICKS: usize = 13;
+const SLOW_N: usize = 14;
+const FIELDS: usize = 15;
+
+static TOTALS: [[AtomicU64; FIELDS]; CLASSES] = [const { [const { AtomicU64::new(0) }; FIELDS] }; CLASSES];
+
+/// The epoch, advanced by the controller: a thread's first event in a new one folds its counts in.
+static EPOCH: AtomicU32 = AtomicU32::new(0);
+
+/// One thread's counts, folded into `TOTALS`.
+struct Local {
+	v: [[Cell<u64>; FIELDS]; CLASSES],
+	/// The classes with counts to fold, as bits.
+	dirty: Cell<u16>,
+	/// Events since the last fold, and the epoch at it.
+	n: Cell<u32>,
+	epoch: Cell<u32>,
+}
+
+impl Local {
+	fn flush(&self) {
+		let mut dirty = self.dirty.replace(0);
+
+		while dirty != 0 {
+			let c = dirty.trailing_zeros() as usize;
+
+			dirty &= dirty - 1;
+
+			for (f, x) in self.v[c].iter().enumerate() {
+				let x = x.replace(0);
+
+				if x != 0 {
+					TOTALS[c][f].fetch_add(x, Relaxed);
+				}
+			}
+		}
+
+		self.n.set(0);
+	}
+}
+
+impl Drop for Local {
+	fn drop(&mut self) {
+		self.flush();
+	}
+}
+
+thread_local! {
+	static LOCAL: Local = const {
+		Local {
+			v: [const { [const { Cell::new(0) }; FIELDS] }; CLASSES],
+			dirty: Cell::new(0),
+			n: Cell::new(0),
+			epoch: Cell::new(0),
+		}
+	};
+
+	/// The length of the value this thread's last hit found (`set_len`), and the R its stamp got (`hit_stamp`).
+	static HIT_LEN: Cell<u32> = const { Cell::new(0) };
+	static HIT_R: Cell<u32> = const { Cell::new(0) };
+
+	/// This thread's slow hits with R = 3 per class at k = 4 since its last exploration there.
+	static EXPLORE_N: [Cell<u32>; CLASSES] = const { [const { Cell::new(0) }; CLASSES] };
+
+	/// The promotion this consumer thread is making: its value's length (`u32::MAX`: not known) and its room's ns.
+	static PROMO: Cell<(u32, u64)> = const { Cell::new((u32::MAX, 0)) };
+}
+
+/// Adds `adds` (field, amount) to this thread's counts of class `c`: one event.
+#[inline]
+fn note<const N: usize>(c: usize, adds: [(usize, u64); N]) {
+	let _ = LOCAL.try_with(|l| {
+		for (f, by) in adds {
+			let x = &l.v[c][f];
+
+			x.set(x.get() + by);
+		}
+
+		l.dirty.set(l.dirty.get() | (1 << c));
+
+		let n = l.n.get() + 1;
+		let epoch = EPOCH.load(Relaxed);
+
+		if n >= FLUSH_EVERY || epoch != l.epoch.get() {
+			l.epoch.set(epoch);
+			l.flush();
+		} else {
+			l.n.set(n);
+		}
+	});
+}
+
+/// The length of the value this thread's hit found (`PaperCache::get_hashed`): its class, for the gate, the
+/// benefit and the timed GET.
+#[inline]
+pub fn set_len(len: u32) {
+	HIT_LEN.with(|l| l.set(len));
+}
+
+/// `sampled::hit_stamp` under the ledger (which counts the flag's `PromotedHit` itself): `hit_stamp_with` against
+/// the fast tier's life (and t_L) now. Notes the R it leaves for this hit's gate; a FAST hit of an object with P
+/// set credits its class S (`credit`: not within the warm band, a `burst_hit` there).
+#[inline]
+pub fn hit_stamp(prev: u32, now: u32, slow: bool) -> u32 {
+	let life = crate::sampled::dram_life();
+	let t_l = t_l(life);
+	let new = hit_stamp_with(prev, now, slow, t_l, life);
+
+	HIT_R.with(|r| r.set(r_of(new)));
+
+	match credit(prev, slow, age(now, prev), t_l) {
+		Credit::Nothing => {},
+		Credit::Benefit => {
+			let len = HIT_LEN.with(Cell::get);
+			let c = class(len);
+
+			note(c, [(BENEFIT_NS, s_ns(c, len)), (P_HITS, 1)]);
+		},
+		Credit::Burst => note(class(HIT_LEN.with(Cell::get)), [(BURST_HITS, 1)]),
+	}
+
+	new
+}
+
+/// `sampled::admits_promotion` under the ledger: this thread's slow hit -- the class and the R it left (`set_len`,
+/// `hit_stamp`) -- through its class's gate (`gate`).
+#[inline]
+pub fn admits() -> bool {
+	let c = class(HIT_LEN.with(Cell::get));
+	let r = HIT_R.with(Cell::get);
+	let k = K[c].load(Relaxed);
+	let g = EXPLORE_N.with(|n| {
+		let mut x = n[c].get();
+		let g = gate(k, r, &mut x);
+
+		n[c].set(x);
+		g
+	});
+
+	note(c, [(SLOW_HITS, 1), (ADMITTED, u64::from(g != Gate::Refuse)), (EXPLORED, u64::from(g == Gate::Explore))]);
+
+	g != Gate::Refuse
+}
+
+/// A timed GET hit (`get_stages::finish`): its total ticks, by the tier it was served from, for its class's S.
+#[inline]
+pub fn get_sample(slow: bool, ticks: u64) {
+	if !on() {
+		return;
+	}
+
+	let c = class(HIT_LEN.with(Cell::get));
+
+	match slow {
+		true => note(c, [(SLOW_TICKS, ticks), (SLOW_N, 1)]),
+		false => note(c, [(FAST_TICKS, ticks), (FAST_N, 1)]),
+	}
+}
+
+/// The ledger's clock: ns since its first read (`Instant`, ~20 ns a read).
+#[inline]
+pub fn clock() -> u64 {
+	static BASE: OnceLock<Instant> = OnceLock::new();
+
+	BASE.get_or_init(Instant::now).elapsed().as_nanos() as u64
+}
+
+/// A promotion's consumer starts on it (`MigrationQueue`): its length not known yet, no room time.
+#[inline]
+pub fn promotion_begin() {
+	PROMO.with(|p| p.set((u32::MAX, 0)));
+}
+
+/// The promoted object's length, as its room's check read it (`sampled_room::make_room_for_promotion`).
+#[inline]
+pub fn note_promotion_len(len: u32) {
+	if on() {
+		PROMO.with(|p| p.set((len, p.get().1)));
+	}
+}
+
+/// One demotion for a promotion's room (`f`: `sampled_room::demote_one`), its time added to the promotion's cost;
+/// just `f` with the ledger off.
+#[inline]
+pub fn time_room(f: impl FnOnce() -> bool) -> bool {
+	if !on() {
+		return f();
+	}
+
+	let t = clock();
+	let done = f();
+	let ns = clock().saturating_sub(t);
+
+	PROMO.with(|p| {
+		let (len, room) = p.get();
+
+		p.set((len, room + ns));
+	});
+
+	done
+}
+
+/// Promotions whose object was gone before their room's check, so of no class: their count and ns.
+static UNCLASSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A promotion's `apply_migration_with` returned (`t0`: `clock()` before the call; `moved`: it moved the value):
+/// the call's time and its room's go to the promoted object's class.
+#[inline]
+pub fn promotion_end(t0: u64, moved: bool) {
+	let copy = clock().saturating_sub(t0);
+	let (len, room) = PROMO.with(Cell::get);
+
+	if len == u32::MAX {
+		UNCLASSED[0].fetch_add(1, Relaxed);
+		UNCLASSED[1].fetch_add(copy + room, Relaxed);
+		return;
+	}
+
+	note(
+		class(len),
+		[(PROMOS, 1), (LANDED, u64::from(moved)), (COST_NS, copy + room), (ROOM_NS, room), (PROMO_BYTES, u64::from(len))],
+	);
+}
+
+/// A class's running timed-GET sums per tier (S's), halved past `HALVE_PAST` samples.
+#[derive(Clone, Copy)]
+struct Run {
+	fast_ticks: u64,
+	fast_n: u64,
+	slow_ticks: u64,
+	slow_n: u64,
+}
+
+/// The controller's own state: the totals at the last epoch, each class's window and running sums.
+struct State {
+	last: [[u64; FIELDS]; CLASSES],
+	window: [Window; CLASSES],
+	run: [Run; CLASSES],
+}
+
+static STATE: Mutex<State> = Mutex::new(State {
+	last: [[0; FIELDS]; CLASSES],
+	window: [Window::ZERO; CLASSES],
+	run: [Run { fast_ticks: 0, fast_n: 0, slow_ticks: 0, slow_n: 0 }; CLASSES],
+});
+
+/// Each class's judged windows, and changes of its k.
+static JUDGED: [AtomicU32; CLASSES] = [const { AtomicU32::new(0) }; CLASSES];
+static K_CHANGES: [AtomicU32; CLASSES] = [const { AtomicU32::new(0) }; CLASSES];
+
+#[cfg(feature = "get_stages")]
+fn tsc_per_ns() -> Option<f64> {
+	crate::get_stages::tsc_per_ns()
+}
+
+#[cfg(not(feature = "get_stages"))]
+fn tsc_per_ns() -> Option<f64> {
+	None
+}
+
+/// The middle of class `c`'s lengths: the fallback's length for a class without a promotion.
+fn mid(c: usize) -> u64 {
+	if c == 0 { 64 } else { 3 << (c + 5) }
+}
+
+/// Class `c`'s byte range, as `lo..hi` (`lo..` for the last).
+fn class_bytes(c: usize) -> String {
+	let lo = if c == 0 { 0u64 } else { 1 << (c + 6) };
+
+	match c + 1 < CLASSES {
+		true => format!("{lo}..{}", 1u64 << (c + 7)),
+		false => format!("{lo}.."),
+	}
+}
+
+/// Class `c`'s S now and where it is from: `measured`, or the `fallback` at its promotions' mean length.
+fn class_s(c: usize) -> (u64, &'static str) {
+	match S_NS[c].load(Relaxed) {
+		UNMEASURED => {
+			let len = match TOTALS[c][PROMOS].load(Relaxed) {
+				0 => mid(c),
+				n => TOTALS[c][PROMO_BYTES].load(Relaxed) / n,
+			};
+
+			(fallback_s_ns(len.min(u64::from(u32::MAX)) as u32), "fallback")
+		},
+		s => (u64::from(s), "measured"),
+	}
+}
+
+/// The controller, every epoch (`sampled::start_ticker`'s thread): each class's S from its running timed-GET sums,
+/// then its window (`control`), printing `LEDGER k ...` when its k changes.
+pub fn epoch() {
+	let Some(cfg) = config() else { return };
+	let epoch = EPOCH.fetch_add(1, Relaxed) + 1;
+	let per_ns = tsc_per_ns();
+	let mut guard = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+	let st = &mut *guard;
+
+	for c in 0..CLASSES {
+		let now: [u64; FIELDS] = std::array::from_fn(|f| TOTALS[c][f].load(Relaxed));
+		let d: [u64; FIELDS] = std::array::from_fn(|f| now[f].wrapping_sub(st.last[c][f]));
+
+		st.last[c] = now;
+
+		let run = &mut st.run[c];
+
+		run.fast_ticks += d[FAST_TICKS];
+		run.fast_n += d[FAST_N];
+		run.slow_ticks += d[SLOW_TICKS];
+		run.slow_n += d[SLOW_N];
+
+		if run.fast_n > HALVE_PAST {
+			run.fast_ticks /= 2;
+			run.fast_n /= 2;
+		}
+
+		if run.slow_n > HALVE_PAST {
+			run.slow_ticks /= 2;
+			run.slow_n /= 2;
+		}
+
+		if let Some(s) = per_ns.and_then(|p| measured_s(run.fast_ticks, run.fast_n, run.slow_ticks, run.slow_n, p)) {
+			S_NS[c].store(s, Relaxed);
+		}
+
+		let k = K[c].load(Relaxed);
+		let d = Window { benefit_ns: d[BENEFIT_NS], cost_ns: d[COST_NS], promos: d[PROMOS], epochs: 0 };
+		let Some((next, w)) = control(k, &mut st.window[c], d, cfg.carry) else { continue };
+
+		JUDGED[c].fetch_add(1, Relaxed);
+
+		if next != k {
+			K[c].store(next, Relaxed);
+			K_CHANGES[c].fetch_add(1, Relaxed);
+
+			let (s, src) = class_s(c);
+
+			eprintln!(
+				"LEDGER k class={c} k={next} from={k} promos={} benefit_us={:.1} cost_us={:.1} v_ns={:.0} S_ns={s} S_src={src} window_epochs={} epoch={epoch} t_L_ticks={}",
+				w.promos,
+				w.benefit_ns as f64 / 1e3,
+				w.cost_ns as f64 / 1e3,
+				(w.benefit_ns as f64 - w.cost_ns as f64) / w.promos as f64,
+				w.epochs,
+				t_l(crate::sampled::dram_life())
+			);
+		}
+	}
+}
+
+/// `LEDGER_STATS ...` at shutdown, when the ledger is on: a line per class that saw any traffic, then the totals.
+/// Other live threads' counts not yet folded in (under 128 events each) are missing.
+pub fn dump() {
+	if !on() {
+		return;
+	}
+
+	let _ = LOCAL.try_with(Local::flush);
+
+	let per_ns = tsc_per_ns();
+	let mean_ns = |ticks: u64, n: u64| match (per_ns, n) {
+		(Some(p), n) if n > 0 => ticks as f64 / n as f64 / p,
+		_ => 0.0,
+	};
+	let us = |ns: u64| ns as f64 / 1e3;
+	let mut sum = [0u64; FIELDS];
+	let mut ks = Vec::with_capacity(CLASSES);
+
+	for c in 0..CLASSES {
+		let t: [u64; FIELDS] = std::array::from_fn(|f| TOTALS[c][f].load(Relaxed));
+
+		ks.push(K[c].load(Relaxed).to_string());
+
+		if t.iter().all(|&x| x == 0) {
+			continue;
+		}
+
+		for f in 0..FIELDS {
+			sum[f] += t[f];
+		}
+
+		let (s, src) = class_s(c);
+		let per_promo = |ns: u64| ns as f64 / t[PROMOS].max(1) as f64;
+
+		eprintln!(
+			"LEDGER_STATS class={c} bytes={} k={} k_changes={} judged={} promos={} landed={} explored={} slow_hits={} admitted={} p_hits={} burst_hits={} benefit_us={:.1} cost_us={:.1} room_us={:.1} net_us={:.1} benefit_per_promo_ns={:.0} cost_per_promo_ns={:.0} S_ns={s} S_src={src} fast_hit_ns={:.0} slow_hit_ns={:.0} timed_fast={} timed_slow={} promo_mib={:.1}",
+			class_bytes(c),
+			K[c].load(Relaxed),
+			K_CHANGES[c].load(Relaxed),
+			JUDGED[c].load(Relaxed),
+			t[PROMOS],
+			t[LANDED],
+			t[EXPLORED],
+			t[SLOW_HITS],
+			t[ADMITTED],
+			t[P_HITS],
+			t[BURST_HITS],
+			us(t[BENEFIT_NS]),
+			us(t[COST_NS]),
+			us(t[ROOM_NS]),
+			(t[BENEFIT_NS] as f64 - t[COST_NS] as f64) / 1e3,
+			per_promo(t[BENEFIT_NS]),
+			per_promo(t[COST_NS]),
+			mean_ns(t[FAST_TICKS], t[FAST_N]),
+			mean_ns(t[SLOW_TICKS], t[SLOW_N]),
+			t[FAST_N],
+			t[SLOW_N],
+			t[PROMO_BYTES] as f64 / 1_048_576.0
+		);
+	}
+
+	let life = crate::sampled::dram_life();
+
+	eprintln!(
+		"LEDGER_STATS total promos={} landed={} explored={} slow_hits={} admitted={} p_hits={} burst_hits={} benefit_us={:.1} cost_us={:.1} room_us={:.1} net_us={:.1} unclassed_promos={} unclassed_cost_us={:.1} epochs={} judged={} k_changes={} k={} warm={} t_L_ticks={} t_L_ratio={:.6} fast_cap_mib={:.1} dram_life_ticks={life}",
+		sum[PROMOS],
+		sum[LANDED],
+		sum[EXPLORED],
+		sum[SLOW_HITS],
+		sum[ADMITTED],
+		sum[P_HITS],
+		sum[BURST_HITS],
+		us(sum[BENEFIT_NS]),
+		us(sum[COST_NS]),
+		us(sum[ROOM_NS]),
+		(sum[BENEFIT_NS] as f64 - sum[COST_NS] as f64) / 1e3,
+		UNCLASSED[0].load(Relaxed),
+		us(UNCLASSED[1].load(Relaxed)),
+		EPOCH.load(Relaxed),
+		JUDGED.iter().map(|j| u64::from(j.load(Relaxed))).sum::<u64>(),
+		K_CHANGES.iter().map(|j| u64::from(j.load(Relaxed))).sum::<u64>(),
+		ks.join(","),
+		u8::from(warm()),
+		t_l(life),
+		f64::from_bits(RATIO.load(Relaxed)),
+		FAST_CAP.load(Relaxed) as f64 / 1_048_576.0
+	);
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn ldg_stamp_packs_the_flag_p_r_and_a_28_bit_tick() {
+		assert_eq!(FLAG, crate::sampled::flag_bit(), "the flag is sampled's LRU flag");
+		assert_eq!(FLAG | P | R | TIME, u32::MAX, "four fields, every bit");
+		assert_eq!(FLAG & P | P & R | R & TIME | FLAG & TIME, 0, "and no bit twice");
+
+		let s = FLAG | P | (2 << R_SHIFT) | 1234;
+
+		assert_eq!(r_of(s), 2);
+		assert_eq!(s & TIME, 1234);
+		assert_eq!(age(1300, s), 66, "the flag, P and R are not time");
+		assert_eq!(age(1300, 1234), 66);
+		// The tick wraps in 28 bits: a stamp at TIME - 2 is 8 ticks old at 5 past the wrap, whatever it carries.
+		assert_eq!(age(TIME + 6, TIME - 2), 8);
+		assert_eq!(age(5, (TIME - 2) | FLAG | P | R), 8);
+		assert_eq!(age(u32::MAX, TIME), 0, "u32::MAX is TIME in the low 28 bits");
+		assert_eq!(new_stamp(TIME + 10), 9, "a new stamp is the tick alone, in 28 bits");
+		assert_eq!(new_stamp(u32::MAX) & !TIME, 0);
+
+		// A promotion sets the flag and P, a demotion clears both; R and the tick stay.
+		let r2 = (2 << R_SHIFT) | 100;
+
+		assert_eq!(landed(r2, true), FLAG | P | r2);
+		assert_eq!(landed(FLAG | P | r2, false), r2);
+		assert_eq!(landed(r2, false), r2);
+		assert_eq!(age(150, landed(r2, true)), 50);
+	}
+
+	#[test]
+	fn ldg_size_classes_are_log2_less_6_clamped() {
+		for (len, c) in [
+			(0u32, 0usize),
+			(1, 0),
+			(127, 0),
+			(128, 1),
+			(255, 1),
+			(256, 2),
+			(1023, 3),
+			(1024, 4),
+			(16_384, 8),
+			((1 << 20) - 1, 13),
+			(1 << 20, 14),
+			((2 << 20) - 1, 14),
+			(2 << 20, 15),
+			(4 << 20, 15),
+			(u32::MAX, 15),
+		] {
+			assert_eq!(class(len), c, "len {len}");
+		}
+
+		assert_eq!(class_bytes(0), "0..128");
+		assert_eq!(class_bytes(1), "128..256");
+		assert_eq!(class_bytes(15), "2097152..");
+		assert_eq!(class(mid(7) as u32), 7, "a class's middle is in it");
+	}
+
+	#[test]
+	fn ldg_r_counts_short_reuses_and_a_long_gap_resets_it() {
+		// No warm band (t_L = 0): the ledger's base rule.
+		assert_eq!(next_r(0, 5, 0, 0), 1, "no fast-tier life yet: every gap is short");
+		assert_eq!(next_r(3, 1 << 27, 0, 0), 3, "R stops at 3");
+		assert_eq!(next_r(1, 49, 0, 50), 2);
+		assert_eq!(next_r(2, 50, 0, 50), 0, "a gap of the whole life is not short");
+		assert_eq!(next_r(3, 1000, 0, 50), 0);
+		assert_eq!(next_r(1, 0, 0, 50), 2, "a gap of 0 is short");
+
+		let prev = FLAG | P | (1 << R_SHIFT) | 100;
+
+		// A fast hit clears the flag and keeps P; a slow one keeps both.
+		assert_eq!(hit_stamp_with(prev, 110, false, 0, 50), P | (2 << R_SHIFT) | 110);
+		assert_eq!(hit_stamp_with(prev, 110, true, 0, 50), FLAG | P | (2 << R_SHIFT) | 110);
+		assert_eq!(hit_stamp_with(prev, 200, true, 0, 50), FLAG | P | 200, "a long gap resets R");
+		assert_eq!(hit_stamp_with(3 << R_SHIFT, 7, false, 0, 50), (3 << R_SHIFT) | 7, "R stays at 3");
+		// Across the 28-bit wrap: a gap of 4 ticks.
+		assert_eq!(hit_stamp_with((1 << R_SHIFT) | (TIME - 1), TIME + 3, true, 0, 50), (2 << R_SHIFT) | 2);
+	}
+
+	#[test]
+	fn ldg_warm_band_leaves_r_counts_the_dram_band_and_resets_past_the_life() {
+		// t_L = 10, life = 100: under 10 R stays; 10..100 counts; 100 and past resets.
+		for r in 0..=3 {
+			assert_eq!(next_r(r, 0, 10, 100), r, "a gap of 0 is in the warm band");
+			assert_eq!(next_r(r, 9, 10, 100), r, "R neither counts nor resets under t_L");
+			assert_eq!(next_r(r, 10, 10, 100), (r + 1).min(3), "t_L itself counts");
+			assert_eq!(next_r(r, 99, 10, 100), (r + 1).min(3));
+			assert_eq!(next_r(r, 100, 10, 100), 0);
+			assert_eq!(next_r(r, 5000, 10, 100), 0);
+		}
+
+		// The stamp: in the band the tick moves and R does not.
+		assert_eq!(hit_stamp_with((2 << R_SHIFT) | 100, 105, true, 10, 100), (2 << R_SHIFT) | 105);
+		assert_eq!(hit_stamp_with((2 << R_SHIFT) | 100, 150, true, 10, 100), (3 << R_SHIFT) | 150);
+		// t_L: life x ratio, 0 while the life is 0 (so every gap then counts, as without the band).
+		assert_eq!(t_l_with(1000, 0.01), 10);
+		assert_eq!(t_l_with(0, 0.5), 0);
+		assert_eq!(t_l_with(1000, 0.0), 0);
+		assert_eq!(next_r(1, 0, t_l_with(0, 0.5), 0), 2);
+		// Off (the test environment): no ratio, t_L 0 whatever the life.
+		assert!(!warm());
+		assert_eq!(t_l(5000), 0);
+		// The LLC as sysfs writes it (this host's L3: 30720K).
+		assert_eq!(parse_size("30720K\n"), Some(30720 << 10));
+		assert_eq!(parse_size("32M"), Some(32 << 20));
+		assert_eq!(parse_size("1G"), Some(1 << 30));
+		assert_eq!(parse_size("1048576"), Some(1 << 20));
+		assert_eq!(parse_size(""), None);
+		assert_eq!(parse_size("K"), None);
+		assert_eq!(parse_size("lots"), None);
+	}
+
+	#[test]
+	fn ldg_benefit_is_credited_to_fast_p_hits_past_the_warm_band() {
+		let p = P | (1 << R_SHIFT) | 100;
+
+		assert_eq!(credit(p, false, 50, 0), Credit::Benefit, "no band: every fast P hit");
+		assert_eq!(credit(p, false, 0, 0), Credit::Benefit);
+		assert_eq!(credit(p, false, 10, 10), Credit::Benefit, "a gap of t_L is past the band");
+		assert_eq!(credit(p, false, 9, 10), Credit::Burst, "under t_L: from the CPU cache, nothing earned");
+		assert_eq!(credit(p | FLAG, false, 9, 10), Credit::Burst);
+		assert_eq!(credit(p, true, 50, 10), Credit::Nothing, "a slow hit earns nothing");
+		assert_eq!(credit(p & !P, false, 50, 10), Credit::Nothing, "nor a fast object that was not promoted");
+		assert_eq!(credit(landed(100, true), false, 50, 10), Credit::Benefit, "a promotion's copy has P");
+		assert_eq!(credit(landed(landed(100, true), false), false, 50, 10), Credit::Nothing, "a demotion clears it");
+	}
+
+	#[test]
+	fn ldg_gate_admits_r_at_least_k_and_explores_at_4() {
+		let mut n = 0;
+
+		for (k, r, want) in [
+			(1u8, 0u32, Gate::Refuse),
+			(1, 1, Gate::Admit),
+			(2, 1, Gate::Refuse),
+			(2, 2, Gate::Admit),
+			(2, 3, Gate::Admit),
+			(3, 2, Gate::Refuse),
+			(3, 3, Gate::Admit),
+		] {
+			assert_eq!(gate(k, r, &mut n), want, "k {k} r {r}");
+		}
+
+		assert_eq!(n, 0, "under k = 4 nothing counts toward exploration");
+
+		// k = 4: never by R ...
+		for r in 0..3 {
+			for _ in 0..200 {
+				assert_eq!(gate(K_NEVER, r, &mut n), Gate::Refuse);
+			}
+		}
+
+		assert_eq!(n, 0, "only R = 3 counts toward exploration");
+
+		// ... but one in 64 slow hits with R = 3.
+		let mut explored = 0;
+
+		for i in 1..=640 {
+			match gate(K_NEVER, 3, &mut n) {
+				Gate::Explore => {
+					explored += 1;
+					assert_eq!(i % 64, 0, "the 64th, the 128th, ...");
+				},
+				g => assert_eq!(g, Gate::Refuse),
+			}
+		}
+
+		assert_eq!(explored, 10);
+	}
+
+	#[test]
+	fn ldg_controller_raises_k_on_a_loss_and_lowers_it_past_twice_the_cost() {
+		assert_eq!(step(2, 0, 1_000_000, MIN_PROMOS - 1), None, "under 200 promotions: not judged");
+		assert_eq!(step(2, 100, 200, 200), Some(3), "v < 0: k + 1");
+		assert_eq!(step(4, 100, 200, 500), Some(4), "at most 4");
+		assert_eq!(step(2, 401, 200, 200), Some(1), "benefit > 2 x cost: k - 1");
+		assert_eq!(step(1, 401, 200, 200), Some(1), "at least 1");
+		assert_eq!(step(4, 1000, 0, 200), Some(3), "a k = 4 class comes back on its explorations");
+		assert_eq!(step(2, 400, 200, 200), Some(2), "exactly 2 x cost: kept");
+		assert_eq!(step(2, 200, 200, 200), Some(2), "v = 0: kept");
+		assert_eq!(step(3, 300, 200, 200), Some(3), "between: kept");
+	}
+
+	#[test]
+	fn ldg_a_window_under_200_promotions_carries_or_drops() {
+		let epoch = Window { benefit_ns: 1000, cost_ns: 100, promos: 150, epochs: 0 };
+		let mut w = Window::default();
+
+		assert_eq!(control(2, &mut w, epoch, true), None);
+		assert_eq!(w, Window { benefit_ns: 1000, cost_ns: 100, promos: 150, epochs: 1 });
+		assert_eq!(control(2, &mut w, epoch, true), Some((1, Window { benefit_ns: 2000, cost_ns: 200, promos: 300, epochs: 2 })));
+		assert_eq!(w, Window::default(), "a judged window restarts");
+
+		assert_eq!(control(2, &mut w, epoch, false), None);
+		assert_eq!(w, Window::default(), "without carry a short window is dropped");
+		assert_eq!(control(2, &mut w, epoch, false), None);
+		assert_eq!(
+			control(2, &mut w, Window { promos: 200, ..epoch }, false),
+			Some((1, Window { benefit_ns: 1000, cost_ns: 100, promos: 200, epochs: 1 }))
+		);
+	}
+
+	#[test]
+	fn ldg_s_is_measured_from_1000_hits_a_tier_else_the_fallback() {
+		assert_eq!(fallback_s_ns(0), 250);
+		assert_eq!(fallback_s_ns(1000), 390);
+		assert_eq!(fallback_s_ns(16_384), 250 + 2293);
+		// 2 ticks a ns: fast 600 ns, slow 1,000 ns -> 400.
+		assert_eq!(measured_s(1000 * 1200, 1000, 1000 * 2000, 1000, 2.0), Some(400));
+		assert_eq!(measured_s(999 * 1200, 999, 1000 * 2000, 1000, 2.0), None, "the fast tier is short of 1,000");
+		assert_eq!(measured_s(1000 * 1200, 1000, 999 * 2000, 999, 2.0), None, "so is the slow one");
+		assert_eq!(measured_s(1000 * 2000, 1000, 1000 * 1200, 1000, 2.0), Some(0), "never below 0");
+		assert_eq!(measured_s(1000, 1000, 1000, 1000, 0.0), None, "no clock rate yet");
+		// A class not measured credits the fallback at the hit's length.
+		assert_eq!(s_ns(14, 1 << 20), fallback_s_ns(1 << 20));
+	}
+
+	#[test]
+	fn ldg_counts_reach_the_totals_every_128_events_or_at_a_new_epoch() {
+		// Classes 12 and 13: no other test counts there.
+		let before = TOTALS[13][BENEFIT_NS].load(Relaxed);
+
+		note(13, [(BENEFIT_NS, 7), (P_HITS, 1)]);
+		LOCAL.with(Local::flush);
+		assert_eq!(TOTALS[13][BENEFIT_NS].load(Relaxed), before + 7);
+
+		let before = TOTALS[12][P_HITS].load(Relaxed);
+
+		note(12, [(P_HITS, 1)]);
+		assert_eq!(TOTALS[12][P_HITS].load(Relaxed), before, "held by the thread");
+		EPOCH.fetch_add(1, Relaxed);
+		note(12, [(P_HITS, 1)]);
+		assert_eq!(TOTALS[12][P_HITS].load(Relaxed), before + 2, "folded at its first event of a new epoch");
+
+		let before = TOTALS[12][SLOW_N].load(Relaxed);
+
+		for _ in 0..FLUSH_EVERY {
+			note(12, [(SLOW_N, 1)]);
+		}
+
+		assert_eq!(TOTALS[12][SLOW_N].load(Relaxed), before + u64::from(FLUSH_EVERY), "folded at the 128th");
+	}
+
+	#[test]
+	fn ldg_is_off_without_its_env_and_leaves_sampled_stamps_alone() {
+		// The test environment sets no PAPER_LEDGER (nor PAPER_SAMPLED).
+		assert!(!on());
+		assert!(!warm());
+		assert!(config().is_none());
+		assert_eq!(epoch_period(), None);
+		assert!(time_room(|| true));
+		assert!(!time_room(|| false));
+		note_fast_capacity(1 << 30);
+		assert_eq!(RATIO.load(Relaxed), 0, "no warm band: no ratio");
+		// Off: sampled's LRU stamps are as before -- a 31-bit tick under the flag, no P.
+		assert_eq!(crate::sampled::age(10, 3), 7);
+		assert_eq!(crate::sampled::age(10, 3 | P), 7 + (1 << 30), "bit 30 is time with the ledger off");
+		assert_eq!(crate::sampled::new_stamp() & FLAG, 0);
+		assert_eq!(crate::sampled::landed_stamp(5 | (1 << R_SHIFT), true), FLAG | 5 | (1 << R_SHIFT), "no P off");
+	}
+}

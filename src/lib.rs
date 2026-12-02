@@ -221,6 +221,9 @@ pub mod sampled;
 // SCRATCH (bp-promoload, bw): a bandwidth budget for migration copies (PAPER_MIG_BW_MBPS).
 pub mod mig_bw;
 
+// SCRATCH (bp-promoload, ldg): the promotion ledger (off unless PAPER_LEDGER=1, with sampled static promotions).
+pub mod ledger;
+
 // SCRATCH (bp-promoload, mr): sampled tiering's room off the set path.
 #[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
 pub(crate) mod sampled_room;
@@ -738,6 +741,12 @@ where
 				let prev = value.stamp();
 
 				crate::sampled::set_prev(prev);
+
+				// ldg: the hit value's length, for the promotion ledger's size class (`crate::ledger`).
+				if crate::ledger::on() {
+					crate::ledger::set_len(value.len());
+				}
+
 				value.touch(crate::sampled::hit_stamp(prev, crate::sampled::now(), served == Some(Tier::Slow)));
 			}
 		}
@@ -821,6 +830,12 @@ where
 				let prev = value.stamp();
 
 				crate::sampled::set_prev(prev);
+
+				// ldg: the hit value's length, for the promotion ledger's size class (`crate::ledger`).
+				if crate::ledger::on() {
+					crate::ledger::set_len(value.len());
+				}
+
 				value.touch(crate::sampled::hit_stamp(prev, crate::sampled::now(), served == Some(Tier::Slow)));
 			}
 		}
@@ -2194,6 +2209,11 @@ where
 
 		// SCRATCH (bp-promoload, sl): sampled LRU's clock (`crate::sampled`; nothing unless PAPER_SAMPLED=1).
 		crate::sampled::start_ticker();
+
+		// ldg: the promotion ledger's settings, read once (`LEDGER on` / `LEDGER WARNING`; its controller runs on the
+		// ticker's thread).
+		let _ = crate::ledger::on();
+
 		let overhead_manager = Arc::new(OverheadManager::new(&status));
 
 		// A TIERED cache: counted in `phys::live_tiered_caches` until its
@@ -2239,6 +2259,13 @@ where
 		// `broadcast` calls after this returns, where nothing else would.
 		#[cfg(all(feature = "gate_ts", feature = "hybrid_cache_common"))]
 		status.start_gate_ts();
+
+		// ldg: the fast tier's capacity, for the promotion ledger's warm band (`crate::ledger::note_fast_capacity`:
+		// prints `LEDGER warm on` once; nothing unless PAPER_LEDGER_WARM=1 took).
+		crate::ledger::note_fast_capacity(match status.effective_fast_capacity() as u64 {
+			0 => status.whole_fast_tier_capacity() as u64,
+			eff => eff,
+		});
 
 		let cache: Self = Self::assemble(objects, status, overhead_manager, workers, hasher);
 

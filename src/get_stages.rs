@@ -178,6 +178,11 @@ pub fn finish(served: Option<Tier>) {
 		}
 
 		add(outcome, STEPS, last - start);
+
+		// ldg: a timed hit's total, for the promotion ledger's measured S (`crate::ledger::get_sample`).
+		if outcome < 2 {
+			crate::ledger::get_sample(outcome == 1, last - start);
+		}
 	});
 
 	TOTALS.samples[outcome].fetch_add(1, Relaxed);
@@ -225,6 +230,15 @@ fn percentile(outcome: usize, step: usize, samples: u64, q: f64) -> u64 {
 	}
 
 	bucket_low(BUCKETS - 1)
+}
+
+/// ldg: the TSC's ticks per ns, as `report` reckons them (`crate::ledger`'s measured S); `None` before the first
+/// timed GET.
+pub(crate) fn tsc_per_ns() -> Option<f64> {
+	let &(t0, i0) = CLOCK.get()?;
+	let ns = i0.elapsed().as_nanos();
+
+	(ns > 0).then(|| (tsc() - t0) as f64 / ns as f64)
 }
 
 /// `GETSTAGES` lines: the sampling rate and tick rate, then one line per

@@ -1095,13 +1095,27 @@ pub mod migration_queue {
 							let _pending = PendingOnDrop(status.migstats(), tier);
 							let mut finish = Finish { in_flight: &in_flight, key, landed: false };
 
+							// ldg: the promotion ledger (`crate::ledger`) charges this promotion's room and its copy to its class.
+							let ledgered = tier == Tier::Fast && crate::ledger::on();
+
+							if ledgered {
+								crate::ledger::promotion_begin();
+							}
+
 							// mr: sampled tiering's promoter makes the fast tier's room first (`crate::sampled_room`).
 							#[cfg(feature = "tiered_object_map")]
 							if tier == Tier::Fast && crate::sampled::on() {
 								crate::sampled_room::make_room_for_promotion(&objects, &status, key);
 							}
 
-							if apply_migration_with(&objects, key, tier, status.migstats(), Some(status.gate())) {
+							let ledger_t0 = if ledgered { crate::ledger::clock() } else { 0 };
+							let applied = apply_migration_with(&objects, key, tier, status.migstats(), Some(status.gate()));
+
+							if ledgered {
+								crate::ledger::promotion_end(ledger_t0, applied);
+							}
+
+							if applied {
 								finish.landed = true;
 
 								// S5 B2: a landed demotion freed fast bytes (the old
@@ -3761,6 +3775,8 @@ where
 						if crate::sampled::on() {
 							crate::sampled::dump();
 crate::mig_bw::dump();
+							// ldg: the promotion ledger (`crate::ledger`; nothing unless PAPER_LEDGER=1 took).
+							crate::ledger::dump();
 						}
 
 						#[cfg(feature = "hybrid_cache_common")]

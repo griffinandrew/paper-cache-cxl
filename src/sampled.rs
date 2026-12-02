@@ -45,6 +45,9 @@
 //! candidates its samples have seen. A victim's sample offers every row it read to the pool, which keeps the
 //! `pool` oldest; the pool's oldest then goes -- once a fresh read of its stamp agrees: a candidate gone or now in
 //! the other tier is dropped, one touched since goes back in with its new stamp, and the next oldest is tried.
+//!
+//! ldg: `PAPER_LEDGER=1` (`crate::ledger`): under static promotions and LRU, the stamp carries P and R under a
+//! 28-bit tick, and a per-size-class gate learned from a ledger of promotions' benefit and cost replaces the rule.
 
 use std::{
 	cell::{Cell, RefCell},
@@ -255,6 +258,11 @@ pub fn now() -> u32 {
 /// The age of `stamp` now, wrapping in 31 bits (a 1 ms tick wraps after 24 days; bit 31 is the flag below).
 #[inline]
 pub fn age(now: u32, stamp: u32) -> u32 {
+	// ldg: under the promotion ledger the tick is the low 28 bits, under P and R (`crate::ledger`).
+	if crate::ledger::on() {
+		return crate::ledger::age(now, stamp);
+	}
+
 	now.wrapping_sub(stamp) & LRU_TIME
 }
 
@@ -294,6 +302,17 @@ pub fn promote() -> Promote {
 #[inline]
 pub fn hit_stamp(prev: u32, now: u32, slow: bool) -> u32 {
 	let flag = flag_bit();
+
+	// ldg: under the promotion ledger, its stamp (`crate::ledger::hit_stamp`): the flag as below (a fast hit clears
+	// it, counted), P kept, R updated, the tick in 28 bits; `PAPER_SAMPLED_PROMOTE` sets no flag.
+	if crate::ledger::on() {
+		if !slow && prev & flag != 0 {
+			count(Stat::PromotedHit, 1);
+		}
+
+		return crate::ledger::hit_stamp(prev, now, slow);
+	}
+
 	let base = if lfu() {
 		lfu_hit(prev, now) & !LFU_FLAG
 	} else if s3() {
@@ -325,6 +344,16 @@ pub fn moved_stamp(stamp: u32) -> u32 {
 #[inline]
 pub fn landed_stamp(stamp: u32, fast: bool) -> u32 {
 	let flag = flag_bit();
+
+	// ldg: under the promotion ledger a promotion also sets P and a demotion clears it (`crate::ledger::landed`); R
+	// and the tick are kept.
+	if crate::ledger::on() {
+		if !fast && stamp & flag != 0 {
+			count(Stat::PromotedDemotedUnhit, 1);
+		}
+
+		return crate::ledger::landed(stamp, fast);
+	}
 
 	// q3: a copy joins its queue afresh: the hot pool (a promotion) or main (a demotion), counter 0, time now.
 	if s3() {
@@ -408,6 +437,11 @@ pub fn dram_life() -> u32 {
 /// pg: whether this thread's slow-tier hit (its stamp before the hit: `prev`) promotes, by `promote()`.
 #[inline]
 pub fn admits_promotion(now: u32) -> bool {
+	// ldg: the promotion ledger's per-class gate replaces the rule (`crate::ledger::admits`).
+	if crate::ledger::on() {
+		return crate::ledger::admits();
+	}
+
 	// q3: a main item whose counter this hit leaves at the hot mark or more.
 	if s3() {
 		let after = s3_bump(prev());
@@ -468,6 +502,9 @@ pub fn new_stamp() -> u32 {
 		lfu_pack(LFU_INIT, lfu_period(now))
 	} else if s3() {
 		now & S3_TIME
+	} else if crate::ledger::on() {
+		// ldg: the tick in 28 bits; no flag, P or R (`crate::ledger`).
+		crate::ledger::new_stamp(now)
 	} else {
 		now & LRU_TIME
 	}
@@ -574,15 +611,26 @@ pub fn start_ticker() {
 	let Some(cfg) = config().copied() else { return };
 
 	STARTED.get_or_init(|| {
+		// ldg: the promotion ledger's controller runs on this thread, every epoch (`crate::ledger::epoch`; off: never).
+		let ledger_epoch = crate::ledger::epoch_period();
+
 		std::thread::Builder::new()
 			.name("sampled-tick".into())
 			.spawn(move || {
 				let t0 = Instant::now();
 				let tick = cfg.tick.as_nanos().max(1);
+				let mut ledger_next = ledger_epoch;
 
 				loop {
 					std::thread::sleep(cfg.tick);
 					TICK.store(((t0.elapsed().as_nanos() / tick) as u32).wrapping_add(1).max(1), Relaxed);
+
+					if let (Some(period), Some(next)) = (ledger_epoch, ledger_next) {
+						if t0.elapsed() >= next {
+							crate::ledger::epoch();
+							ledger_next = Some(t0.elapsed() + period);
+						}
+					}
 				}
 			})
 			.expect("spawn the sampled-tick thread");
