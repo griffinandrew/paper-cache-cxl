@@ -749,6 +749,20 @@ pub mod migration_queue {
 		apply_migration_with(objects, key, tier, stats, None)
 	}
 
+	/// lk: `PAPER_MIG_DROP_AFTER_UNLOCK=1`: a migration drops the map's reference to the replaced value after the
+	/// shard write lock is released (a count decrement: under `fused_thin` an atomic on the old item's line, a CXL
+	/// atomic on a promotion). Read once; prints `MIGDROP after_unlock|under_lock`.
+	fn drop_after_unlock() -> bool {
+		static D: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+		*D.get_or_init(|| {
+			let on = std::env::var("PAPER_MIG_DROP_AFTER_UNLOCK").is_ok_and(|v| v.trim() == "1");
+
+			eprintln!("MIGDROP {}", if on { "after_unlock" } else { "under_lock" });
+			on
+		})
+	}
+
 	/// [`apply_migration`] with the cache's gate, which the consumers and the
 	/// inline path pass: the PROMOTION GATE (`PromotionGate`). A promotion
 	/// whose copy would take `P + v` past the promotion level is declined
@@ -847,6 +861,8 @@ pub mod migration_queue {
 		// (`tiered_object_map`) also moves the row to the new tier's table under
 		// the same lock.
 		let mut new_value = Some(new_value);
+		// lk: the replaced value's handle, when it is dropped after the guard (`drop_after_unlock`).
+		let mut superseded_out = None;
 
 		let swapped = crate::removal::SwapValue::swap_value(&**objects, &key, &old_value, |object| {
 			let new_value = new_value.take().expect("the swap runs once");
@@ -888,7 +904,12 @@ pub mod migration_queue {
 				// header's allocation, and the bytes' (the item's, under
 				// `thin_header`). No deferral, and nothing for a later epoch
 				// advance to run.
-				drop(superseded);
+				// lk: with `PAPER_MIG_DROP_AFTER_UNLOCK=1` the decrement waits until the guard is gone (below).
+				if drop_after_unlock() {
+					superseded_out = Some(superseded);
+				} else {
+					drop(superseded);
+				}
 
 				#[cfg(feature = "mig_stages")]
 				crate::mig_stages::mark(crate::mig_stages::FREE);
@@ -898,6 +919,9 @@ pub mod migration_queue {
 
 		#[cfg(feature = "mig_stages")]
 		crate::mig_stages::mark(crate::mig_stages::UNLOCK);
+
+		// lk: the map's reference to the replaced value, dropped with no shard guard held.
+		drop(superseded_out);
 
 		if let crate::removal::Swap::Swapped(()) = swapped {
 			stat!(stats.mig_applied.fetch_add(1, Ordering::Relaxed););
