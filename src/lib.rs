@@ -229,6 +229,9 @@ pub mod lru_ai;
 // index on CXL and a DRAM copy table).
 #[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
 pub mod ict;
+// SCRATCH (bp-promoload, rtp phase 2): stack-driven row movers (off unless SPLIT_ROW_POLICY=stack).
+#[allow(dead_code)]
+pub(crate) mod row_mover;
 
 // SCRATCH (bp-promoload, mr): sampled tiering's room off the set path.
 #[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]

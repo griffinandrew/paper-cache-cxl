@@ -1698,7 +1698,8 @@ mod lfu_order_fidelity {
 	use crate::{
 		object::Object,
 		worker::policy::policy_stack::{
-			lfu_compact_hybrid_stack::LfuCompactHybridStack,
+			boundary_chain::BoundaryChain,
+			lfu_compact_hybrid_stack::{LfuChain, LfuCompactHybridStack},
 			lfu_compact_stack::LfuCompactStack,
 		},
 	};
@@ -1884,7 +1885,7 @@ mod lfu_order_fidelity {
 	/// from DRAM and a tighter one leaves nothing to demote.
 	const EVICTION_BUDGET: u64 = 80_000;
 
-	fn build_global() -> (Arc<Store>, Handle, LfuCompactHybridStack) {
+	fn build_global() -> (Arc<Store>, Handle, LfuCompactHybridStack<BoundaryChain>) {
 		let (store, merged) = fidelity::build(PaperPolicy::LfuGlobalCompactHybrid);
 
 		(store, merged, LfuCompactHybridStack::new_global(FAST_CAPACITY))
@@ -1893,7 +1894,7 @@ mod lfu_order_fidelity {
 	/// Both structures, and the flat arbiter, have to agree after every step.
 	fn assert_the_tiers_agree(
 		store: &Arc<Store>,
-		split: &LfuCompactHybridStack,
+		split: &LfuCompactHybridStack<impl LfuChain>,
 		keys: &[HashedKey],
 		when: &str,
 	) {

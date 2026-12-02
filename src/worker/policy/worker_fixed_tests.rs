@@ -192,3 +192,356 @@ fn in_the_mode_the_eviction_pass_takes_the_lru_order_over_both_tiers() {
 	assert_eq!(worker.policy_stack.len(), 5);
 	assert_eq!(objects.len(), 5);
 }
+
+// ---------------------------------------------------------------------
+// rtp phase 2: stack-driven rows (`crate::row_mover`) -- the stack's fast part is the rows kept in DRAM.
+// ---------------------------------------------------------------------
+
+/// A hand-driven worker in the mode over a map running the `stack` row policy with a budget of `rows` rows, its
+/// movers spawned and its stack's fast budget set as the constructor sets them.
+#[cfg(feature = "tiered_object_map")]
+fn make_row_worker(policy: PaperPolicy, rows: u64) -> (Worker, Objects) {
+	use crate::tiered_object_map::{RowPolicyKind, SplitConfig, TieredObjectMap};
+
+	let objects: Objects = Arc::new(TieredObjectMap::with_row_policy(4, SplitConfig::ORIGINAL, RowPolicyKind::Stack, rows));
+	let (mut worker, _status, _overhead_manager) = tiered_worker(objects.clone(), 1 << 30, policy, true, false);
+
+	worker.fixed = true;
+	worker.row_mover = Worker::row_mover_for(&objects, policy);
+	assert!(worker.row_mover.is_some(), "{policy}: no row movers");
+
+	let budget = worker.fixed_fast_budget();
+	worker.policy_stack.resize_fast_tier(budget);
+	worker.policy_stack.set_dram_metadata(Some(0));
+	worker.apply_tier_migrations();
+
+	(worker, objects)
+}
+
+/// With the movers drained: every live key's row is in the table the stack places it in, the DRAM table holds
+/// exactly the stack's fast part, and that is within the budget. The fast part's size.
+#[cfg(feature = "tiered_object_map")]
+fn assert_rows_follow_the_stack(worker: &Worker, objects: &Objects, keys: impl Iterator<Item = HashedKey>, rows: u64) -> usize {
+	worker.row_mover.as_ref().expect("movers").flush();
+
+	let mut fast = 0;
+	let mut wrong = Vec::new();
+
+	for key in keys {
+		let wanted = worker.policy_stack.placement_of(key);
+		let row = objects.table_of(&key);
+
+		if row != wanted {
+			wrong.push((key, wanted, row));
+		}
+
+		fast += usize::from(wanted == Some(Fast));
+	}
+
+	assert!(wrong.is_empty(), "{}: rows not where the stack places them, (key, stack, row): {wrong:?}", worker.status.policy());
+
+	assert!(fast as u64 <= rows, "{fast} keys in the stack's fast part, over the budget's {rows} rows");
+	assert_eq!(objects.split_stats().fast_rows, fast as u64, "DRAM rows besides the stack's fast part");
+
+	fast
+}
+
+#[cfg(feature = "tiered_object_map")]
+#[test]
+fn rtp_stack_driven_rows_follow_the_stacks_fast_part_and_no_object_moves() {
+	let _serialised = migration_test_lock::lock();
+
+	for policy in [PaperPolicy::LruCompactHybrid, PaperPolicy::LfuGlobalCompactHybrid] {
+		let (mut worker, objects) = make_row_worker(policy, 10);
+
+		churn(&mut worker, &objects);
+
+		let fast = assert_rows_follow_the_stack(&worker, &objects, 1..=40, 10);
+
+		if policy == PaperPolicy::LruCompactHybrid {
+			assert_eq!(fast, 10, "LRU's fast part fills the budget");
+		}
+
+		for key in 1..=40 {
+			assert_eq!(bytes_tier(&objects, key), built(key), "{policy}: key {key}'s bytes moved");
+		}
+
+		assert_eq!(worker.policy_stack.len(), 40);
+
+		let line = worker.row_mover.take().expect("movers").finish();
+
+		assert!(line.starts_with("ROWMOVES rows=10 "), "{line}");
+		assert!(!line.contains(" moved_to_cxl=0 "), "{policy}: nothing demoted: {line}");
+		assert!(line.contains(" full_waits=0 "), "{line}");
+	}
+}
+
+#[cfg(feature = "tiered_object_map")]
+#[test]
+fn rtp_stack_driven_rows_stay_consistent_through_hits_and_evictions() {
+	let _serialised = migration_test_lock::lock();
+	let (mut worker, objects) = make_row_worker(POLICY, 6);
+
+	for key in 1..=30 {
+		set(&mut worker, &objects, key);
+	}
+
+	for key in [3, 9, 27, 14, 1, 30, 2] {
+		hit(&mut worker, &objects, key);
+	}
+
+	assert_rows_follow_the_stack(&worker, &objects, 1..=30, 6);
+
+	// LRU order now: 4 5 6 7 8 10 11 ... -- the victims, whichever table their rows are in.
+	let taken = evict(&mut worker, 10);
+
+	assert_eq!(taken, vec![4, 5, 6, 7, 8, 10, 11, 12, 13, 15], "the LRU order");
+	assert_eq!(objects.len(), 20);
+	assert_eq!(assert_rows_follow_the_stack(&worker, &objects, 1..=30, 6), 6, "the fast part refilled to its budget");
+
+	for key in 1..=30 {
+		assert_eq!(bytes_tier_if_any(&objects, key).is_some(), !taken.contains(&key), "key {key}");
+	}
+}
+
+/// Readers, writers and the stack's moves at once, over a map running the `stack` row policy and real movers: every
+/// read finds its own key's object, and with the movers drained every row is in one table, where the last request
+/// for it put it (or in DRAM, where its last set filed it, if no request came after).
+#[cfg(feature = "tiered_object_map")]
+#[test]
+fn rtp_stack_driven_rows_under_concurrent_reads_sets_and_moves() {
+	use std::sync::atomic::{AtomicBool, Ordering};
+
+	use crate::row_mover::{RowMover, RowMove};
+	use crate::tiered_object_map::{RowPolicyKind, SplitConfig, TieredObjectMap};
+
+	let objects: Objects = Arc::new(TieredObjectMap::with_row_policy(4, SplitConfig::ORIGINAL, RowPolicyKind::Stack, 64));
+	let keys: Vec<HashedKey> = (1..=256u64).map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1).collect();
+
+	for &key in &keys {
+		objects.insert(key, crate::object::Object::new_in(key, &key.to_le_bytes(), built(key), None));
+	}
+
+	let (apply, probe) = (objects.clone(), objects.clone());
+	let mover = RowMover::spawn(
+		64,
+		3,
+		Arc::new(move |key: HashedKey, tier: Tier| apply.move_row(key, tier)),
+		Arc::new(move |key: HashedKey| probe.table_of(&key)),
+	);
+
+	let stop = Arc::new(AtomicBool::new(false));
+	let readers: Vec<_> = (0..3u64)
+		.map(|r| {
+			let (objects, keys, stop) = (objects.clone(), keys.clone(), stop.clone());
+
+			std::thread::spawn(move || {
+				let mut x = 0x2545_F491_4F6C_DD1Du64 ^ r;
+
+				while !stop.load(Ordering::Relaxed) {
+					x ^= x << 13;
+					x ^= x >> 7;
+					x ^= x << 17;
+
+					let key = keys[(x % keys.len() as u64) as usize];
+
+					if let Some(object) = objects.get_ref(&key) {
+						let bytes = object.bytes();
+						let bytes: &[u8] = &bytes[..];
+						assert_eq!(&bytes[..8], &key.to_le_bytes(), "a read found another key's object");
+					}
+				}
+			})
+		})
+		.collect();
+
+	// The "stack": requests for random keys, a set (a new row, in DRAM) now and then. One thread, as the worker.
+	let mut last = std::collections::HashMap::new();
+	let mut x = 0xD6E8_FEB8_6659_FD93u64;
+
+	for _ in 0..50_000 {
+		x ^= x << 13;
+		x ^= x >> 7;
+		x ^= x << 17;
+
+		let key = keys[(x % keys.len() as u64) as usize];
+
+		match (x >> 20) % 8 {
+			0 => {
+				// Every earlier request applied first: the new row's place is then DRAM until the next one.
+				mover.flush();
+				drop(objects.take_evict(&key));
+				objects.insert(key, crate::object::Object::new_in(key, &key.to_le_bytes(), built(key), None));
+				last.insert(key, Fast);
+			},
+			n => {
+				let tier = if n % 2 == 0 { Fast } else { Slow };
+				mover.submit(key, tier);
+				last.insert(key, tier);
+			},
+		}
+	}
+
+	mover.flush();
+	stop.store(true, Ordering::Relaxed);
+
+	for reader in readers {
+		reader.join().expect("a reader panicked");
+	}
+
+	for &key in &keys {
+		assert_eq!(objects.table_of(&key), Some(*last.get(&key).unwrap_or(&Fast)), "key {key:#x}");
+		assert_eq!(objects.move_row(key, objects.table_of(&key).unwrap()), RowMove::InPlace);
+	}
+
+	let audit = objects.audit();
+	assert_eq!(audit.fast_rows + audit.slow_rows, keys.len() as u64, "{audit:?}");
+
+	let line = mover.finish();
+	assert!(line.contains(" applied="), "{line}");
+}
+
+/// The tier of `key`'s bytes, if the map holds it.
+#[cfg(feature = "tiered_object_map")]
+fn bytes_tier_if_any(objects: &Objects, key: HashedKey) -> Option<Tier> {
+	objects.get_ref(&key).map(|object| object.value().tier())
+}
+
+// ---------------------------------------------------------------------
+// rsa: the stack-driven rows on the set-associative DRAM table (`tiered_object_map::row_sa`).
+// ---------------------------------------------------------------------
+
+/// Keys spread over the shards and lines.
+#[cfg(feature = "tiered_object_map")]
+fn spread(i: u64) -> HashedKey {
+	i.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1
+}
+
+/// A hand-driven worker in the mode over a map running the stack-driven rows on an SA table of `lines` lines a
+/// shard (4 shards), its movers spawned and its stack's budget set as the constructor sets them.
+#[cfg(feature = "tiered_object_map")]
+fn make_sa_worker(policy: PaperPolicy, lines: usize) -> (Worker, Objects) {
+	use crate::tiered_object_map::{RowPolicyKind, SplitConfig, TieredObjectMap};
+
+	let objects: Objects = Arc::new(TieredObjectMap::with_row_table_sa(4, SplitConfig::ORIGINAL, RowPolicyKind::Stack, lines));
+	let (mut worker, _status, _overhead_manager) = tiered_worker(objects.clone(), 1 << 30, policy, true, false);
+
+	worker.fixed = true;
+	worker.row_mover = Worker::row_mover_for(&objects, policy);
+	assert!(worker.row_mover.is_some(), "{policy}: no row movers");
+	assert!(worker.row_mover.as_ref().unwrap().note.starts_with("sa_lines_per_shard="), "{}", worker.row_mover.as_ref().unwrap().note);
+
+	let budget = worker.fixed_fast_budget();
+	worker.policy_stack.resize_fast_tier(budget);
+	worker.policy_stack.set_dram_metadata(Some(0));
+	worker.apply_tier_migrations();
+
+	(worker, objects)
+}
+
+/// With the movers drained: every key's row is where the stack places it -- a DRAM row it demoted lazily counting as
+/// CXL -- except keys it wants in DRAM whose line had no way for them (on CXL, each one a counted conflict); the
+/// table never holds more rows than its ways. The conflicted keys.
+#[cfg(feature = "tiered_object_map")]
+fn assert_sa_rows_follow_the_stack(worker: &Worker, objects: &Objects, keys: &[HashedKey]) -> usize {
+	worker.row_mover.as_ref().expect("movers").flush();
+
+	let stats = objects.split_stats();
+	let mut conflicted = 0;
+
+	for &key in keys {
+		let wanted = worker.policy_stack.placement_of(key);
+		let logical = objects.row_logical(&key);
+
+		if wanted == logical {
+			continue;
+		}
+
+		assert_eq!((wanted, logical, objects.table_of(&key)), (Some(Fast), Some(Slow), Some(Slow)), "{}: key {key:#x} is not where the stack places it, and not a conflict", worker.status.policy());
+		conflicted += 1;
+	}
+
+	assert!(conflicted as u64 <= stats.conflicts, "{conflicted} keys off their stack placement, {} conflicts counted", stats.conflicts);
+	assert!(stats.ways_used <= stats.sa_ways && stats.ways_wanted <= stats.ways_used, "{stats:?}");
+
+	conflicted
+}
+
+#[cfg(feature = "tiered_object_map")]
+#[test]
+fn rsa_stack_rows_follow_the_stack_except_counted_conflicts_and_no_object_moves() {
+	let _serialised = migration_test_lock::lock();
+	let keys: Vec<HashedKey> = (1..=400).map(spread).collect();
+
+	for policy in [PaperPolicy::LruCompactHybrid, PaperPolicy::LfuGlobalCompactHybrid] {
+		// 4 shards x 8 lines x 4 ways = 128 ways; the stack's budget 108 rows of them.
+		let (mut worker, objects) = make_sa_worker(policy, 8);
+		let dram = objects.table_bytes().0;
+
+		for &key in &keys {
+			set(&mut worker, &objects, key);
+		}
+
+		for (n, &key) in keys.iter().enumerate() {
+			if n % 3 == 0 || n % 7 == 0 {
+				hit(&mut worker, &objects, key);
+			}
+		}
+
+		for &key in keys.iter().take(60) {
+			hit(&mut worker, &objects, key);
+			hit(&mut worker, &objects, key);
+		}
+
+		worker.publish_gate();
+		worker.refresh_tier_gauges();
+
+		let conflicted = assert_sa_rows_follow_the_stack(&worker, &objects, &keys);
+		let stats = objects.split_stats();
+
+		assert_eq!(objects.table_bytes().0, dram, "{policy}: the DRAM bytes moved");
+		assert_eq!(stats.sa_ways, 128);
+		assert!(stats.ways_wanted <= 108 + conflicted as u64, "{policy}: {stats:?}");
+
+		for &key in &keys {
+			assert_eq!(bytes_tier(&objects, key), built(key), "{policy}: key {key:#x}'s bytes moved");
+		}
+
+		let line = worker.row_mover.take().expect("movers").finish();
+
+		assert!(line.contains(" lazy_demotions=") && line.contains(" conflicts="), "{line}");
+		assert!(!line.contains(" lazy_demotions=0 "), "{policy}: no demotion: {line}");
+		assert!(line.contains(" full_waits=0 "), "{line}");
+	}
+}
+
+#[cfg(feature = "tiered_object_map")]
+#[test]
+fn rsa_stack_rows_stay_consistent_through_hits_and_evictions() {
+	let _serialised = migration_test_lock::lock();
+	let keys: Vec<HashedKey> = (1..=30).map(spread).collect();
+	let (mut worker, objects) = make_sa_worker(POLICY, 2);
+
+	for &key in &keys {
+		set(&mut worker, &objects, key);
+	}
+
+	for i in [3, 9, 27, 14, 1, 30, 2] {
+		hit(&mut worker, &objects, spread(i));
+	}
+
+	assert_sa_rows_follow_the_stack(&worker, &objects, &keys);
+
+	// LRU order now: 4 5 6 7 8 10 11 ... -- the victims, whichever table their rows are in.
+	let taken = evict(&mut worker, 10);
+	let want: Vec<HashedKey> = [4, 5, 6, 7, 8, 10, 11, 12, 13, 15].into_iter().map(spread).collect();
+
+	assert_eq!(taken, want, "the LRU order");
+	assert_eq!(objects.len(), 20);
+
+	assert_sa_rows_follow_the_stack(&worker, &objects, &keys);
+
+	for &key in &keys {
+		assert_eq!(objects.get_ref(&key).is_some(), !taken.contains(&key), "key {key:#x}");
+	}
+}
