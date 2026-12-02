@@ -758,6 +758,11 @@ impl<P: TierPolicy> TieredStack<P> {
 	}
 
 	/// Bytes `lane` holds, in both tiers.
+	/// Bytes `lane` holds in the fast tier. (wa, for W-TinyLFU's shrink.)
+	pub fn lane_fast_bytes(&self, lane: Lane) -> CacheSize {
+		self.lanes.books[lane].bytes[idx(Tier::Fast)]
+	}
+
 	pub fn lane_bytes(&self, lane: Lane) -> CacheSize {
 		self.lanes.books[lane].bytes.iter().sum()
 	}

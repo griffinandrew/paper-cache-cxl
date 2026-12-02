@@ -2010,6 +2010,9 @@ fn params_ok(policy: PaperPolicy) -> bool {
 			(0.0..=1.0).contains(&k_in) && (0.0..=1.0).contains(&k_out)
 		},
 
+		// SCRATCH (bp-promoload, wl): the window's share.
+		PaperPolicy::WTinyLfuCompactHybrid(w) | PaperPolicy::WTinyLfuAdaptiveCompactHybrid(w) => (0.0..=1.0).contains(&w),
+
 		// The 2Q family keeps an INCLUSIVE upper bound. No 2Q stack
 		// derives a budget from `1 - k_in`: `fifo_capacity` is
 		// `k_in * max_size` and the main queue is bounded by the

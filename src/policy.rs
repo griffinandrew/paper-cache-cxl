@@ -72,6 +72,13 @@ pub enum PaperPolicy {
 	/// never reads it. See
 	/// `worker::policy::policy_stack::two_q_full_fast_admission_hybrid_stack`.
 	TwoQFullFastAdmissionCompactHybrid(f64, f64),
+
+	/// SCRATCH (bp-promoload, wl): W-TinyLFU (Caffeine's policy), tier-segmented; the parameter is the window's
+	/// share of the cache. `w-tinylfu-compact-hybrid-<w>`; see `w_tinylfu_hybrid_stack`.
+	WTinyLfuCompactHybrid(f64),
+
+	/// The same, with Caffeine's hill climber moving the window from `<w>`. `w-tinylfu-adaptive-compact-hybrid-<w>`.
+	WTinyLfuAdaptiveCompactHybrid(f64),
 	FifoCompactHybrid,
 
 	/// [`PaperPolicy::ClockCompact`]'s policy, tier-segmented: the same
@@ -119,7 +126,7 @@ impl PaperPolicy {
 	/// Whether this policy is one of the tiered (hybrid) designs.
 	#[must_use]
 	pub fn is_hybrid(&self) -> bool {
-		matches!(self, PaperPolicy::FifoCompactHybrid { .. } | PaperPolicy::ClockCompactHybrid { .. } | PaperPolicy::LfuCompactHybrid { .. } | PaperPolicy::LfuGlobalCompactHybrid | PaperPolicy::LruCompactHybrid { .. } | PaperPolicy::LruLfuCompactHybrid { .. } | PaperPolicy::LruSizedCompactHybrid { .. } | PaperPolicy::S3FifoGhostCompactHybrid { .. } | PaperPolicy::S3FifoGhostLazyDemotionFastAdmissionCompactHybrid { .. } | PaperPolicy::S3FifoGhostLazyDemotionFastAdmissionMidpointCompactHybrid { .. } | PaperPolicy::S3FifoGhostLazyDemotionCompactHybrid { .. } | PaperPolicy::S3FifoCompactHybrid { .. } | PaperPolicy::S3FifoLazyDemotionFastAdmissionMidpointReprieveCompactHybrid { .. } | PaperPolicy::S3FifoLazyDemotionFastAdmissionReprieveCompactHybrid { .. } | PaperPolicy::S3FifoLazyDemotionFastAdmissionSplitSlowReprieveCompactHybrid { .. } | PaperPolicy::S3FifoLazyDemotionReprieveCompactHybrid { .. } | PaperPolicy::TwoQFastAdmissionReprieveCompactHybrid { .. } | PaperPolicy::TwoQFullFastAdmissionCompactHybrid { .. } | PaperPolicy::TwoQGhostCompactHybrid { .. } | PaperPolicy::S3FifoFaithfulCompactHybrid { .. } | PaperPolicy::S3FifoFaithfulFastAdmissionCompactHybrid { .. } | PaperPolicy::S3FifoFaithfulReprieveCompactHybrid { .. } | PaperPolicy::S3FifoFaithfulFastAdmissionReprieveCompactHybrid { .. } | PaperPolicy::TwoQCompactHybrid { .. })
+		matches!(self, PaperPolicy::FifoCompactHybrid { .. } | PaperPolicy::ClockCompactHybrid { .. } | PaperPolicy::LfuCompactHybrid { .. } | PaperPolicy::LfuGlobalCompactHybrid | PaperPolicy::LruCompactHybrid { .. } | PaperPolicy::LruLfuCompactHybrid { .. } | PaperPolicy::LruSizedCompactHybrid { .. } | PaperPolicy::S3FifoGhostCompactHybrid { .. } | PaperPolicy::S3FifoGhostLazyDemotionFastAdmissionCompactHybrid { .. } | PaperPolicy::S3FifoGhostLazyDemotionFastAdmissionMidpointCompactHybrid { .. } | PaperPolicy::S3FifoGhostLazyDemotionCompactHybrid { .. } | PaperPolicy::S3FifoCompactHybrid { .. } | PaperPolicy::S3FifoLazyDemotionFastAdmissionMidpointReprieveCompactHybrid { .. } | PaperPolicy::S3FifoLazyDemotionFastAdmissionReprieveCompactHybrid { .. } | PaperPolicy::S3FifoLazyDemotionFastAdmissionSplitSlowReprieveCompactHybrid { .. } | PaperPolicy::S3FifoLazyDemotionReprieveCompactHybrid { .. } | PaperPolicy::TwoQFastAdmissionReprieveCompactHybrid { .. } | PaperPolicy::TwoQFullFastAdmissionCompactHybrid { .. } | PaperPolicy::WTinyLfuCompactHybrid { .. } | PaperPolicy::WTinyLfuAdaptiveCompactHybrid { .. } | PaperPolicy::TwoQGhostCompactHybrid { .. } | PaperPolicy::S3FifoFaithfulCompactHybrid { .. } | PaperPolicy::S3FifoFaithfulFastAdmissionCompactHybrid { .. } | PaperPolicy::S3FifoFaithfulReprieveCompactHybrid { .. } | PaperPolicy::S3FifoFaithfulFastAdmissionReprieveCompactHybrid { .. } | PaperPolicy::TwoQCompactHybrid { .. })
 	}
 }
 
@@ -138,6 +145,8 @@ impl Display for PaperPolicy {
 			PaperPolicy::TwoQCompactHybrid(k_in) => write!(f, "2q-compact-hybrid-{k_in}"),
 			PaperPolicy::TwoQFastAdmissionReprieveCompactHybrid(k_in) => write!(f, "2q-fast-admission-reprieve-compact-hybrid-{k_in}"),
 			PaperPolicy::TwoQFullFastAdmissionCompactHybrid(k_in, k_out) => write!(f, "2q-full-fast-admission-compact-hybrid-{k_in}-{k_out}"),
+			PaperPolicy::WTinyLfuCompactHybrid(w) => write!(f, "w-tinylfu-compact-hybrid-{w}"),
+			PaperPolicy::WTinyLfuAdaptiveCompactHybrid(w) => write!(f, "w-tinylfu-adaptive-compact-hybrid-{w}"),
 			PaperPolicy::FifoCompactHybrid => write!(f, "fifo-compact-hybrid"),
 			PaperPolicy::ClockCompactHybrid => write!(f, "clock-compact-hybrid"),
 			PaperPolicy::LruSizedCompactHybrid => write!(f, "lru-sized-compact-hybrid"),
@@ -180,6 +189,8 @@ impl FromStr for PaperPolicy {
 			// hybrid-"), so the most specific prefix has to be tested first or
 			// a more general guard silently swallows it. See
 			// `compact_does_not_collide_with_other_2q_forms`.
+			value if value.starts_with("w-tinylfu-compact-hybrid-") => parse_w_tinylfu(value, "w-tinylfu-compact-hybrid-", false)?,
+			value if value.starts_with("w-tinylfu-adaptive-compact-hybrid-") => parse_w_tinylfu(value, "w-tinylfu-adaptive-compact-hybrid-", true)?,
 			value if value.starts_with("2q-full-fast-admission-compact-hybrid-") => parse_two_q_full_fast_admission_compact_hybrid(value)?,
 			value if value.starts_with("2q-fast-admission-reprieve-compact-hybrid-") => parse_two_q_fast_admission_reprieve_compact_hybrid(value)?,
 			value if value.starts_with("2q-ghost-compact-hybrid-") => parse_two_q_ghost_compact_hybrid(value)?,
@@ -379,6 +390,22 @@ fn parse_two_q_full_fast_admission_compact_hybrid(value: &str) -> Result<PaperPo
 	}
 
 	Ok(PaperPolicy::TwoQFullFastAdmissionCompactHybrid(k_in, k_out))
+}
+
+/// SCRATCH (bp-promoload, wl): `w-tinylfu[-adaptive]-compact-hybrid-<w>`, `<w>` in 0..=1.
+fn parse_w_tinylfu(value: &str, prefix: &str, adaptive: bool) -> Result<PaperPolicy, CacheError> {
+	let Ok(w) = value[prefix.len()..].parse::<f64>() else {
+		return Err(CacheError::InvalidPolicy);
+	};
+
+	if !(0.0..=1.0).contains(&w) {
+		return Err(CacheError::InvalidPolicy);
+	}
+
+	Ok(match adaptive {
+		true => PaperPolicy::WTinyLfuAdaptiveCompactHybrid(w),
+		false => PaperPolicy::WTinyLfuCompactHybrid(w),
+	})
 }
 
 fn parse_s_three_fifo_compact(value: &str) -> Result<PaperPolicy, CacheError> {

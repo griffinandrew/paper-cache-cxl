@@ -62,6 +62,9 @@ mod lfu_compact_hybrid_stack;
 mod two_q_hybrid_stacks;
 #[cfg(any(test, not(feature = "merged_object_store")))]
 mod two_q_fast_admission_hybrid_stacks;
+// SCRATCH (bp-promoload, wl): W-TinyLFU.
+#[cfg(any(test, not(feature = "merged_object_store")))]
+mod w_tinylfu_hybrid_stack;
 #[cfg(any(test, not(feature = "merged_object_store")))]
 #[cfg(any(test, not(feature = "merged_object_store")))]
 mod lru_sized_compact_hybrid_stack;
@@ -128,6 +131,7 @@ use crate::{
 		lfu_compact_hybrid_stack::LfuCompactHybridStack,
 		two_q_hybrid_stacks::{TwoQCompactHybridStack, TwoQGhostCompactHybridStack},
 		two_q_fast_admission_hybrid_stacks::{TwoQFastAdmissionReprieveCompactHybridStack, TwoQFullFastAdmissionCompactHybridStack},
+		w_tinylfu_hybrid_stack::WTinyLfuCompactHybridStack,
 		lru_sized_compact_hybrid_stack::LruSizedCompactHybridStack,
 		s3_fifo_hybrid_stacks::{S3FifoCompactHybridStack, S3FifoGhostCompactHybridStack, S3FifoGhostLazyDemotionCompactHybridStack, S3FifoGhostLazyDemotionFastAdmissionCompactHybridStack},
 		s3_fifo_ghost_lazy_demotion_fast_admission_midpoint_compact_hybrid_stack::S3FifoGhostLazyDemotionFastAdmissionMidpointCompactHybridStack,
@@ -995,6 +999,20 @@ pub fn init_policy_stack(policy: PaperPolicy, max_size: CacheSize) -> Box<dyn Po
 			),
 		),
 
+		// SCRATCH (bp-promoload, wl): W-TinyLFU, fixed window and adaptive; the same default budget and reservation.
+		#[cfg(feature = "hybrid_cache_common")]
+		PaperPolicy::WTinyLfuCompactHybrid(w) => Box::new(
+			WTinyLfuCompactHybridStack::new(w, false, max_size, (max_size as f64 * 0.2) as CacheSize).with_shared_overhead(
+				crate::object::overhead::get_hybrid_dram_shared_overhead(&policy) as CacheSize,
+			),
+		),
+		#[cfg(feature = "hybrid_cache_common")]
+		PaperPolicy::WTinyLfuAdaptiveCompactHybrid(w) => Box::new(
+			WTinyLfuCompactHybridStack::new(w, true, max_size, (max_size as f64 * 0.2) as CacheSize).with_shared_overhead(
+				crate::object::overhead::get_hybrid_dram_shared_overhead(&policy) as CacheSize,
+			),
+		),
+
 		// Now carries the same `with_shared_overhead` reservation and the same
 		// continuous drain-target settle as `LruCompactHybrid`/`LfuCompactHybrid`,
 		// in the same two-arm with/without-feature shape this comment used to
@@ -1220,6 +1238,10 @@ pub fn init_policy_stack(policy: PaperPolicy, max_size: CacheSize) -> Box<dyn Po
 		#[cfg(not(feature = "hybrid_cache_common"))]
 		PaperPolicy::TwoQFullFastAdmissionCompactHybrid(k_in, k_out) => Box::new(TwoQFullFastAdmissionCompactHybridStack::new(k_in, k_out, max_size, (max_size as f64 * 0.2) as CacheSize)),
 		#[cfg(not(feature = "hybrid_cache_common"))]
+		PaperPolicy::WTinyLfuCompactHybrid(w) => Box::new(WTinyLfuCompactHybridStack::new(w, false, max_size, (max_size as f64 * 0.2) as CacheSize)),
+		#[cfg(not(feature = "hybrid_cache_common"))]
+		PaperPolicy::WTinyLfuAdaptiveCompactHybrid(w) => Box::new(WTinyLfuCompactHybridStack::new(w, true, max_size, (max_size as f64 * 0.2) as CacheSize)),
+		#[cfg(not(feature = "hybrid_cache_common"))]
 		PaperPolicy::FifoCompactHybrid => Box::new(FifoCompactHybridStack::new((max_size as f64 * 0.2) as CacheSize)),
 		#[cfg(not(feature = "hybrid_cache_common"))]
 		PaperPolicy::ClockCompactHybrid => Box::new(ClockCompactHybridStack::new((max_size as f64 * 0.2) as CacheSize)),
@@ -1392,6 +1414,8 @@ mod init_policy_stack_tests {
 			PaperPolicy::TwoQCompactHybrid(_) => "TwoQCompactHybrid",
 			PaperPolicy::TwoQFastAdmissionReprieveCompactHybrid(_) => "TwoQFastAdmissionReprieveCompactHybrid",
 			PaperPolicy::TwoQFullFastAdmissionCompactHybrid(..) => "TwoQFullFastAdmissionCompactHybrid",
+			PaperPolicy::WTinyLfuCompactHybrid(_) => "WTinyLfuCompactHybrid",
+			PaperPolicy::WTinyLfuAdaptiveCompactHybrid(_) => "WTinyLfuAdaptiveCompactHybrid",
 			PaperPolicy::FifoCompactHybrid => "FifoCompactHybrid",
 			PaperPolicy::ClockCompactHybrid => "ClockCompactHybrid",
 			PaperPolicy::LruSizedCompactHybrid => "LruSizedCompactHybrid",
