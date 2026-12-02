@@ -1303,3 +1303,41 @@ mod s3_tests {
 		assert!(seen.0 && seen.1, "both pushed keys come back");
 	}
 }
+
+/// SCRATCH (bp-promoload, sf): `PAPER_SAMPLED_SET_SLOW_AFTER_FILL=1`, with fixed placement: once DRAM has filled the
+/// first time ([`mark_dram_filled`]), every SET is built on the slow tier, so the room evictions free in DRAM is left to
+/// promotions. Read once; prints `SAMPLED set_slow_after_fill on: ...` when set.
+pub fn set_slow_after_fill() -> bool {
+	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+	*ON.get_or_init(|| {
+		let on = std::env::var("PAPER_SAMPLED_SET_SLOW_AFTER_FILL").is_ok_and(|v| v.trim() == "1");
+
+		if on {
+			eprintln!("SAMPLED set_slow_after_fill on: after DRAM first fills, every SET goes to CXL (DRAM room is left to promotions)");
+		}
+
+		on
+	})
+}
+
+/// sf: whether DRAM has filled once (a fixed-placement SET found no room in it).
+static DRAM_FILLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// sf: whether DRAM has filled once ([`mark_dram_filled`]).
+#[inline]
+pub fn dram_filled() -> bool {
+	DRAM_FILLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// sf: a fixed-placement SET found DRAM full. The first call marks it filled (one read-modify-write, then loads only)
+/// and, under [`set_slow_after_fill`], prints `SAMPLED DRAM first filled`.
+#[inline]
+pub fn mark_dram_filled() {
+	if !DRAM_FILLED.load(std::sync::atomic::Ordering::Relaxed)
+		&& !DRAM_FILLED.swap(true, std::sync::atomic::Ordering::Relaxed)
+		&& set_slow_after_fill()
+	{
+		eprintln!("SAMPLED DRAM first filled: every later SET goes to CXL");
+	}
+}

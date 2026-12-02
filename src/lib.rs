@@ -2711,6 +2711,13 @@ where
 			return tier;
 		}
 
+		// sf: `PAPER_SAMPLED_SET_SLOW_AFTER_FILL=1`: once DRAM has filled the first time, every SET goes to CXL, so
+		// the DRAM room evictions free is left to promotions.
+		if sampled::set_slow_after_fill() && sampled::dram_filled() {
+			sampled::count(Stat::StaticSlowSets, 1);
+			return Tier::Slow;
+		}
+
 		let eff = match self.status.effective_fast_capacity() as u64 {
 			0 => self.status.whole_fast_tier_capacity() as u64,
 			eff => eff,
@@ -2730,6 +2737,8 @@ where
 			return tier;
 		}
 
+		// sf: DRAM is full: the first time marks it filled (`sampled::dram_filled`).
+		sampled::mark_dram_filled();
 		sampled::count(Stat::StaticSlowSets, 1);
 		Tier::Slow
 	}
