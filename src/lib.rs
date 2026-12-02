@@ -3818,7 +3818,15 @@ pub(crate) mod event_batch {
 				return;
 			}
 
-			let gets = std::mem::take(&mut self.gets);
+			// pfe: a batch sent before it is full goes out as an exact-size copy and this thread keeps its n-slot
+			// buffer, so a queued batch holds only its own gets; a full batch goes out as it is.
+			let gets = if self.gets.len() == self.gets.capacity() {
+				std::mem::take(&mut self.gets)
+			} else {
+				let exact = self.gets.as_slice().to_vec();
+				self.gets.clear();
+				exact
+			};
 			let n = gets.len() as u64;
 
 			match self.owner.upgrade() {
@@ -3897,7 +3905,7 @@ pub(crate) mod event_batch {
 	pub fn dump() {
 		if let Some(n) = size() {
 			eprintln!(
-				"EVENTBATCH on n={n} batches={} gets={} flush_full={} flush_before_event={} flush_switch={} flush_exit={} dropped={}",
+				"EVENTBATCH on n={n} partial=exact batches={} gets={} flush_full={} flush_before_event={} flush_switch={} flush_exit={} dropped={}",
 				BATCHES.load(Relaxed),
 				GETS.load(Relaxed),
 				FLUSH_FULL.load(Relaxed),
@@ -3939,6 +3947,40 @@ pub(crate) mod event_batch {
 			assert_eq!(parse(Some("1")), None);
 			assert_eq!(parse(Some("x")), None);
 			assert_eq!(parse(Some(" 64 ")), Some(64));
+		}
+
+		#[test]
+		fn pfe_a_batch_sent_early_holds_only_its_gets() {
+			let (fanout, rx) = sink();
+
+			for k in 1..=3 {
+				assert!(push(&fanout, k, Some(Tier::Fast), 64));
+			}
+
+			flush_own(&fanout);
+
+			for k in 4..=67 {
+				assert!(push(&fanout, k, Some(Tier::Fast), 64));
+			}
+
+			let got: Vec<WorkerEvent> = rx.try_iter().collect();
+
+			assert_eq!(got.len(), 2);
+
+			match &got[0] {
+				WorkerEvent::GetBatch(gets) => {
+					assert_eq!(gets.iter().map(|&(k, _)| k).collect::<Vec<_>>(), vec![1, 2, 3]);
+					assert_eq!(gets.capacity(), 3);
+				},
+				_ => panic!("the early flush was not a batch"),
+			}
+
+			match &got[1] {
+				WorkerEvent::GetBatch(gets) => {
+					assert_eq!(gets.iter().map(|&(k, _)| k).collect::<Vec<_>>(), (4..=67).collect::<Vec<_>>());
+				},
+				_ => panic!("the full buffer was not a batch"),
+			}
 		}
 
 		#[test]
