@@ -22,6 +22,10 @@ pub mod arena_index;
 pub mod arena_queue_set;
 #[cfg(any(test, not(feature = "merged_object_store")))]
 pub(crate) mod arena_frequency_chain;
+#[cfg(any(test, not(feature = "merged_object_store")))]
+pub(crate) mod freq_buckets;
+#[cfg(any(test, not(feature = "merged_object_store")))]
+pub(crate) mod boundary_chain;
 
 /// The frequency chain `ArenaFrequencyChain` replaces, kept ONLY as the
 /// reference implementation that pins it.
