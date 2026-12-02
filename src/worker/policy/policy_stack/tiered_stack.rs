@@ -979,6 +979,24 @@ impl<P: TierPolicy> PolicyStack for TieredStack<P> {
 		P::hit(self, key);
 	}
 
+	// wpp: the prefetch pipeline's hints, the queue set's three stages.
+	#[inline]
+	fn prefetch_ahead(&self, bucket: Option<HashedKey>, node: Option<HashedKey>, links: Option<HashedKey>) {
+		let set = &self.lanes.set;
+
+		if let Some(key) = bucket {
+			set.prefetch_bucket(key);
+		}
+
+		if let Some(key) = node {
+			set.prefetch_node(key);
+		}
+
+		if let Some(key) = links {
+			set.prefetch_links(key);
+		}
+	}
+
 	fn remove(&mut self, key: HashedKey) {
 		// BEFORE the tracked check: after a probation eviction a key lives only
 		// in the ghost, with no entry row to find.

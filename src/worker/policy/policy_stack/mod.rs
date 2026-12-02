@@ -46,6 +46,9 @@ mod golden;
 pub(crate) mod tier_golden;
 #[cfg(test)]
 mod tier_probes;
+// SCRATCH (bp-promoload, wpp): the prefetch pipeline changes nothing a stack does.
+#[cfg(test)]
+mod wpp_prefetch_tests;
 #[cfg(any(test, not(feature = "merged_object_store")))]
 mod lru_lfu_compact_hybrid_stack;
 #[cfg(any(test, not(feature = "merged_object_store")))]
@@ -575,6 +578,16 @@ where
 			self.update(key);
 		}
 	}
+
+	/// wpp: the policy worker's prefetch pipeline (`PAPER_WORKER_PREFETCH`,
+	/// `worker::policy::prefetch_pipeline`): hints for keys of units still
+	/// ahead in the pass -- `bucket` furthest ahead, then `node`, then `links`
+	/// -- so the memory misses of their lookups and relinks overlap the units
+	/// in between. A HINT: it must change nothing (`&self`), and a stale or
+	/// absent key costs a wasted prefetch only. The default does nothing; the
+	/// tiered stacks over an `ArenaQueueSet` implement it (`TieredStack`, which
+	/// `lru-compact-hybrid` is).
+	fn prefetch_ahead(&self, _bucket: Option<HashedKey>, _node: Option<HashedKey>, _links: Option<HashedKey>) {}
 	fn remove(&mut self, key: HashedKey);
 
 	/// Whether `remove` removes only a DELETED entry and never a live key's,

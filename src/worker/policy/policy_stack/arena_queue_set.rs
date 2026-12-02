@@ -589,6 +589,74 @@ impl<P: Copy> ArenaQueueSet<P> {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// The policy worker's prefetch pipeline (`PAPER_WORKER_PREFETCH`, wpp; the wpf
+// prototype's stages, `worker::policy::prefetch_pipeline` drives them). Three
+// stages for one key, issued for keys ever closer to being handled, so that
+// each stage's miss overlaps the work of the units between:
+//
+//   bucket   prefetcht0 of the key's home bucket             (no load at all)
+//   node     load the home bucket and the next (prefetched),
+//            prefetcht0 of the slots they name               (no slab load)
+//   links    the key's verified lookup (bucket and node now
+//            cached), prefetcht0 of its prev and next nodes   (what unlink writes)
+//
+// All `&self`: nothing here changes the set, so the orders, payloads and every
+// probe the operations count are exactly what they are without it. A stale
+// or wrong address (a collision, a key the pass moves before it is handled, a
+// key that is gone) is a wasted prefetch: a prefetch never faults, and the
+// only loads are the ones `get` makes, in bounds.
+// ---------------------------------------------------------------------------
+
+impl<P: Copy> ArenaQueueSet<P> {
+	/// Stage 1: `key`'s home bucket.
+	#[inline]
+	pub fn prefetch_bucket(&self, key: HashedKey) {
+		if let Some(addr) = self.index.home_addr(key) {
+			crate::read_path::prefetch_lines(addr as usize, 1);
+		}
+	}
+
+	/// Stage 2: the nodes named by `key`'s home bucket and the next one.
+	#[inline]
+	pub fn prefetch_node(&self, key: HashedKey) {
+		for slot in self.index.home_slots(key) {
+			if slot == NIL {
+				continue;
+			}
+
+			if let Some(addr) = self.slots.addr_of(slot as usize) {
+				crate::read_path::prefetch_lines(addr as usize, 1);
+			}
+		}
+	}
+
+	/// Stage 3: `key`'s neighbours, the nodes an unlink and a relink write.
+	#[inline]
+	pub fn prefetch_links(&self, key: HashedKey) {
+		let i = self.index.peek(&self.slots, key);
+
+		if i == NIL {
+			return;
+		}
+
+		let (prev, next) = {
+			let s = &self.slots[i as usize];
+			(s.prev, s.next)
+		};
+
+		for n in [prev, next] {
+			if n == NIL {
+				continue;
+			}
+
+			if let Some(addr) = self.slots.addr_of(n as usize) {
+				crate::read_path::prefetch_lines(addr as usize, 1);
+			}
+		}
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
