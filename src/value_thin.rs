@@ -286,6 +286,10 @@ pub(crate) const COUNT_PREFIX: usize = if cfg!(feature = "fused_thin") { 8 } els
 #[cfg(feature = "fused_thin")]
 const COUNT_MASK: u64 = 0xffff_ffff;
 
+/// SCRATCH (bp-promoload, puf): the slow-hit mark, the count word's top bit (`TieredValue::mark_slow_hit`).
+#[cfg(feature = "fused_thin")]
+const PUF_MARK: u64 = 1 << 63;
+
 /// The allocation an item of `inner` layout is: `COUNT_PREFIX` bytes more.
 #[inline]
 fn full_layout(inner: Layout) -> Layout {
@@ -875,6 +879,25 @@ impl<K> TieredValue<K> {
 		{
 			let _ = tick;
 			0
+		}
+	}
+
+	/// SCRATCH (bp-promoload, puf): a slow hit's mark (`crate::puf`): sets bit 63 of the count word -- the stamp's
+	/// top bit; only the sampled mode writes the stamp, and the mode is off with it -- and answers whether it was
+	/// already set, i.e. whether an earlier slow hit marked this item. A plain load first, so a marked item's line is
+	/// not written again. Without `fused_thin` there is no word: `true`, every slow hit a repeat (the mode says so).
+	#[inline]
+	pub fn mark_slow_hit(&self) -> bool {
+		#[cfg(feature = "fused_thin")]
+		{
+			let count = self.count();
+
+			count.load(Ordering::Relaxed) & PUF_MARK != 0 || count.fetch_or(PUF_MARK, Ordering::Relaxed) & PUF_MARK != 0
+		}
+
+		#[cfg(not(feature = "fused_thin"))]
+		{
+			true
 		}
 	}
 
@@ -2569,6 +2592,33 @@ mod tests {
 		assert!(TieredValue::ptr_eq(&a, &copy), "a clone must name the same header");
 		assert_eq!(a.bytes().as_ptr(), copy.bytes().as_ptr(), "and the same item");
 		assert_eq!(a.strong_count(), 2);
+	}
+
+	/// puf: the slow-hit mark is the count word's top bit: the first mark finds none, every later one finds it, and
+	/// clones and drops keep the mark and the count apart; a new item starts unmarked.
+	#[test]
+	#[cfg(feature = "fused_thin")]
+	fn the_puf_mark_is_set_once_and_survives_clones_and_drops() {
+		let _guard = routing_lock();
+
+		let a = TieredValue::new_fast(KEY, b"marked", None);
+
+		assert!(!a.mark_slow_hit(), "a new item is unmarked");
+		assert!(a.mark_slow_hit(), "the next slow hit finds the mark");
+		assert_eq!(a.strong_count(), 1, "the count is untouched");
+
+		let b = a.clone();
+
+		assert_eq!(a.strong_count(), 2);
+		assert!(b.mark_slow_hit(), "a clone names the same item");
+		drop(b);
+		assert_eq!(a.strong_count(), 1, "a drop takes one off the count and keeps the mark");
+		assert!(a.mark_slow_hit());
+		assert_eq!(a.bytes(), b"marked");
+
+		let fresh = TieredValue::new_fast(KEY, b"marked", None);
+
+		assert!(!fresh.mark_slow_hit(), "a new item with the same bytes starts unmarked");
 	}
 
 	/// sl: the access stamp shares the count word: the count reads its low half only, and the stamp survives
