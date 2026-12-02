@@ -100,7 +100,11 @@ pub(crate) fn demote_one<K: Clone, V>(objects: &ObjectMapRef<K, V>, status: &Sta
 	}
 
 	// q3: the hot pool's own CLOCK (`s3_hot_victim`).
+	#[cfg(feature = "get_stages")]
+	let t_pick = crate::set_stages::pick_begin();
 	let picked = if sampled::s3() { s3_hot_victim(objects, n) } else { pick_fast(objects, n, sampled::now()) };
+	#[cfg(feature = "get_stages")]
+	crate::set_stages::pick_end(t_pick, picked.as_ref().map_or(0, |p| p.2));
 	let Some((key, rank, read)) = picked else {
 		sampled::count(Stat::DemoteEmpty, 1);
 		return false;
@@ -150,7 +154,11 @@ pub(crate) fn demote_one_sized<K: Clone, V>(objects: &ObjectMapRef<K, V>, status
 		return None;
 	}
 
+	#[cfg(feature = "get_stages")]
+	let t_pick = crate::set_stages::pick_begin();
 	let picked = if sampled::s3() { s3_hot_victim(objects, n) } else { pick_fast(objects, n, sampled::now()) };
+	#[cfg(feature = "get_stages")]
+	crate::set_stages::pick_end(t_pick, picked.as_ref().map_or(0, |p| p.2));
 	let Some(victim) = picked else {
 		sampled::count(Stat::DemoteEmpty, 1);
 		return None;
@@ -253,6 +261,17 @@ pub(crate) fn evict_one<K: 'static + Eq + TypeSize, V>(
 /// (`crate::ledger_victim`): then nothing was demoted for it.
 /// ldg4: with `PAPER_LEDGER_ROOM=own`, it also stops once its victims' value bytes cover the promoted value's.
 pub(crate) fn make_room_for_promotion<K: Clone, V>(objects: &ObjectMapRef<K, V>, status: &StatusRef, key: HashedKey) -> bool {
+	// st: the whole room loop, timed one call in a few (`crate::set_stages`).
+	#[cfg(feature = "get_stages")]
+	let t0 = crate::set_stages::room_begin();
+	let made = make_room_for_promotion_untimed(objects, status, key);
+
+	#[cfg(feature = "get_stages")]
+	crate::set_stages::room_end(t0);
+	made
+}
+
+fn make_room_for_promotion_untimed<K: Clone, V>(objects: &ObjectMapRef<K, V>, status: &StatusRef, key: HashedKey) -> bool {
 	let Some(cfg) = sampled::config() else { return true };
 
 	if !cfg.promoter_room {

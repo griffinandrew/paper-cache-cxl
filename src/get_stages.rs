@@ -284,6 +284,9 @@ pub fn report() -> String {
 		}
 	}
 
+	// st: the SET path's and demotion's step timers (`crate::set_stages`).
+	out += "\n";
+	out += &crate::set_stages::report();
 	out
 }
 

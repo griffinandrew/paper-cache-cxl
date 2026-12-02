@@ -13,7 +13,9 @@
 //!
 //!   rlock     the shard's read lock, for the snapshot (split and bucket map)
 //!   rfind     the lookup, the handle's clone and the read lock's release
-//!   copy      the decline and gate checks, the copy into the target tier
+//!   alloc     the decline and gate checks and the target tier's allocation
+//!             (st: `value_thin`'s item allocation)
+//!   copy      the bytes' copy into the target tier
 //!             (allocation and bytes) and the copy's expiry read
 //!   wlock     the shard's write lock, for the swap
 //!   find      the lookup under the write lock (`find_ptr`)
@@ -42,23 +44,24 @@ use std::{
 
 pub const RLOCK: usize = 1;
 pub const RFIND: usize = 2;
-pub const COPY: usize = 3;
-pub const WLOCK: usize = 4;
-pub const FIND: usize = 5;
-pub const SWAP: usize = 6;
-pub const FREE: usize = 7;
-pub const REFILE: usize = 8;
-pub const MAINTAIN: usize = 9;
-pub const UNLOCK: usize = 10;
+pub const ALLOC: usize = 3;
+pub const COPY: usize = 4;
+pub const WLOCK: usize = 5;
+pub const FIND: usize = 6;
+pub const SWAP: usize = 7;
+pub const FREE: usize = 8;
+pub const REFILE: usize = 9;
+pub const MAINTAIN: usize = 10;
+pub const UNLOCK: usize = 11;
 
 pub const PROMOTE: usize = 0;
 pub const DEMOTE: usize = 1;
 pub const NOT_APPLIED: usize = 2;
 
 /// Mark 0 is the start; marks 1..=10 end the steps.
-const MARKS: usize = 11;
+const MARKS: usize = 12;
 const STEPS: usize = MARKS - 1;
-const STEP_NAMES: [&str; STEPS] = ["rlock", "rfind", "copy", "wlock", "find", "swap", "free", "refile", "maintain", "unlock"];
+const STEP_NAMES: [&str; STEPS] = ["rlock", "rfind", "alloc", "copy", "wlock", "find", "swap", "free", "refile", "maintain", "unlock"];
 const OUTCOMES: usize = 3;
 const OUTCOME_NAMES: [&str; OUTCOMES] = ["promote", "demote", "not_applied"];
 /// Quarter octaves up to 2^40 ticks.
@@ -277,7 +280,7 @@ mod tests {
 
 		begin();
 
-		for step in [RLOCK, RFIND, COPY, WLOCK, FIND, SWAP, FREE, REFILE, MAINTAIN, UNLOCK] {
+		for step in [RLOCK, RFIND, ALLOC, COPY, WLOCK, FIND, SWAP, FREE, REFILE, MAINTAIN, UNLOCK] {
 			std::hint::black_box(step);
 			mark(step);
 		}

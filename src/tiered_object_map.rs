@@ -2848,7 +2848,14 @@ impl<K, V> TieredObjectMap<K, V> {
 	pub fn get_mut_ref(&self, key: &HashedKey) -> Option<TieredRefMut<'_, K, V>> {
 		let key = *key;
 		let mut guard = self.shard(key).write();
+
+		#[cfg(feature = "mig_stages")]
+		crate::mig_stages::mark(crate::mig_stages::WLOCK);
+
 		let (table, object) = guard.find_ptr(key)?;
+
+		#[cfg(feature = "mig_stages")]
+		crate::mig_stages::mark(crate::mig_stages::FIND);
 		// SAFETY: see `TieredRefMut::object`.
 		let old = unsafe { object.as_ref() }.value().tier();
 
@@ -3586,7 +3593,13 @@ impl<K, V> Drop for TieredRefMut<'_, K, V> {
 			stat!(self.moves.fetch_add(1, Ordering::Relaxed););
 		}
 
+		#[cfg(feature = "mig_stages")]
+		crate::mig_stages::mark(crate::mig_stages::REFILE);
+
 		self.guard.maintain(self.share);
+
+		#[cfg(feature = "mig_stages")]
+		crate::mig_stages::mark(crate::mig_stages::MAINTAIN);
 	}
 }
 

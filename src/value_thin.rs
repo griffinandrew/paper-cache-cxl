@@ -951,6 +951,10 @@ impl<K> TieredValue<K> {
 		let layout = key_bytes_item_layout(key.len(), len);
 		let ptr = alloc_item(layout, tier);
 
+		// st: a timed migration's allocation ends here (`crate::mig_stages`).
+		#[cfg(feature = "mig_stages")]
+		crate::mig_stages::mark(crate::mig_stages::ALLOC);
+
 		// SAFETY: `ptr` names `layout.size()` writable bytes, 8-aligned, which
 		// is at least `key_bytes_value_offset(key.len()) + len`: the header,
 		// then the key at 12, then the value at the key's rounded end. A fresh
@@ -1025,6 +1029,10 @@ impl<K> TieredValue<K> {
 		let len = bytes.len() as u32;
 		let layout = item_layout::<K>(len);
 		let ptr = alloc_item(layout, tier);
+
+		// st: a timed migration's allocation ends here (`crate::mig_stages`).
+		#[cfg(feature = "mig_stages")]
+		crate::mig_stages::mark(crate::mig_stages::ALLOC);
 
 		// SAFETY: `ptr` names `layout.size()` writable bytes aligned for
 		// `ItemHeader<K>`, and that size is at least `bytes_offset::<K>() +
@@ -1128,6 +1136,10 @@ impl<K> TieredValue<K> {
 
 		let ptr = alloc_item(layout, tier);
 
+		// st: a timed migration's allocation ends here (`crate::mig_stages`).
+		#[cfg(feature = "mig_stages")]
+		crate::mig_stages::mark(crate::mig_stages::ALLOC);
+
 		// PHYS_FAST: charged once, at the allocation -- and what is charged
 		// is what is refunded, whichever way this ends.
 		let charge = match tier {
@@ -1175,6 +1187,10 @@ impl<K> TieredValue<K> {
 		let layout = key_bytes_item_layout(key.len(), len);
 		let prefix = key_bytes_value_offset(key.len());
 		let ptr = alloc_item(layout, tier);
+
+		// st: a timed migration's allocation ends here (`crate::mig_stages`).
+		#[cfg(feature = "mig_stages")]
+		crate::mig_stages::mark(crate::mig_stages::ALLOC);
 
 		// SAFETY: `ptr` names `layout.size()` writable bytes, 8-aligned, and the
 		// layout's size is at least `prefix + len`, which is past the 12-byte

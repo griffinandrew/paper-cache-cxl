@@ -231,6 +231,9 @@ pub mod ledger_victim;
 pub mod dens;
 // SCRATCH (bp-promoload, sw): the switchback guard (`PAPER_SWITCHBACK=1`).
 pub mod swb;
+// SCRATCH (bp-promoload, st): the SET path's and demotion's step timers (`get_stages`).
+#[cfg(feature = "get_stages")]
+pub mod set_stages;
 
 // SCRATCH (bp-promoload, mr): sampled tiering's room off the set path.
 #[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
@@ -2548,7 +2551,16 @@ where
 		// target -- and takes no byte-gate reservation.
 		#[cfg(feature = "tiered_object_map")]
 		if crate::sampled::on() {
+			#[cfg(feature = "get_stages")]
+			crate::set_stages::mark(crate::set_stages::ADMIT);
+
 			let tier = self.sampled_make_room(&sizes, tier);
+
+			#[cfg(feature = "get_stages")]
+			{
+				crate::set_stages::mark(crate::set_stages::PLACE);
+				crate::set_stages::set_tier(tier);
+			}
 
 			return Ok(gate::Admission { hashed, tier, placement, len, ttl, sizes, reservation: gate::Reservation::none() });
 		}
@@ -2632,6 +2644,9 @@ where
 			}
 		}
 
+		#[cfg(feature = "get_stages")]
+		crate::set_stages::mark(crate::set_stages::EVICT);
+
 		if cfg.fixed || tier != Tier::Fast {
 			return self.sampled_fixed_tier(cfg, sizes, tier);
 		}
@@ -2650,6 +2665,8 @@ where
 		}
 
 		sampled::count(Stat::SetsOverFast, 1);
+		#[cfg(feature = "get_stages")]
+		crate::set_stages::note_exact();
 
 		while crate::phys::fast_bytes_signed() + value > target {
 			if left == 0 {
@@ -2701,7 +2718,15 @@ where
 		let target = (eff as f64 * cfg.fast_frac) as i64;
 		let value = sizes.value as i64;
 
-		if crate::phys::fast_bytes_approx() + value <= target || crate::phys::fast_bytes_signed() + value <= target {
+		if crate::phys::fast_bytes_approx() + value <= target {
+			return tier;
+		}
+
+		// st: the estimate says DRAM is full, so the exact count is read (`crate::set_stages::note_exact`).
+		#[cfg(feature = "get_stages")]
+		crate::set_stages::note_exact();
+
+		if crate::phys::fast_bytes_signed() + value <= target {
 			return tier;
 		}
 
@@ -3003,8 +3028,20 @@ where
 
 		let mut pending = self.allocate(admission, key);
 
+		#[cfg(feature = "get_stages")]
+		crate::set_stages::mark(crate::set_stages::ALLOC);
+
 		pending.write(value);
-		pending.commit()
+
+		#[cfg(feature = "get_stages")]
+		crate::set_stages::mark(crate::set_stages::COPY);
+
+		let committed = pending.commit();
+
+		#[cfg(feature = "get_stages")]
+		crate::set_stages::mark(crate::set_stages::INSERT);
+
+		committed
 	}
 
 	/// The publish half of a set: `object` -- built from a value copied from a
@@ -3354,10 +3391,14 @@ where
 	pub fn set_borrowed(&self, key: &[u8], value: &[u8], ttl: Option<u32>) -> Result<(), CacheError> {
 		// sw: the bench's SET path; one in a few is timed for the switchback guard (`crate::swb`; off: nothing).
 		let t0 = crate::swb::set_begin();
+		#[cfg(feature = "get_stages")]
+		crate::set_stages::begin();
 		let out = self
 			.begin_set_borrowed(key, value.len(), ttl, None)
 			.and_then(|admission| self.commit(admission, crate::permit::PermitKey::Borrowed(key), value));
 
+		#[cfg(feature = "get_stages")]
+		crate::set_stages::finish(out.is_ok());
 		crate::swb::set_end(t0);
 		out
 	}
@@ -3388,6 +3429,9 @@ where
 			key_size: crate::value::TieredValue::<K>::key_accounted_size_for_bytes(key.len()),
 			prefix: crate::value::TieredValue::<K>::item_prefix_bytes_for_bytes(key.len()),
 		};
+
+		#[cfg(feature = "get_stages")]
+		crate::set_stages::mark(crate::set_stages::HASH);
 
 		self.begin_set_until(figures, len, ttl, deadline)
 	}
