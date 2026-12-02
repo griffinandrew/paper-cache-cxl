@@ -1260,7 +1260,12 @@ where
 		// sl: sampled LRU (`crate::sampled`): no policy events. A hit served from the slow tier queues its promotion.
 		#[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
 		if crate::sampled::on() {
-			if served == Some(Tier::Slow) && (!crate::sampled::fixed() || crate::sampled::fixed_promotes()) {
+			// swc: while the switchback guard has promotion off (`crate::swb`), a slow hit skips the promotion check
+			// entirely (`sampled_promote`: the ledger's gate and its counts), so off takes fixed placement's path.
+			if served == Some(Tier::Slow)
+				&& (!crate::sampled::fixed() || crate::sampled::fixed_promotes())
+				&& crate::swb::promotions_allowed()
+			{
 				self.sampled_promote(hashed_key);
 			}
 

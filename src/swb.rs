@@ -19,7 +19,8 @@
 //!   cancels, whichever order they ran in. A test window runs the other state between two of the chosen one: every
 //!   `TEST_EVERY`-th window, or every `TEST_EVERY_SURE`-th once the choice is SURE (the last 4 sandwiches agree in
 //!   sign with the mean, which is at least 2 standard errors from 0).
-//! * OFF: `ledger::admits` refuses every promotion (the ledger's rule and its explorations): fixed placement.
+//! * OFF: a slow hit skips the promotion check (`PaperCache::send_get`, swc), and `ledger::admits` refuses any hit
+//!   checked just before the switch (the ledger's rule and its explorations): fixed placement.
 //!
 //! Lines: `SWITCHBACK on: ...` (start), `SWITCHBACK window ...` (each window), `SWITCHBACK_STATS ...` (shutdown).
 
@@ -69,7 +70,7 @@ pub fn on() -> bool {
 			eprintln!(
 				"SWITCHBACK on: window_epochs={WINDOW} washout_epochs={WASHOUT} learn_windows={LEARN} pairs={PAIRS} \
 				 test_every={TEST_EVERY} set_every={SET_EVERY} metric=sampled GET ns + SETs per GET x sampled SET ns; \
-				 off = every promotion refused"
+				 off = slow hits skip the promotion check (swc)"
 			);
 		}
 
