@@ -273,6 +273,11 @@ pub fn register_worker(mut worker: impl Worker) -> JoinHandle<Result<(), CacheEr
 		#[cfg(feature = "numa_jemalloc")]
 		crate::numa_alloc::bind_worker_thread_if_configured();
 
+		// nfp: PAPER_EVENTS_CXL=1 -- this worker's own allocations and frees (the messages it receives and frees
+		// among them) on the slow pool for its whole life.
+		#[cfg(feature = "numa_jemalloc")]
+		crate::numa_alloc::slow_route_this_thread();
+
 		worker.run()
 	})
 }

@@ -94,6 +94,11 @@ impl WorkerFanout {
 	/// so the per-worker mask test exists to keep an uninterested worker from
 	/// costing a clone and a channel push.
 	pub fn send(&self, event: WorkerEvent) -> Result<(), CacheError> {
+		// nfp: PAPER_EVENTS_CXL=1 -- the channel blocks a send allocates come from the slow pool.
+		crate::numa_alloc::with_slow_route(|| self.send_inner(event))
+	}
+
+	fn send_inner(&self, event: WorkerEvent) -> Result<(), CacheError> {
 		let bit = event.mask_bit();
 
 		// Hand the event itself to the last subscriber and clone only for the

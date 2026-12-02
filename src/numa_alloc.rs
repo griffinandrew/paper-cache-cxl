@@ -1305,6 +1305,65 @@ pub struct NumaAlloc<const NODE: u32>;
 pub type FastAlloc = NumaAlloc<NODE_FAST>;
 pub type SlowAlloc = NumaAlloc<NODE_SLOW>;
 
+// nfp: PAPER_EVENTS_CXL=1 -- while a thread's ROUTE_SLOW flag is set, the global allocator (`NumaAlloc<NODE_FAST>`)
+// hands out and takes back blocks of the slow pool (`NumaAlloc<NODE_SLOW>`, uncached unless SLOW_TCACHE=1) instead of
+// its own. Raised around the cache's sends to its workers and their get batches, and for the worker threads' whole
+// lives (`with_slow_route`, `slow_route_this_thread`). Never raised unless PAPER_EVENTS_CXL=1.
+thread_local! {
+	static ROUTE_SLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[inline(always)]
+fn route_slow() -> bool {
+	ROUTE_SLOW.try_with(|c| c.get()).unwrap_or(false)
+}
+
+/// nfp: whether PAPER_EVENTS_CXL=1. Read once, never from inside the allocator; announces itself the first time.
+pub fn events_cxl_on() -> bool {
+	static ON: OnceLock<bool> = OnceLock::new();
+
+	*ON.get_or_init(|| {
+		let on = std::env::var("PAPER_EVENTS_CXL").is_ok_and(|v| v.trim() == "1");
+		if on {
+			eprintln!(
+				"EVENTSCXL on: worker messages (channel blocks, get batches) and the worker threads' own allocations from the slow pool, node {}; the global allocator otherwise on node {}",
+				physical_node(NODE_SLOW),
+				fast_node_physical()
+			);
+		}
+		on
+	})
+}
+
+/// nfp: runs `f` with this thread's global allocations and frees on the slow pool, when PAPER_EVENTS_CXL=1.
+#[inline]
+pub fn with_slow_route<R>(f: impl FnOnce() -> R) -> R {
+	if !events_cxl_on() {
+		return f();
+	}
+
+	struct Restore(bool);
+
+	impl Drop for Restore {
+		fn drop(&mut self) {
+			let prev = self.0;
+			let _ = ROUTE_SLOW.try_with(|c| c.set(prev));
+		}
+	}
+
+	let prev = ROUTE_SLOW.try_with(|c| c.replace(true)).unwrap_or(false);
+	let _restore = Restore(prev);
+	f()
+}
+
+/// nfp: the calling (worker) thread's global allocations and frees on the slow pool for the rest of its life, when
+/// PAPER_EVENTS_CXL=1.
+pub fn slow_route_this_thread() {
+	if events_cxl_on() {
+		let _ = ROUTE_SLOW.try_with(|c| c.set(true));
+	}
+}
+
 /// The slow-tier allocator as a plain unit struct.
 ///
 /// `SlowAlloc` is a type alias to a generic struct, and an alias lives only in
@@ -1578,11 +1637,17 @@ impl<const NODE: u32> NumaAlloc<NODE> {
 unsafe impl<const NODE: u32> std::alloc::GlobalAlloc for NumaAlloc<NODE> {
 	#[inline]
 	unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+		if NODE == NODE_FAST && route_slow() {
+			return unsafe { NumaAlloc::<NODE_SLOW>.raw_alloc(layout, false) };
+		}
 		unsafe { self.raw_alloc(layout, false) }
 	}
 
 	#[inline]
 	unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+		if NODE == NODE_FAST && route_slow() {
+			return unsafe { NumaAlloc::<NODE_SLOW>.raw_alloc(layout, true) };
+		}
 		unsafe { self.raw_alloc(layout, true) }
 	}
 
@@ -1590,6 +1655,10 @@ unsafe impl<const NODE: u32> std::alloc::GlobalAlloc for NumaAlloc<NODE> {
 	unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
 		if layout.size() == 0 {
 			return;
+		}
+
+		if NODE == NODE_FAST && route_slow() {
+			return unsafe { std::alloc::GlobalAlloc::dealloc(&NumaAlloc::<NODE_SLOW>, ptr, layout) };
 		}
 
 		// The arena is recovered from the extent's own metadata, so the arena
@@ -1634,6 +1703,10 @@ unsafe impl<const NODE: u32> std::alloc::GlobalAlloc for NumaAlloc<NODE> {
 		layout: std::alloc::Layout,
 		new_size: usize,
 	) -> *mut u8 {
+		if NODE == NODE_FAST && route_slow() {
+			return unsafe { std::alloc::GlobalAlloc::realloc(&NumaAlloc::<NODE_SLOW>, ptr, layout, new_size) };
+		}
+
 		if layout.size() == 0 || new_size == 0 {
 			// Degenerate cases: fall back to the generic alloc/copy/free path
 			// rather than special-casing rallocx.
@@ -3019,6 +3092,34 @@ arena_large_mallocs={arena_mallocs} {}",
 		assert_eq!(node_of(ptr), n as i32, "a DRAM index block must be on node {n}");
 		unsafe { allocator_api2::alloc::Allocator::deallocate(&DramIndex, std::ptr::NonNull::new(ptr).unwrap(), layout) };
 		println!("DRAMINDEX test: node {n} ok (global allocator on node {})", fast_node_physical());
+	}
+
+	/// nfp: with PAPER_EVENTS_CXL=1, a global-allocator block made inside `with_slow_route` is on the slow node and
+	/// one made outside on the fast node. Skipped when unset.
+	#[test]
+	#[cfg(not(feature = "stock_jemalloc"))]
+	fn nfp_slow_route_moves_global_blocks_to_the_slow_node() {
+		if !events_cxl_on() {
+			println!("EVENTSCXL test skipped: PAPER_EVENTS_CXL unset");
+			return;
+		}
+		assert!(init_node(NODE_FAST) && init_node(NODE_SLOW));
+
+		let inside = with_slow_route(|| {
+			let mut v = vec![0u8; 1 << 20];
+			unsafe { std::ptr::write_volatile(v.as_mut_ptr(), 1u8) };
+			v
+		});
+		let n_in = node_of(inside.as_ptr());
+		with_slow_route(|| drop(inside));
+
+		let mut outside = vec![0u8; 1 << 20];
+		unsafe { std::ptr::write_volatile(outside.as_mut_ptr(), 1u8) };
+		let n_out = node_of(outside.as_ptr());
+
+		assert_eq!(n_in, physical_node(NODE_SLOW) as i32, "a block made in a slow route must be on the slow node");
+		assert_eq!(n_out, fast_node_physical() as i32, "a block made outside must be on the fast node");
+		println!("EVENTSCXL test: inside node {n_in}, outside node {n_out}");
 	}
 
 	/// The pieces `fast_node_physical` is built from. Node 0 exists and has

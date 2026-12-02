@@ -3819,6 +3819,11 @@ pub(crate) mod event_batch {
 
 	impl Batch {
 		fn flush(&mut self, why: &AtomicU64) {
+			// nfp: PAPER_EVENTS_CXL=1 -- the batch sent (and any copy made of it) comes from the slow pool.
+			crate::numa_alloc::with_slow_route(|| self.flush_inner(why))
+		}
+
+		fn flush_inner(&mut self, why: &AtomicU64) {
 			if self.gets.is_empty() {
 				return;
 			}
@@ -3876,7 +3881,8 @@ pub(crate) mod event_batch {
 
 				if batch.gets.capacity() < n {
 					let more = n - batch.gets.len();
-					batch.gets.reserve_exact(more);
+					// nfp: PAPER_EVENTS_CXL=1 -- the batch buffer comes from the slow pool.
+					crate::numa_alloc::with_slow_route(|| batch.gets.reserve_exact(more));
 				}
 
 				batch.gets.push((key, served));
