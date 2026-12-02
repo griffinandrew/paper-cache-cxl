@@ -118,6 +118,49 @@ pub(crate) fn demote_picked<K: Clone, V>(
 	true
 }
 
+/// ldg4: `demote_one`, answering the victim's value bytes (0 when its move was a no-op); `None` when the sample found
+/// nothing or the move budget is spent (`PAPER_LEDGER_ROOM=own`, `make_room_for_promotion`).
+pub(crate) fn demote_one_sized<K: Clone, V>(objects: &ObjectMapRef<K, V>, status: &StatusRef, n: usize) -> Option<i64> {
+	if !crate::mig_bw::has_budget() {
+		return None;
+	}
+
+	let picked = if sampled::s3() { s3_hot_victim(objects, n) } else { pick(objects, Tier::Fast, n, sampled::now()) };
+	let Some(victim) = picked else {
+		sampled::count(Stat::DemoteEmpty, 1);
+		return None;
+	};
+
+	demote_picked_sized(objects, status, victim)
+}
+
+/// ldg4: `demote_picked`, answering the victim's value bytes (0 when its move was a no-op); `None` when the move
+/// budget is spent.
+pub(crate) fn demote_picked_sized<K: Clone, V>(
+	objects: &ObjectMapRef<K, V>,
+	status: &StatusRef,
+	(key, rank, read): (HashedKey, u32, usize),
+) -> Option<i64> {
+	if !crate::mig_bw::has_budget() {
+		return None;
+	}
+
+	sampled::count(Stat::DemoteSamples, read as u64);
+
+	// Read and let go: the guard holds the shard's read lock, which the move's write lock would wait on.
+	let len = objects.get_ref(&key).map_or(0, |object| i64::from(object.value().len()));
+
+	if crate::worker::apply_migration_with(objects, key, Tier::Slow, status.migstats(), None) {
+		status.record_hybrid_demotion();
+		sampled::count(Stat::Demoted, 1);
+		sampled::note_demoted(sampled::since_from_rank(rank));
+		Some(len)
+	} else {
+		sampled::count(Stat::DemoteNoop, 1);
+		Some(0)
+	}
+}
+
 /// Evicts the slow tier's sampled oldest (the fast tier's when no slow row is found), as
 /// `PaperCache::sampled_evict_one`. `false` when the samples found nothing.
 pub(crate) fn evict_one<K: 'static + Eq + TypeSize, V>(
@@ -183,6 +226,7 @@ pub(crate) fn evict_one<K: 'static + Eq + TypeSize, V>(
 /// the fast tier: while the copy would put the fast tier over `fast_frac x eff`, demote; at most `max_per_set`.
 /// ldg2: answers whether the promotion goes -- false only when the ledger's victim comparison refuses it
 /// (`crate::ledger_victim`): then nothing was demoted for it.
+/// ldg4: with `PAPER_LEDGER_ROOM=own`, it also stops once its victims' value bytes cover the promoted value's.
 pub(crate) fn make_room_for_promotion<K: Clone, V>(objects: &ObjectMapRef<K, V>, status: &StatusRef, key: HashedKey) -> bool {
 	let Some(cfg) = sampled::config() else { return true };
 
@@ -232,19 +276,48 @@ pub(crate) fn make_room_for_promotion<K: Clone, V>(objects: &ObjectMapRef<K, V>,
 		first = picked;
 	}
 
+	// ldg4: with `PAPER_LEDGER_ROOM=own`, the loop also stops once its victims' bytes cover the promoted value's
+	// (`crate::ledger::room_done`): what the fixed placement's new sets push over the target stays theirs.
+	let own = crate::ledger::room_own();
+	let mut freed = 0i64;
+	let mut demoted = 0u64;
+
 	for _ in 0..cfg.max_per_set {
 		// ldg: a demotion for this room is timed into the promotion's cost (`crate::ledger::time_room`; off: the call).
 		// ldg2: the first is the victim the comparison picked, when it did.
-		if crate::phys::fast_bytes_signed() + value <= target
-			|| !crate::ledger::time_room(|| match first.take() {
-				Some(victim) => demote_picked(objects, status, victim),
-				None => demote_one(objects, status, cfg.n),
-			})
-		{
+		if crate::ledger::room_done(crate::phys::fast_bytes_signed(), value, target, own, freed) {
 			break;
 		}
 
+		let went = if own {
+			let mut got = None;
+			let went = crate::ledger::time_room(|| {
+				got = match first.take() {
+					Some(victim) => demote_picked_sized(objects, status, victim),
+					None => demote_one_sized(objects, status, cfg.n),
+				};
+				got.is_some()
+			});
+
+			freed += got.unwrap_or(0);
+			went
+		} else {
+			crate::ledger::time_room(|| match first.take() {
+				Some(victim) => demote_picked(objects, status, victim),
+				None => demote_one(objects, status, cfg.n),
+			})
+		};
+
+		if !went {
+			break;
+		}
+
+		demoted += 1;
 		sampled::count(Stat::PromoterDemoted, 1);
+	}
+
+	if own {
+		crate::ledger::note_room(demoted, freed, value);
 	}
 
 	true

@@ -49,6 +49,13 @@
 //! (value + 128 B per hit), rounded to the nearest tick, at most the fast tier's life -- the LLC churns with every
 //! hit's copy, not with the fast tier's turnover.
 //!
+//! ldg4 (ledger v2), each switch off by default: `PAPER_LEDGER_ROOM=own`: a promotion's room demotes only until its
+//! victims' value bytes cover the promoted value's (or the fast tier is under its target, as before), at most
+//! `max_per_set`; what the fixed placement's new sets push over the target is no longer demoted, and charged, by
+//! promotions. `PAPER_LEDGER_EXPLORE_BACKOFF=1`: a class at k = 4 explores one in `EXPLORE_DIV[class]` of its R = 3
+//! slow hits, which doubles each time a judgment keeps it at 4 (at most `EXPLORE_MAX`) and goes back to `EXPLORE`
+//! when the class turns on.
+//!
 //! ldg2: COST MODES (`PAPER_LEDGER_COST`, `crate::ledger_cost`): `full` (the measured time, as above), `busy` (x w
 //! from the process's CPUs' busy fraction over the epoch), `budget` (a token bucket of move time; promotions within it
 //! cost 0). THE VICTIM COMPARISON (`PAPER_LEDGER_VICTIM=1`, `crate::ledger_victim`): a promotion that needs room goes
@@ -84,6 +91,79 @@ pub const K0: u8 = 2;
 pub const K_NEVER: u8 = 4;
 /// At k = 4, one in this many of a thread's slow hits with R = 3 in the class promotes.
 pub const EXPLORE: u32 = 64;
+/// ldg4: the exploration backoff's slowest rate (`PAPER_LEDGER_EXPLORE_BACKOFF=1`): one in this many.
+pub const EXPLORE_MAX: u32 = 8192;
+/// ldg4: each class's exploration divisor under the backoff (`EXPLORE` without it).
+static EXPLORE_DIV: [AtomicU32; CLASSES] = [const { AtomicU32::new(EXPLORE) }; CLASSES];
+/// ldg4: the own-bytes room's counts (`PAPER_LEDGER_ROOM=own`): room calls that demoted, their demotions, those whose
+/// victims covered the promoted bytes, the victims' bytes and the promoted values' bytes.
+static ROOM_CALLS: AtomicU64 = AtomicU64::new(0);
+static ROOM_DEMOTED: AtomicU64 = AtomicU64::new(0);
+static ROOM_COVERED: AtomicU64 = AtomicU64::new(0);
+static ROOM_FREED: AtomicU64 = AtomicU64::new(0);
+static ROOM_WANTED: AtomicU64 = AtomicU64::new(0);
+
+/// ldg4: whether a promotion's room stops once its victims cover its own bytes (`PAPER_LEDGER_ROOM=own`): one load
+/// after the first call; never without the ledger.
+#[inline]
+pub fn room_own() -> bool {
+	static R: OnceLock<bool> = OnceLock::new();
+
+	*R.get_or_init(|| on() && room_own_env())
+}
+
+/// ldg4: `PAPER_LEDGER_ROOM=own` as set (read once by `room_own`, and by `config` for its line).
+fn room_own_env() -> bool {
+	std::env::var("PAPER_LEDGER_ROOM").is_ok_and(|v| v.trim().eq_ignore_ascii_case("own"))
+}
+
+/// ldg4: whether an off class's exploration backs off (`PAPER_LEDGER_EXPLORE_BACKOFF=1`): one load after the first
+/// call; never without the ledger.
+#[inline]
+pub fn backoff() -> bool {
+	static B: OnceLock<bool> = OnceLock::new();
+
+	*B.get_or_init(|| on() && set("PAPER_LEDGER_EXPLORE_BACKOFF"))
+}
+
+/// ldg4: one in how many of class `c`'s R = 3 slow hits explore at k = 4: `EXPLORE`, or its backoff's divisor.
+#[inline]
+fn explore_every(c: usize) -> u32 {
+	if backoff() { EXPLORE_DIV[c].load(Relaxed) } else { EXPLORE }
+}
+
+/// ldg4: a class's exploration divisor after a judgment took it from `k` to `next`: back to `EXPLORE` once on
+/// (`next` under 4); doubled, at most `EXPLORE_MAX`, when it was off and stays off; else as it was (`div`).
+pub fn backoff_next(k: u8, next: u8, div: u32) -> u32 {
+	if next < K_NEVER {
+		EXPLORE
+	} else if k == K_NEVER {
+		div.saturating_mul(2).clamp(EXPLORE, EXPLORE_MAX)
+	} else {
+		div
+	}
+}
+
+/// ldg4: whether a promotion's room loop stops before its next demotion: the fast tier would hold the promoted
+/// `value` within `target` (as before), or, with the own-bytes room (`own`), the victims' `freed` bytes cover it.
+#[inline]
+pub fn room_done(fast: i64, value: i64, target: i64, own: bool, freed: i64) -> bool {
+	fast + value <= target || (own && freed >= value)
+}
+
+/// ldg4: one own-bytes room call's demotions and bytes (`sampled_room::make_room_for_promotion`); a call that
+/// demoted nothing is not counted.
+pub fn note_room(demoted: u64, freed: i64, value: i64) {
+	if demoted == 0 {
+		return;
+	}
+
+	ROOM_CALLS.fetch_add(1, Relaxed);
+	ROOM_DEMOTED.fetch_add(demoted, Relaxed);
+	ROOM_COVERED.fetch_add(u64::from(freed >= value), Relaxed);
+	ROOM_FREED.fetch_add(freed.max(0) as u64, Relaxed);
+	ROOM_WANTED.fetch_add(value.max(0) as u64, Relaxed);
+}
 /// A class's window is judged once it holds this many promotions.
 pub const MIN_PROMOS: u64 = 200;
 /// A class's S is measured once each tier has this many timed hits in it.
@@ -188,6 +268,13 @@ pub fn config() -> Option<&'static Config> {
 				crate::sampled::Promote::Second => "second",
 				crate::sampled::Promote::Gap => "gap",
 			}
+		);
+
+		// ldg4: ledger v2's switches (`room_own`, `backoff`).
+		eprintln!(
+			"LEDGER v2 on: room={} explore_backoff={} explore=1/{EXPLORE}..1/{EXPLORE_MAX}",
+			if room_own_env() { "own" } else { "target" },
+			u8::from(set("PAPER_LEDGER_EXPLORE_BACKOFF"))
 		);
 
 		// ldg2: the cost mode's and the victim comparison's settings (`crate::ledger_cost`, `crate::ledger_victim`).
@@ -465,6 +552,12 @@ pub enum Gate {
 /// `EXPLORE`-th slow hit with R = 3 since the last (`explore_n`, the thread's count for the class) explores.
 #[inline]
 pub fn gate(k: u8, r: u32, explore_n: &mut u32) -> Gate {
+	gate_with(k, r, explore_n, EXPLORE)
+}
+
+/// ldg4: `gate` with one in `every` R = 3 slow hits exploring at k = 4 (the backoff's divisor).
+#[inline]
+pub fn gate_with(k: u8, r: u32, explore_n: &mut u32, every: u32) -> Gate {
 	if k < K_NEVER {
 		return if r >= u32::from(k) { Gate::Admit } else { Gate::Refuse };
 	}
@@ -475,7 +568,7 @@ pub fn gate(k: u8, r: u32, explore_n: &mut u32) -> Gate {
 
 	*explore_n += 1;
 
-	if *explore_n >= EXPLORE {
+	if *explore_n >= every {
 		*explore_n = 0;
 		Gate::Explore
 	} else {
@@ -716,7 +809,7 @@ pub fn admits() -> bool {
 	let k = K[c].load(Relaxed);
 	let mut g = EXPLORE_N.with(|n| {
 		let mut x = n[c].get();
-		let g = gate(k, r, &mut x);
+		let g = gate_with(k, r, &mut x, explore_every(c));
 
 		n[c].set(x);
 		g
@@ -947,6 +1040,16 @@ pub fn epoch() {
 
 		JUDGED[c].fetch_add(1, Relaxed);
 
+		// ldg4: the exploration backoff (`backoff_next`).
+		if backoff() {
+			let div = EXPLORE_DIV[c].load(Relaxed);
+			let new = backoff_next(k, next, div);
+
+			if new != div {
+				EXPLORE_DIV[c].store(new, Relaxed);
+			}
+		}
+
 		if next != k {
 			K[c].store(next, Relaxed);
 			K_CHANGES[c].fetch_add(1, Relaxed);
@@ -1038,6 +1141,26 @@ pub fn dump() {
 			if n == 0 { 0.0 } else { TL_SUM_US.load(Relaxed) as f64 / n as f64 },
 			TOUCHED.load(Relaxed) as f64 / 1_073_741_824.0
 		);
+	}
+
+	// ldg4: the own-bytes room's counts and the backoff's divisors.
+	if room_own() {
+		let calls = ROOM_CALLS.load(Relaxed);
+		let demoted = ROOM_DEMOTED.load(Relaxed);
+
+		eprintln!(
+			"LEDGER_ROOM mode=own calls={calls} demoted={demoted} per_call={:.2} covered={} freed_mib={:.1} wanted_mib={:.1}",
+			if calls == 0 { 0.0 } else { demoted as f64 / calls as f64 },
+			ROOM_COVERED.load(Relaxed),
+			ROOM_FREED.load(Relaxed) as f64 / 1_048_576.0,
+			ROOM_WANTED.load(Relaxed) as f64 / 1_048_576.0
+		);
+	}
+
+	if backoff() {
+		let divs: Vec<String> = EXPLORE_DIV.iter().map(|d| d.load(Relaxed).to_string()).collect();
+
+		eprintln!("LEDGER_EXPLORE backoff=1 max={EXPLORE_MAX} div={}", divs.join(","));
 	}
 
 	let life = crate::sampled::dram_life();
@@ -1363,5 +1486,65 @@ mod ldg3_tests {
 	fn ldg3_tl_bytes_off_without_the_env() {
 		// No PAPER_LEDGER / PAPER_LEDGER_WARM / PAPER_LEDGER_WARM_TL in the test environment.
 		assert!(!super::tl_bytes());
+	}
+}
+
+#[cfg(test)]
+mod ldg4_tests {
+	use super::{EXPLORE, EXPLORE_MAX, Gate, backoff_next, gate_with, room_done};
+
+	#[test]
+	fn ldg4_backoff_doubles_while_off_and_resets_when_on() {
+		// Off and judged off again: doubles, at most EXPLORE_MAX.
+		assert_eq!(backoff_next(4, 4, EXPLORE), 2 * EXPLORE);
+		assert_eq!(backoff_next(4, 4, 4096), 8192);
+		assert_eq!(backoff_next(4, 4, EXPLORE_MAX), EXPLORE_MAX);
+		assert_eq!(backoff_next(4, 4, 6000), EXPLORE_MAX);
+		// Turning on, or judged while on: back to EXPLORE.
+		assert_eq!(backoff_next(4, 3, 1024), EXPLORE);
+		assert_eq!(backoff_next(2, 1, 256), EXPLORE);
+		// Just turned off: as it was.
+		assert_eq!(backoff_next(3, 4, EXPLORE), EXPLORE);
+		// From 1/64 to 1/8192 in seven judgments.
+		let mut d = EXPLORE;
+
+		for _ in 0..7 {
+			d = backoff_next(4, 4, d);
+		}
+
+		assert_eq!(d, EXPLORE_MAX);
+	}
+
+	#[test]
+	fn ldg4_gate_with_explores_one_in_every() {
+		let mut n = 0;
+		let explored = (0..1280).filter(|_| gate_with(4, 3, &mut n, 128) == Gate::Explore).count();
+
+		assert_eq!(explored, 10);
+
+		// R under 3 never explores; under k = 4 the gate is r >= k, whatever the divisor.
+		let mut n = 0;
+
+		assert!((0..1000).all(|_| gate_with(4, 2, &mut n, 1) == Gate::Refuse));
+		assert_eq!(gate_with(2, 2, &mut n, EXPLORE_MAX), Gate::Admit);
+		assert_eq!(gate_with(3, 2, &mut n, EXPLORE_MAX), Gate::Refuse);
+	}
+
+	#[test]
+	fn ldg4_room_done_by_target_or_own_bytes() {
+		// Within the target: done, either rule.
+		assert!(room_done(900, 100, 1000, false, 0));
+		assert!(room_done(900, 100, 1000, true, 0));
+		// Over it: the target rule goes on; the own rule stops once the victims cover the value.
+		assert!(!room_done(2000, 100, 1000, false, 500));
+		assert!(room_done(2000, 100, 1000, true, 100));
+		assert!(!room_done(2000, 100, 1000, true, 99));
+	}
+
+	#[test]
+	fn ldg4_off_without_the_env() {
+		// No PAPER_LEDGER / PAPER_LEDGER_ROOM / PAPER_LEDGER_EXPLORE_BACKOFF in the test environment.
+		assert!(!super::room_own());
+		assert!(!super::backoff());
 	}
 }
