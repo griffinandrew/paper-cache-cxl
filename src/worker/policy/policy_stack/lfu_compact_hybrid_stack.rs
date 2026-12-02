@@ -1771,6 +1771,7 @@ mod tests {
 			let mut split = LfuCompactHybridStack::<ArenaFrequencyChain>::with_scope(fast, EvictionScope::Global)
 				.with_shared_overhead(overhead);
 			let mut one = LfuCompactHybridStack::new_global(fast).with_shared_overhead(overhead);
+			one.chain = BoundaryChain::with_decay(0);
 			let keys = 20 + seed * 9;
 
 			for step in 0..30_000 {
@@ -1826,6 +1827,97 @@ mod tests {
 		}
 	}
 
+	lfu_chain_by_inherent_methods!(crate::worker::policy::policy_stack::boundary_chain::reference::Reference);
+
+	/// Decay through the whole stack: the global stack over `BoundaryChain`
+	/// with decay against the same stack over the plain reference order with
+	/// the same decay (`boundary_chain::reference::Reference`), driven by the
+	/// history above -- with halvings by the trigger (factor 1 and 3) and at
+	/// random between steps. Every victim, migration, demotion count, gauge,
+	/// latch, credit, tier, payload and the whole order agree step by step,
+	/// and the chain's own invariants hold.
+	#[test]
+	fn decay_through_the_global_stack_matches_the_reference_order() {
+		use crate::worker::policy::policy_stack::boundary_chain::reference::Reference;
+
+		for factor in [1u64, 3] {
+			for seed in 1..=8u64 {
+				let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+				let fast: CacheSize = 300 + seed * 41;
+				let total = fast * 4;
+				let overhead = if seed % 3 == 0 { 3 } else { 0 };
+
+				let mut want = LfuCompactHybridStack::<Reference>::with_scope(fast, EvictionScope::Global)
+					.with_shared_overhead(overhead);
+				want.chain = Reference::with_decay(factor);
+				let mut one = LfuCompactHybridStack::new_global(fast).with_shared_overhead(overhead);
+				one.chain = BoundaryChain::with_decay(factor);
+				let keys = 20 + seed * 9;
+
+				for step in 0..30_000 {
+					let key = rng(&mut state) % keys + 1;
+					let op = rng(&mut state) % 100;
+					let at = format!("factor {factor} seed {seed} step {step}");
+
+					match op {
+						0..=34 => {
+							let size = (match rng(&mut state) % 40 {
+								0 => fast + 1 + rng(&mut state) % 200,
+								_ => 1 + rng(&mut state) % 90,
+							}) as ObjectSize;
+
+							want.insert(key, size);
+							one.insert(key, size);
+						},
+
+						35..=86 => { want.update(key); one.update(key); },
+						87..=92 => { want.remove(key); one.remove(key); },
+
+						93..=94 => {
+							let size = fast * (40 + rng(&mut state) % 120) / 100;
+							want.resize_fast_tier(size);
+							one.resize_fast_tier(size);
+						},
+
+						95..=96 => { want.chain.decay(); one.chain.decay(); },
+						97 if rng(&mut state) % 40 == 0 => { want.clear(); one.clear(); },
+						_ => {},
+					}
+
+					while want.fast_bytes_used() + want.slow_bytes_used() > total {
+						let victim = want.evict_one();
+						assert_eq!(victim, one.evict_one(), "{at}: victim");
+
+						if victim.is_none() {
+							break;
+						}
+					}
+
+					assert_eq!(want.drain_tier_migrations(), one.drain_tier_migrations(), "{at}: migrations");
+					assert_eq!(want.drain_demotions(), one.drain_demotions(), "{at}: demotions");
+					assert_eq!(
+						(want.fast_bytes_used(), want.slow_bytes_used(), want.fast_object_count(), want.slow_object_count()),
+						(one.fast_bytes_used(), one.slow_bytes_used(), one.fast_object_count(), one.slow_object_count()),
+						"{at}: gauges",
+					);
+					assert_eq!(want.admission_latched(), one.admission_latched(), "{at}: latch");
+					assert_eq!(want.refill_credit(), one.refill_credit(), "{at}: credit");
+					assert_eq!(want.tier_of(key), one.tier_of(key), "{at}: tier");
+
+					let order: Vec<_> = want.chain.order.iter().map(|e| (e.0, e.1, e.2)).collect();
+					assert_eq!(order, one.chain.order(), "{at}: order");
+					assert_eq!(want.chain.decays(), one.chain.decays(), "{at}: halvings");
+
+					let project = |p: Option<NodePayload>| p.map(|p| (p.size, p.freq, p.tier, p.dram_resident));
+					assert_eq!(project(want.chain.get(key)), project(one.chain.get(key)), "{at}: payload");
+					one.chain.check();
+				}
+
+				assert!(want.chain.triggered >= 10, "factor {factor} seed {seed}: the trigger fired only {} times", want.chain.triggered);
+			}
+		}
+	}
+
 	/// Moving-mode micro-benchmark: the global stack over one chain
 	/// (`PAPER_LFU_CHAIN=split` for `ArenaFrequencyChain`, `boundary` for
 	/// `BoundaryChain`) replaying a Twitter v2 trace's keys and key+value
@@ -1837,7 +1929,10 @@ mod tests {
 	/// of every victim and migration: equal digests across the two arms mean
 	/// the same decisions. Run with `PAPER_BUMP_TRACE=<cluster.bin>
 	/// PAPER_BUMP_LIMIT=<records> PAPER_LFU_CHAIN=<arm> cargo test --release --
-	/// --ignored global_stack_cost_on_a_trace --nocapture`.
+	/// --ignored global_stack_cost_on_a_trace --nocapture`. `fast_hits` counts
+	/// the hits on a key that was fast when it was hit. With
+	/// `PAPER_LFU_DECAY=<k>` the boundary arm halves (see `BoundaryChain`) and
+	/// prints its halvings.
 	#[test]
 	#[ignore]
 	fn global_stack_cost_on_a_trace() {
@@ -1860,28 +1955,35 @@ mod tests {
 		eprintln!("GLOBALBENCH parsed {} records in {:.1}s; key+value wss={} fast={} total={} arm={}", records.len(), t.elapsed().as_secs_f64(), wss, fast, total, arm);
 
 		match arm.as_str() {
-			"split" => replay(LfuCompactHybridStack::<ArenaFrequencyChain>::with_scope(fast, EvictionScope::Global), &records, total, &arm),
-			"boundary" => replay(LfuCompactHybridStack::new_global(fast), &records, total, &arm),
+			"split" => { replay(LfuCompactHybridStack::<ArenaFrequencyChain>::with_scope(fast, EvictionScope::Global), &records, total, &arm); },
+			"boundary" => {
+				let stack = replay(LfuCompactHybridStack::new_global(fast), &records, total, &arm);
+				eprintln!("GLOBALBENCH {arm} decays={}", stack.chain.decays());
+			},
 			other => panic!("PAPER_LFU_CHAIN={other}: split or boundary"),
 		}
 	}
 
-	fn replay<C: LfuChain>(mut stack: LfuCompactHybridStack<C>, records: &[(HashedKey, u32)], total: CacheSize, arm: &str) {
+	fn replay<C: LfuChain>(mut stack: LfuCompactHybridStack<C>, records: &[(HashedKey, u32)], total: CacheSize, arm: &str) -> LfuCompactHybridStack<C> {
 		use std::time::Instant;
 
 		let mix = |digest: u64, x: u64| (digest ^ x).wrapping_mul(0x0000_0100_0000_01B3);
 		let mut digest = 0xCBF2_9CE4_8422_2325u64;
-		let (mut hits, mut evictions, mut to_fast, mut to_slow, mut demotions) = (0u64, 0u64, 0u64, 0u64, 0u64);
+		let (mut hits, mut fast_hits, mut evictions, mut to_fast, mut to_slow, mut demotions) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
 		let segment = records.len().div_ceil(8).max(1);
 		let start = Instant::now();
 		let mut seg_start = start;
 
 		for (i, &(key, size)) in records.iter().enumerate() {
-			if stack.contains(key) {
-				hits += 1;
-				stack.update(key);
-			} else {
-				stack.insert(key, size as ObjectSize);
+			// One probe, as `contains` was: the tier says whether it is a hit.
+			match stack.tier_of(key) {
+				Some(tier) => {
+					hits += 1;
+					fast_hits += (tier == Tier::Fast) as u64;
+					stack.update(key);
+				},
+
+				None => stack.insert(key, size as ObjectSize),
 			}
 
 			while stack.fast_used + stack.slow_used > total {
@@ -1919,11 +2021,12 @@ mod tests {
 
 		let elapsed = start.elapsed();
 		eprintln!(
-			"GLOBALBENCH {arm} total records={} ns/record={:.1} secs={:.2} hits={} evictions={} to_fast={} to_slow={} demotions={} fast_keys={} slow_keys={} fast_used={} slow_used={} allocated_bytes={} digest={:016x}",
+			"GLOBALBENCH {arm} total records={} ns/record={:.1} secs={:.2} hits={} fast_hits={} evictions={} to_fast={} to_slow={} demotions={} fast_keys={} slow_keys={} fast_used={} slow_used={} allocated_bytes={} digest={:016x}",
 			records.len(),
 			elapsed.as_nanos() as f64 / records.len() as f64,
 			elapsed.as_secs_f64(),
 			hits,
+			fast_hits,
 			evictions,
 			to_fast,
 			to_slow,
@@ -1935,5 +2038,7 @@ mod tests {
 			stack.chain.allocated_bytes(),
 			digest,
 		);
+
+		stack
 	}
 }
