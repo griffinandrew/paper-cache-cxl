@@ -3782,6 +3782,8 @@ crate::mig_bw::dump();
 							crate::ledger::dump();
 							// lct: time-based tiering's summary (`crate::lct`; nothing unless PAPER_LCT or PAPER_LCT_STATS took).
 							crate::lct::dump();
+							// lcb: the band's summary (`crate::band`; nothing unless a band took).
+							crate::band::dump();
 						}
 
 						#[cfg(feature = "hybrid_cache_common")]

@@ -346,7 +346,8 @@ pub(crate) fn bg_pass<K: 'static + Eq + TypeSize + Clone, V>(
 		did += k;
 	}
 
-	if cfg.bg_fast_low > 0.0 && !cfg.fixed {
+	// lcb: under fixed placement too when the band asks for it (`crate::band::bg_demote`, PAPER_BAND_BG_DEMOTE=1).
+	if cfg.bg_fast_low > 0.0 && (!cfg.fixed || crate::band::bg_demote()) {
 		let low = fast_mark(status, cfg.bg_fast_low);
 		let mut k = 0;
 
@@ -355,6 +356,10 @@ pub(crate) fn bg_pass<K: 'static + Eq + TypeSize + Clone, V>(
 		}
 
 		sampled::count(Stat::BgDemoted, k as u64);
+
+		if cfg.fixed {
+			crate::band::note_bg_demoted(k as u64);
+		}
 		did += k;
 	}
 

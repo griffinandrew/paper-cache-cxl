@@ -230,6 +230,8 @@ pub mod ledger_victim;
 
 // SCRATCH (bp-promoload, lct): time-based tiering on a logical clock (off unless PAPER_LCT=1 or PAPER_LCT_STATS=1).
 pub mod lct;
+// lcb: a promotions-only band for fixed placement (PAPER_BAND_SET_FRAC, PAPER_BAND_BG_DEMOTE; off by default).
+pub mod band;
 
 // SCRATCH (bp-promoload, mr): sampled tiering's room off the set path.
 #[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
@@ -2697,7 +2699,8 @@ where
 			0 => self.status.whole_fast_tier_capacity() as u64,
 			eff => eff,
 		};
-		let target = (eff as f64 * cfg.fast_frac) as i64;
+		// lcb: the SET line -- the band's when one is on (`crate::band`, PAPER_BAND_SET_FRAC), else fast_frac.
+		let target = (eff as f64 * crate::band::set_frac(cfg.fast_frac)) as i64;
 		let value = sizes.value as i64;
 		let lct = crate::lct::active();
 
@@ -2717,6 +2720,8 @@ where
 			crate::lct::note_set(false, true);
 		}
 
+		// lcb: a slow SET under a band, and whether the band alone sent it slow (`crate::band`; off: nothing).
+		crate::band::note_slow_set(eff, value);
 		sampled::count(Stat::StaticSlowSets, 1);
 		Tier::Slow
 	}
