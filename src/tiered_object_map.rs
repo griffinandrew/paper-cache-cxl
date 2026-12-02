@@ -1038,6 +1038,10 @@ struct ShardCounters {
 	conflicts: AtomicU64,
 	lazy_demotions: AtomicU64,
 	rewanted: AtomicU64,
+	/// rs2: rows put in their second line; lookups that read the second line, and found the row there.
+	sa_second_placed: AtomicU64,
+	sa_line2_probes: AtomicU64,
+	sa_second_hits: AtomicU64,
 }
 
 #[inline]
@@ -1384,7 +1388,18 @@ impl<K, V> Shard<K, V> {
 	fn lookup(&self, key: HashedKey, count: bool) -> Option<(Found, &Object<K, V>)> {
 		// rsa: the set-associative DRAM rows: the key's one line (4 ways), then the CXL table.
 		if let Some(sa) = self.sa.as_deref() {
-			if let Some((line, way)) = sa.find(key) {
+			// rs2: with two choices a key missing from its first line is looked for in its second.
+			let (at, second) = sa.find_probe(key);
+
+			if count && second {
+				bump(&self.counters.sa_line2_probes);
+
+				if at.is_some() {
+					bump(&self.counters.sa_second_hits);
+				}
+			}
+
+			if let Some((line, way)) = at {
 				#[cfg(feature = "get_stages")]
 				crate::get_stages::mark(crate::get_stages::FAST_PROBE);
 
@@ -2090,6 +2105,8 @@ pub struct TieredObjectMap<K, V> {
 	rp_rows: u64,
 	/// rsa: lines a shard of the set-associative DRAM table (0: none).
 	sa_lines: usize,
+	/// rs2: candidate lines a key has in the SA table (1 or 2).
+	sa_choices: usize,
 }
 
 /// What [`TieredObjectMap::audit`] found: rows per table, and the rows filed
@@ -2322,6 +2339,12 @@ pub struct SplitStats {
 	pub lazy_demotions: u64,
 	pub rewanted: u64,
 	pub conflict_keys: u64,
+	/// rs2: candidate lines a key has (1 or 2); rows put in their second line; lookups that read the second line,
+	/// and those that found their row there.
+	pub sa_choices: u64,
+	pub sa_second_placed: u64,
+	pub sa_line2_probes: u64,
+	pub sa_second_hits: u64,
 }
 
 impl SplitStats {
@@ -2388,6 +2411,8 @@ impl<K, V> TieredObjectMap<K, V> {
 		let rp = row_policy::row_policy_for(&config, copy_lines, amount, rp_asked, env);
 		// rsa: the SA table asked (lines a shard): stack only, refused (no policy at all) otherwise.
 		let (rp, sa_lines) = row_sa::sa_for::<K, V>(rp, sa_asked, amount);
+		// rs2: the SA table's candidate lines a key (`SPLIT_SA_CHOICES`).
+		let sa_choices = row_sa::choices_for(sa_lines);
 
 		let fast_bytes = Arc::new(AtomicI64::new(0));
 		let slow_bytes = Arc::new(AtomicI64::new(0));
@@ -2405,7 +2430,7 @@ impl<K, V> TieredObjectMap<K, V> {
 				}
 
 				if sa_lines != 0 {
-					shard.sa_install(sa_lines);
+					shard.sa_install(sa_lines, sa_choices);
 				}
 
 				let copy_base = if copy_lines == 0 { 0 } else { shard.copy.as_ptr() as usize };
@@ -2442,6 +2467,7 @@ impl<K, V> TieredObjectMap<K, V> {
 			copy_bits: copy_lines.max(1).trailing_zeros(),
 			rp_kind: rp.map(|(kind, _, _)| kind),
 			sa_lines,
+			sa_choices,
 			rp_rows: rp.map_or(0, |(_, rows, _)| rows),
 		};
 
@@ -3003,7 +3029,14 @@ impl<K, V> TieredObjectMap<K, V> {
 
 		// rsa: the key's set-associative DRAM line, its address exact, also before the lock.
 		if self.sa_lines != 0 {
-			crate::read_path::prefetch_lines(slot.sa_base + copy_index_of(key, self.sa_lines) * 64, 1);
+			// rs2: and its second line, with two choices.
+			let (first, second) = row_sa::lines_of(key, self.sa_lines, self.sa_choices);
+
+			crate::read_path::prefetch_lines(slot.sa_base + first * 64, 1);
+
+			if let Some(second) = second {
+				crate::read_path::prefetch_lines(slot.sa_base + second * 64, 1);
+			}
 		}
 
 		&slot.lock
@@ -3782,6 +3815,7 @@ impl<K, V> TieredObjectMap<K, V> {
 			// rsa: the set-associative DRAM rows.
 			if let Some(sa) = shard.sa.as_deref() {
 				stats.sa_lines += sa.line_count() as u64;
+				stats.sa_choices = sa.choices as u64;
 				stats.sa_ways += (sa.line_count() * row_sa::SA_WAYS) as u64;
 				stats.sa_bytes += sa.bytes();
 				stats.ways_used += sa.len as u64;
@@ -3801,6 +3835,9 @@ impl<K, V> TieredObjectMap<K, V> {
 			stats.conflicts += get(&counters.conflicts);
 			stats.lazy_demotions += get(&counters.lazy_demotions);
 			stats.rewanted += get(&counters.rewanted);
+			stats.sa_second_placed += get(&counters.sa_second_placed);
+			stats.sa_line2_probes += get(&counters.sa_line2_probes);
+			stats.sa_second_hits += get(&counters.sa_second_hits);
 		}
 
 		stats.conflict_keys = row_sa::hll_estimate(&conflicted);

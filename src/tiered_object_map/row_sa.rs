@@ -48,6 +48,44 @@ const SA_EMPTY: HashedKey = 0;
 /// The stack's budget: this share of the ways.
 pub const SA_STACK_SHARE: f64 = 0.85;
 
+/// rs2: the second line's multiplier (independent of `copy_index_of`'s).
+const SA_SECOND_MUL: u64 = 0xC2B2_AE3D_27D4_EB4F;
+
+/// rs2: `SPLIT_SA_CHOICES` (1 or 2; unset: 1), read once: the candidate lines a key has.
+pub(crate) fn sa_choices_env() -> usize {
+	static N: OnceLock<usize> = OnceLock::new();
+
+	*N.get_or_init(|| match std::env::var("SPLIT_SA_CHOICES").ok().map(|v| v.trim().to_owned()).as_deref() {
+		None | Some("") | Some("1") => 1,
+		Some("2") => 2,
+		Some(other) => panic!("SPLIT_SA_CHOICES: 1 or 2, not {other}"),
+	})
+}
+
+/// rs2: the choices a table of `lines` lines runs: the environment's, and 1 under two lines.
+pub(super) fn choices_for(lines: usize) -> usize {
+	if lines >= 2 { sa_choices_env() } else { 1 }
+}
+
+/// rs2: `key`'s candidate lines of `lines`: the multiply-shift line, and (two choices) a second one from an
+/// independent multiplier, moved to the next line when it is the first.
+#[inline]
+pub(super) fn lines_of(key: HashedKey, lines: usize, choices: usize) -> (usize, Option<usize>) {
+	let first = copy_index_of(key, lines);
+
+	if choices < 2 || lines < 2 {
+		return (first, None);
+	}
+
+	let mut second = ((u128::from(key.wrapping_mul(SA_SECOND_MUL)) * lines as u128) >> 64) as usize;
+
+	if second == first {
+		second = if first + 1 == lines { 0 } else { first + 1 };
+	}
+
+	(first, Some(second))
+}
+
 /// HyperLogLog registers a shard (distinct conflicted keys).
 const HLL_BITS: u32 = 10;
 const HLL_M: usize = 1 << HLL_BITS;
@@ -118,9 +156,10 @@ pub(super) fn announce_sa<K, V>(map: &TieredObjectMap<K, V>, rows: u64, lines: u
 	SAID.call_once(|| {
 		let shards = map.shards.len();
 		let bytes = map.shards[0].0.lock.read().sa.as_deref().map_or(0, SaTable::bytes);
+		let choices = map.shards[0].0.lock.read().sa.as_deref().map_or(1, |sa| sa.choices);
 
 		eprintln!(
-			"ROWSA on: policy=stack lines_per_shard={lines} shards={shards} ways={} line_bytes={} table_bytes={} ({:.2} B/way with the wanted bits, hands and conflict registers; {SA_WAYS} ways of 16-byte rows a 64-byte line, allocated once, never resized) stack_rows={rows} (ways x {SA_STACK_SHARE}: the rest spare for conflicts)",
+			"ROWSA on: policy=stack lines_per_shard={lines} shards={shards} choices={choices} ways={} line_bytes={} table_bytes={} ({:.2} B/way with the wanted bits, hands and conflict registers; {SA_WAYS} ways of 16-byte rows a 64-byte line, allocated once, never resized) stack_rows={rows} (ways x {SA_STACK_SHARE}: the rest spare for conflicts)",
 			lines * SA_WAYS * shards,
 			lines * 64 * shards,
 			bytes as usize * shards,
@@ -138,12 +177,14 @@ pub(super) struct SaTable<K, V> {
 	hands: DramVec<u8>,
 	/// Ways holding a row.
 	pub(super) len: usize,
+	/// rs2: candidate lines a key has (1, or 2 with `SPLIT_SA_CHOICES=2`).
+	pub(super) choices: usize,
 	/// HyperLogLog registers of the conflicted keys.
 	hll: DramVec<u8>,
 }
 
 impl<K, V> SaTable<K, V> {
-	fn new(dram: &Counted<Global>, lines: usize) -> Self {
+	fn new(dram: &Counted<Global>, lines: usize, choices: usize) -> Self {
 		let mut array = DramVec::with_capacity_in(lines, dram.clone());
 
 		for _ in 0..lines {
@@ -159,7 +200,7 @@ impl<K, V> SaTable<K, V> {
 		let mut hll = DramVec::with_capacity_in(HLL_M, dram.clone());
 		hll.resize(HLL_M, 0);
 
-		SaTable { lines: array, wanted, hands, len: 0, hll }
+		SaTable { lines: array, wanted, hands, len: 0, choices: if lines >= 2 { choices.clamp(1, 2) } else { 1 }, hll }
 	}
 
 	/// The first line's address (fixed for the table's life).
@@ -172,20 +213,33 @@ impl<K, V> SaTable<K, V> {
 	}
 
 	#[inline]
+	#[allow(dead_code, reason = "rs2: placement goes by `lines_of`")]
 	pub(super) fn line_of(&self, key: HashedKey) -> usize {
 		copy_index_of(key, self.lines.len())
 	}
 
-	/// `key`'s line and way, if a way holds it.
+	/// `key`'s line and way, if a way of its candidate lines holds it.
 	#[inline]
 	pub(super) fn find(&self, key: HashedKey) -> Option<(usize, usize)> {
+		self.find_probe(key).0
+	}
+
+	/// rs2: `find`, and whether it read the second line (the first did not hold the key).
+	#[inline]
+	pub(super) fn find_probe(&self, key: HashedKey) -> (Option<(usize, usize)>, bool) {
 		if key == SA_EMPTY {
-			return None;
+			return (None, false);
 		}
 
-		let line = self.line_of(key);
+		let (first, second) = lines_of(key, self.lines.len(), self.choices);
 
-		self.lines[line].ways.iter().position(|way| way.key == key).map(|way| (line, way))
+		if let Some(way) = self.lines[first].ways.iter().position(|way| way.key == key) {
+			return (Some((first, way)), false);
+		}
+
+		let Some(second) = second else { return (None, false) };
+
+		(self.lines[second].ways.iter().position(|way| way.key == key).map(|way| (second, way)), true)
 	}
 
 	#[inline]
@@ -357,13 +411,13 @@ impl<K, V> Drop for SaTable<K, V> {
 
 impl<K, V> Shard<K, V> {
 	/// The SA table of `lines` lines in place of the hashbrown DRAM table, which stays empty (an empty shard).
-	pub(super) fn sa_install(&mut self, lines: usize) {
+	pub(super) fn sa_install(&mut self, lines: usize, choices: usize) {
 		debug_assert!(self.fast.is_empty() && self.slow.is_empty());
 
 		let alloc = self.fast.allocator().clone();
 		self.fast = HashTable::new_in(alloc);
 		self.touched = DramVec::new_in(self.dram.clone());
-		self.sa = Some(Box::new(SaTable::new(&self.dram, lines)));
+		self.sa = Some(Box::new(SaTable::new(&self.dram, lines, choices)));
 	}
 
 	/// Way `way` of line `line`'s row to the CXL table (an unwanted row swapped out).
@@ -383,25 +437,40 @@ impl<K, V> Shard<K, V> {
 		}
 	}
 
-	/// The way `key` would take in its line `line`: a free one, else an unwanted one (its row swapped out to CXL);
-	/// `None` when all 4 are wanted (a conflict, counted).
-	fn sa_way_for(&mut self, key: HashedKey, line: usize) -> Option<usize> {
+	/// The line and way `key` would take: a free way of its first line, else of its second (two choices); else an
+	/// unwanted way of its first line, else of its second (that row swapped out to CXL); `None` when every way of
+	/// its lines is wanted (a conflict, counted). Rows put in their second line are counted.
+	fn sa_way_for(&mut self, key: HashedKey) -> Option<(usize, usize)> {
 		let sa = self.sa.as_deref_mut().expect("the SA table");
+		let (first, second) = lines_of(key, sa.line_count(), sa.choices);
 
-		if let Some(way) = sa.free_way(line) {
-			return Some(way);
+		if let Some(way) = sa.free_way(first) {
+			return Some((first, way));
 		}
 
-		match sa.unwanted_way(line) {
-			Some(way) => {
-				self.sa_evict(line, way);
-				Some(way)
-			},
-			None => {
-				self.sa_conflict(key);
-				None
-			},
+		if let Some(second) = second {
+			if let Some(way) = sa.free_way(second) {
+				bump(&self.counters.sa_second_placed);
+				return Some((second, way));
+			}
 		}
+
+		if let Some(way) = sa.unwanted_way(first) {
+			self.sa_evict(first, way);
+			return Some((first, way));
+		}
+
+		if let Some(second) = second {
+			if let Some(way) = self.sa.as_deref_mut().expect("the SA table").unwanted_way(second) {
+				self.sa_evict(second, way);
+				bump(&self.counters.sa_second_placed);
+				return Some((second, way));
+			}
+		}
+
+		self.sa_conflict(key);
+
+		None
 	}
 
 	/// A new row (write lock, from the map's insert): a free or unwanted way of its line, else the CXL table.
@@ -412,10 +481,8 @@ impl<K, V> Shard<K, V> {
 			return self.put_slow(row);
 		}
 
-		let line = self.sa.as_deref().expect("the SA table").line_of(key);
-
-		match self.sa_way_for(key, line) {
-			Some(way) => self.sa.as_deref_mut().expect("the SA table").put(line, way, row),
+		match self.sa_way_for(key) {
+			Some((line, way)) => self.sa.as_deref_mut().expect("the SA table").put(line, way, row),
 			None => self.put_slow(row),
 		}
 	}
@@ -450,9 +517,7 @@ impl<K, V> Shard<K, V> {
 			return RowMove::InPlace;
 		}
 
-		let line = self.sa.as_deref().expect("the SA table").line_of(key);
-
-		let Some(way) = self.sa_way_for(key, line) else { return RowMove::Conflict };
+		let Some((line, way)) = self.sa_way_for(key) else { return RowMove::Conflict };
 		let row = self.remove_from(Tier::Slow, key).expect("the row found above");
 
 		self.sa.as_deref_mut().expect("the SA table").put(line, way, row);
@@ -507,16 +572,41 @@ impl<K, V> TieredObjectMap<K, V> {
 		Self::with_parts(amount, config, 0, Some((kind, (lines * SA_WAYS * amount).max(1) as u64)), false, Some(lines))
 	}
 
+	/// rs2: `with_row_table_sa` with `choices` candidate lines a key (1 or 2; 1 under two lines), whatever the
+	/// environment says (the tables are empty: their choices are set before any row).
+	pub fn with_row_table_sa_choices(amount: usize, config: SplitConfig, kind: RowPolicyKind, lines: usize, choices: usize) -> Self {
+		let mut map = Self::with_row_table_sa(amount, config, kind, lines);
+
+		if map.sa_lines != 0 {
+			let choices = if map.sa_lines >= 2 { choices.clamp(1, 2) } else { 1 };
+			map.sa_choices = choices;
+
+			for slot in map.shards.iter_mut() {
+				if let Some(sa) = slot.0.lock.get_mut().sa.as_deref_mut() {
+					debug_assert!(sa.len == 0);
+					sa.choices = choices;
+				}
+			}
+		}
+
+		map
+	}
+
 	/// Lines a shard of the SA table (0: none).
 	pub fn row_sa_lines(&self) -> usize {
 		self.sa_lines
+	}
+
+	/// rs2: candidate lines a key has in the SA table (1 or 2).
+	pub fn row_sa_choices(&self) -> usize {
+		self.sa_choices
 	}
 
 	/// The stack's DRAM row table, for its `ROWSTACK` line: the SA geometry and the stack's share, or `hashbrown`.
 	pub fn row_table_note(&self) -> String {
 		match self.sa_lines {
 			0 => "hashbrown".to_string(),
-			lines => format!("sa_lines_per_shard={lines} sa_ways={} stack_rows=ways_x_{SA_STACK_SHARE}", lines * SA_WAYS * self.shards.len()),
+			lines => format!("sa_lines_per_shard={lines} sa_ways={} stack_rows=ways_x_{SA_STACK_SHARE} sa_choices={}", lines * SA_WAYS * self.shards.len(), self.sa_choices),
 		}
 	}
 
@@ -752,7 +842,7 @@ mod tests {
 	#[test]
 	fn rsa_the_hyperloglog_counts_distinct_keys() {
 		let dram = Counted { inner: Global, bytes: Arc::new(std::sync::atomic::AtomicI64::new(0)) };
-		let mut sa: SaTable<u64, crate::TieredBuffer> = SaTable::new(&dram, 1);
+		let mut sa: SaTable<u64, crate::TieredBuffer> = SaTable::new(&dram, 1, 1);
 
 		for _ in 0..3 {
 			for i in 0..20_000u64 {
@@ -881,5 +971,186 @@ mod tests {
 
 		let stats = map.split_stats();
 		assert!(stats.row_promotions > 0 && stats.lazy_demotions > 0, "{stats:?}");
+	}
+
+	/// rs2: every row in exactly one way, of one of its candidate lines.
+	fn assert_one_place(map: &Map) {
+		for slot in map.shards.iter() {
+			let shard = slot.0.lock.read();
+			let sa = shard.sa.as_deref().expect("an SA table");
+			let mut seen = std::collections::HashSet::new();
+
+			for line in 0..sa.line_count() {
+				for way in 0..SA_WAYS {
+					let k = sa.key(line, way);
+
+					if k == SA_EMPTY {
+						continue;
+					}
+
+					assert!(seen.insert(k), "{k:#x} in two ways");
+
+					let (first, second) = lines_of(k, sa.line_count(), sa.choices);
+					assert!(line == first || Some(line) == second, "{k:#x} in line {line}, not one of its lines {first} / {second:?}");
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn rsa_two_choice_off_by_default_and_the_second_line_differs() {
+		assert_eq!(Map::with_row_table_sa_choices(4, SplitConfig::ORIGINAL, RowPolicyKind::Stack, 8, 1).row_sa_choices(), 1);
+		assert_eq!(Map::with_row_table_sa_choices(4, SplitConfig::ORIGINAL, RowPolicyKind::Stack, 1, 2).row_sa_choices(), 1, "one line: one choice");
+
+		let map = Map::with_row_table_sa_choices(4, SplitConfig::ORIGINAL, RowPolicyKind::Stack, 8, 2);
+		assert_eq!((map.row_sa_choices(), map.split_stats().sa_choices), (2, 2));
+		assert!(map.row_table_note().ends_with(" sa_choices=2"), "{}", map.row_table_note());
+
+		for i in 0..10_000 {
+			let (first, second) = lines_of(key(i), 8, 2);
+			assert!(second.is_some_and(|second| second != first && second < 8));
+			assert_eq!(lines_of(key(i), 8, 1), (first, None), "the first line is RSA's");
+		}
+
+		// The second line is spread over the lines independently of the first.
+		let pairs: std::collections::HashSet<_> = (0..10_000).map(|i| lines_of(key(i), 8, 2)).collect();
+		assert_eq!(pairs.len(), 8 * 7, "every (first, second) pair");
+	}
+
+	#[test]
+	fn rsa_two_choice_every_key_is_findable_and_in_one_place_only() {
+		let map = Map::with_row_table_sa_choices(4, SplitConfig::ORIGINAL, RowPolicyKind::Stack, 8, 2);
+		let dram = map.table_bytes().0;
+		let n = 2_000u64;
+
+		for i in 0..n {
+			map.insert(key(i), keyed(key(i), 0, tier_of(i)));
+		}
+
+		assert_sound(&map, n);
+		assert_one_place(&map);
+
+		let mut x = 0x2545_F491_4F6C_DD1Du64;
+
+		for step in 0..60_000u64 {
+			x ^= x << 13;
+			x ^= x >> 7;
+			x ^= x << 17;
+
+			let i = if step % 4 == 0 { x % n } else { x % 100 };
+
+			assert_eq!(read_back(&map, key(i)), Some((key(i), 0)), "key {i}");
+			map.move_row(key(i), if x & 3 == 0 { Tier::Slow } else { Tier::Fast });
+
+			if step % 97 == 0 {
+				let j = x % n;
+				drop(map.take_evict(&key(j)));
+				map.insert(key(j), keyed(key(j), 0, tier_of(j)));
+			}
+		}
+
+		assert_sound(&map, n);
+		assert_one_place(&map);
+		assert_eq!(map.table_bytes().0, dram, "the DRAM bytes moved");
+
+		for i in 0..n {
+			assert!(map.contains_key(&key(i)), "key {i} lost");
+		}
+
+		let stats = map.split_stats();
+		assert!(stats.sa_second_placed > 0 && stats.sa_second_hits > 0 && stats.sa_line2_probes >= stats.sa_second_hits, "{stats:?}");
+		assert!(stats.row_promotions > 0 && stats.lazy_demotions > 0, "{stats:?}");
+	}
+
+	/// rs2: the same keys into the same table, wanted: two choices leave far fewer of them without a way.
+	#[test]
+	fn rsa_two_choice_has_fewer_conflicts_than_one() {
+		let run = |choices| {
+			// 4 shards x 64 lines x 4 ways = 1,024 ways; 870 keys (85%: the stack's share).
+			let map = Map::with_row_table_sa_choices(4, SplitConfig::ORIGINAL, RowPolicyKind::Stack, 64, choices);
+
+			for i in 0..870 {
+				map.insert(key(i), keyed(key(i), 0, Tier::Fast));
+			}
+
+			assert_sound(&map, 870);
+			assert_one_place(&map);
+
+			let stats = map.split_stats();
+			(stats.conflicts, stats.sa_second_placed, stats.ways_used)
+		};
+
+		let (one, one_second, one_used) = run(1);
+		let (two, two_second, two_used) = run(2);
+
+		assert_eq!(one_second, 0, "one choice: no second line");
+		assert!(two_second > 0);
+		// Measured: 66 with one choice, 25 with two (first-fit into the second line, no displacement).
+		assert!(two * 2 < one, "conflicts: {two} with two choices, {one} with one");
+		assert_eq!((one + one_used, two + two_used), (870, 870));
+	}
+
+	#[test]
+	fn rsa_two_choice_concurrent_reads_writes_and_moves_keep_rows_in_one_place() {
+		const KEYS: u64 = 512;
+
+		let map = Arc::new(Map::with_row_table_sa_choices(4, SplitConfig::ORIGINAL, RowPolicyKind::Stack, 6, 2));
+
+		for i in 0..KEYS {
+			map.insert(key(i), keyed(key(i), 0, tier_of(i)));
+		}
+
+		let stop = Arc::new(AtomicBool::new(false));
+		let threads: Vec<_> = (0..4u64)
+			.map(|r| {
+				let (map, stop) = (map.clone(), stop.clone());
+
+				std::thread::spawn(move || {
+					let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ (r + 1);
+					let mut steps = 0u64;
+
+					while !stop.load(Ordering::Relaxed) || steps < 20_000 {
+						x ^= x << 13;
+						x ^= x >> 7;
+						x ^= x << 17;
+						steps += 1;
+
+						let i = x % KEYS;
+
+						if let Some((got, _)) = read_back(&map, key(i)) {
+							assert_eq!(got, key(i), "a read found another key's object");
+						}
+
+						match x & 7 {
+							0 | 1 => drop(map.move_row(key(i), Tier::Fast)),
+							2 => drop(map.move_row(key(i), Tier::Slow)),
+							3 if r == 0 => {
+								drop(map.take_evict(&key(i)));
+								map.insert(key(i), keyed(key(i), 0, tier_of(i)));
+							},
+							_ => {},
+						}
+
+						if steps >= 200_000 {
+							break;
+						}
+					}
+				})
+			})
+			.collect();
+
+		std::thread::sleep(std::time::Duration::from_millis(200));
+		stop.store(true, Ordering::Relaxed);
+
+		for thread in threads {
+			thread.join().expect("a thread panicked");
+		}
+
+		for i in 0..KEYS {
+			assert_eq!(read_back(&map, key(i)), Some((key(i), 0)), "key {i}");
+		}
+
+		assert_sound(&map, KEYS);
+		assert_one_place(&map);
 	}
 }
