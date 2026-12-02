@@ -133,6 +133,9 @@ pub use row_policy::RowPolicyKind;
 // rsa: the set-associative fixed-size DRAM row table (`SPLIT_ROW_TABLE=sa`, stack only).
 pub mod row_sa;
 
+// rf14: the fixed-size F14 DRAM row table (`SPLIT_ROW_TABLE=f14`, stack only).
+pub mod row_f14;
+
 use buckets::{BucketTable, Placed};
 
 /// How the cache hashes an object's key (`SplitConfig::f14`): the F14
@@ -1038,6 +1041,13 @@ struct ShardCounters {
 	conflicts: AtomicU64,
 	lazy_demotions: AtomicU64,
 	rewanted: AtomicU64,
+	/// rf14: promotions refused and new keys filed on CXL because the shard's F14 table was full; lookups that
+	/// probed more than one chunk and the longest probe (chunks); tag matches that were another key.
+	rf_full_promotions: AtomicU64,
+	rf_full_new: AtomicU64,
+	rf_multi_probe: AtomicU64,
+	rf_probe_max: AtomicU64,
+	rf_false_tags: AtomicU64,
 }
 
 #[inline]
@@ -1111,6 +1121,8 @@ pub struct Shard<K, V> {
 	rp: Option<Box<row_policy::RowPolicy>>,
 	/// rsa: the set-associative DRAM rows (`row_sa`; `None`: off), in place of the hashbrown DRAM table.
 	sa: Option<Box<row_sa::SaTable<K, V>>>,
+	/// rf14: the fixed F14 DRAM rows (`row_f14`; `None`: off), in place of the hashbrown DRAM table.
+	rf: Option<Box<row_f14::F14Rows<K, V>>>,
 }
 
 /// The most buckets one sweep visits beyond four per row it must spill.
@@ -1260,6 +1272,7 @@ impl<K, V> Shard<K, V> {
 			home,
 			rp: None,
 			sa: None,
+			rf: None,
 		}
 	}
 
@@ -1392,8 +1405,18 @@ impl<K, V> Shard<K, V> {
 			}
 		}
 
+		// rf14: the fixed F14 DRAM rows: the key's home chunk (and its probe path), then the CXL table.
+		if self.rf.is_some() {
+			if let Some(object) = self.rf_lookup(key, count) {
+				#[cfg(feature = "get_stages")]
+				crate::get_stages::mark(crate::get_stages::FAST_PROBE);
+
+				return Some((Found::Fast, object));
+			}
+		}
+
 		// cpc: an all-CXL shard never allocates a DRAM table: nothing to probe there.
-		let fast = if self.home == RowHome::Cxl || self.sa.is_some() { None } else { self.fast.find_bucket_index(key, eq(key)) };
+		let fast = if self.home == RowHome::Cxl || self.sa.is_some() || self.rf.is_some() { None } else { self.fast.find_bucket_index(key, eq(key)) };
 
 		#[cfg(feature = "get_stages")]
 		crate::get_stages::mark(crate::get_stages::FAST_PROBE);
@@ -1590,6 +1613,13 @@ impl<K, V> Shard<K, V> {
 			return Some((tier_of(loc.in_head()), self.bk.item_ptr(loc)));
 		}
 
+		// rf14: a row in the fixed F14 DRAM table.
+		if self.rf.is_some() {
+			if let Some(object) = self.rf_find_ptr(key) {
+				return Some((Tier::Fast, object));
+			}
+		}
+
 		// rsa: a row in the set-associative DRAM table.
 		if let Some(sa) = self.sa.as_deref_mut() {
 			if let Some((line, way)) = sa.find(key) {
@@ -1629,6 +1659,11 @@ impl<K, V> Shard<K, V> {
 
 		match tier {
 			Tier::Fast => {
+				// rf14: the fixed F14 DRAM table (no marker left).
+				if self.rf.is_some() {
+					return self.rf_remove(key);
+				}
+
 				// rsa: the set-associative DRAM table: the way cleared.
 				if self.sa.is_some() {
 					return self.sa_remove(key);
@@ -2033,6 +2068,9 @@ struct Slot<K, V> {
 	/// rsa: the set-associative DRAM table's first line (0: none), fixed for the map's life: the key's line is
 	/// prefetched before the lock.
 	sa_base: usize,
+	/// rf14: the fixed F14 DRAM table's chunk array (0: none), fixed for the map's life: the key's home chunk is
+	/// prefetched before the lock.
+	rf_base: usize,
 }
 
 /// The heat thread's state (`SplitConfig::heat_ms`): its scores, which shards
@@ -2090,6 +2128,8 @@ pub struct TieredObjectMap<K, V> {
 	rp_rows: u64,
 	/// rsa: lines a shard of the set-associative DRAM table (0: none).
 	sa_lines: usize,
+	/// rf14: chunks a shard of the fixed F14 DRAM table (0: none).
+	rf_chunks: usize,
 }
 
 /// What [`TieredObjectMap::audit`] found: rows per table, and the rows filed
@@ -2322,6 +2362,18 @@ pub struct SplitStats {
 	pub lazy_demotions: u64,
 	pub rewanted: u64,
 	pub conflict_keys: u64,
+	/// rf14: the fixed F14 DRAM tables: chunks, capacity (rows), rows held and DRAM bytes (all shards); promotions
+	/// refused and new keys filed on CXL for a full shard; lookups that probed more than one chunk, the longest
+	/// probe, and false tag matches.
+	pub rf_chunks: u64,
+	pub rf_capacity: u64,
+	pub rf_rows: u64,
+	pub rf_bytes: u64,
+	pub rf_shard_full: u64,
+	pub rf_full_new: u64,
+	pub rf_multi_probe: u64,
+	pub rf_probe_max: u64,
+	pub rf_false_tags: u64,
 }
 
 impl SplitStats {
@@ -2366,7 +2418,7 @@ impl<K, V> TieredObjectMap<K, V> {
 	/// the environment ([`SplitConfig::from_env`]).
 	pub fn with_shard_amount(amount: usize) -> Self {
 		// rtp: the row policy from the environment (`SPLIT_ROW_POLICY`) is the env-built map's only.
-		Self::with_parts(amount, SplitConfig::from_env(), copy_cache_env_bytes(), row_policy::row_policy_env(), true, row_sa::sa_lines_env(amount))
+		Self::with_parts(amount, SplitConfig::from_env(), copy_cache_env_bytes(), row_policy::row_policy_env(), true, row_sa::sa_lines_env(amount), row_f14::rf_chunks_env(amount))
 	}
 
 	/// `amount` shards (a power of two, at least 2) under `config`.
@@ -2377,17 +2429,19 @@ impl<K, V> TieredObjectMap<K, V> {
 	/// cpc: [`Self::with_config`] with a DRAM copy cache of `copy_bytes` in all (0: none; refused unless
 	/// `config.all_cxl` on hashbrown tables).
 	pub fn with_config_copy(amount: usize, config: SplitConfig, copy_bytes: u64) -> Self {
-		Self::with_parts(amount, config, copy_bytes, None, false, None)
+		Self::with_parts(amount, config, copy_bytes, None, false, None, None)
 	}
 
 	/// rtp: the constructor. `rp_asked`: a row policy and its budget's rows (`row_policy`, refused unless the
 	/// config allows one); `env`: asked by the environment.
-	fn with_parts(amount: usize, config: SplitConfig, copy_bytes: u64, rp_asked: Option<(RowPolicyKind, u64)>, env: bool, sa_asked: Option<usize>) -> Self {
+	fn with_parts(amount: usize, config: SplitConfig, copy_bytes: u64, rp_asked: Option<(RowPolicyKind, u64)>, env: bool, sa_asked: Option<usize>, rf_asked: Option<usize>) -> Self {
 		assert!(amount >= 2 && amount.is_power_of_two(), "shard amount must be a power of two >= 2");
 		let copy_lines = copy_lines_for::<K, V>(&config, amount, copy_bytes);
 		let rp = row_policy::row_policy_for(&config, copy_lines, amount, rp_asked, env);
 		// rsa: the SA table asked (lines a shard): stack only, refused (no policy at all) otherwise.
 		let (rp, sa_lines) = row_sa::sa_for::<K, V>(rp, sa_asked, amount);
+		// rf14: the fixed F14 DRAM table asked (chunks a shard): stack only, refused (no policy at all) otherwise.
+		let (rp, rf_chunks) = row_f14::rf_for::<K, V>(rp, rf_asked, amount);
 
 		let fast_bytes = Arc::new(AtomicI64::new(0));
 		let slow_bytes = Arc::new(AtomicI64::new(0));
@@ -2408,10 +2462,15 @@ impl<K, V> TieredObjectMap<K, V> {
 					shard.sa_install(sa_lines);
 				}
 
+				if rf_chunks != 0 {
+					shard.rf_install(rf_chunks);
+				}
+
 				let copy_base = if copy_lines == 0 { 0 } else { shard.copy.as_ptr() as usize };
 				let sa_base = shard.sa.as_deref().map_or(0, row_sa::SaTable::base);
+				let rf_base = shard.rf.as_deref().map_or(0, row_f14::F14Rows::base);
 
-				Padded(Slot { heat: AtomicU64::new(0), lock: RwLock::new(shard), hints, copy_base, sa_base })
+				Padded(Slot { heat: AtomicU64::new(0), lock: RwLock::new(shard), hints, copy_base, sa_base, rf_base })
 			})
 			.collect::<Vec<_>>()
 			.into_boxed_slice();
@@ -2442,11 +2501,12 @@ impl<K, V> TieredObjectMap<K, V> {
 			copy_bits: copy_lines.max(1).trailing_zeros(),
 			rp_kind: rp.map(|(kind, _, _)| kind),
 			sa_lines,
+			rf_chunks,
 			rp_rows: rp.map_or(0, |(_, rows, _)| rows),
 		};
 
 		#[cfg(test)]
-		if (config.f14 || config.bucket_slots.is_some()) && core::any::type_name::<K>() == "u64" {
+		if (config.f14 || config.bucket_slots.is_some() || rf_chunks != 0) && core::any::type_name::<K>() == "u64" {
 			map.set_rehash(Arc::new(KeyIsHash));
 		}
 
@@ -2455,6 +2515,10 @@ impl<K, V> TieredObjectMap<K, V> {
 
 			if sa_lines != 0 {
 				row_sa::announce_sa(&map, rows, sa_lines);
+			}
+
+			if rf_chunks != 0 {
+				row_f14::announce_f14(&map, rows, rf_chunks);
 			}
 		}
 
@@ -2478,6 +2542,11 @@ impl<K, V> TieredObjectMap<K, V> {
 
 			if let Some(pair) = shard.b8.as_mut() {
 				pair.rehash = Some(rehash.clone());
+			}
+
+			// rf14: the fixed F14 DRAM rows confirm their tag matches with it too.
+			if let Some(rf) = shard.rf.as_deref_mut() {
+				rf.rehash = Some(rehash.clone());
 			}
 		}
 	}
@@ -3006,6 +3075,11 @@ impl<K, V> TieredObjectMap<K, V> {
 			crate::read_path::prefetch_lines(slot.sa_base + copy_index_of(key, self.sa_lines) * 64, 1);
 		}
 
+		// rf14: the key's F14 home chunk, both lines (header and slots), its address exact, also before the lock.
+		if self.rf_chunks != 0 {
+			crate::read_path::prefetch_lines(slot.rf_base + f14::home_chunk(key, self.rf_chunks) * f14::CHUNK_BYTES, 2);
+		}
+
 		&slot.lock
 	}
 
@@ -3308,6 +3382,11 @@ impl<K, V> TieredObjectMap<K, V> {
 			return Some(old);
 		}
 
+		// rf14: the fixed F14 DRAM table and the CXL one (`Shard::rf_insert`).
+		if shard.rf.is_some() {
+			return shard.rf_insert(key, object);
+		}
+
 		// rsa: the set-associative DRAM table and the CXL one: a held row's object replaced where it is, a new row
 		// placed (`Shard::sa_insert`).
 		if shard.sa.is_some() {
@@ -3421,6 +3500,10 @@ impl<K, V> TieredObjectMap<K, V> {
 				}
 			}
 
+			if let Some(key) = shard.rf.as_deref().and_then(row_f14::F14Rows::first_key) {
+				return Some(key);
+			}
+
 			if let Some(key) = shard.sa.as_deref().and_then(row_sa::SaTable::first_key) {
 				return Some(key);
 			}
@@ -3437,7 +3520,7 @@ impl<K, V> TieredObjectMap<K, V> {
 	pub fn len(&self) -> usize {
 		self.shards.iter().map(|shard| {
 			let shard = shard.0.lock.read();
-			shard.fast.len() + shard.sa.as_deref().map_or(0, |sa| sa.len) + shard.slow.len() + shard.bk.len() + shard.f14.as_ref().map_or(0, |pair| pair.fast.len() + pair.slow.len()) + shard.b8.as_ref().map_or(0, |pair| pair.table.len())
+			shard.fast.len() + shard.sa.as_deref().map_or(0, |sa| sa.len) + shard.rf.as_deref().map_or(0, |rf| rf.len()) + shard.slow.len() + shard.bk.len() + shard.f14.as_ref().map_or(0, |pair| pair.fast.len() + pair.slow.len()) + shard.b8.as_ref().map_or(0, |pair| pair.table.len())
 		}).sum()
 	}
 
@@ -3452,7 +3535,7 @@ impl<K, V> TieredObjectMap<K, V> {
 			let (head, tail) = shard.bk.location_lens();
 			let (f14_fast, f14_slow) = shard.f14.as_ref().map_or((0, 0), |pair| (pair.fast.len(), pair.slow.len()));
 			let (b8_head, b8_tail) = shard.b8.as_ref().map_or((0, 0), |pair| pair.table.location_lens());
-			(fast + shard.fast.len() + shard.sa.as_deref().map_or(0, |sa| sa.len) + head + f14_fast + b8_head, slow + shard.slow.len() + tail + f14_slow + b8_tail)
+			(fast + shard.fast.len() + shard.sa.as_deref().map_or(0, |sa| sa.len) + shard.rf.as_deref().map_or(0, |rf| rf.len()) + head + f14_fast + b8_head, slow + shard.slow.len() + tail + f14_slow + b8_tail)
 		})
 	}
 
@@ -3536,7 +3619,7 @@ impl<K, V> TieredObjectMap<K, V> {
 
 			let slow_in_fast = shard.fast.iter().filter(|row| row.1.value().tier() != Tier::Fast).count() as u64;
 
-			audit.fast_rows += (shard.fast.len() + shard.sa.as_deref().map_or(0, |sa| sa.len)) as u64;
+			audit.fast_rows += (shard.fast.len() + shard.sa.as_deref().map_or(0, |sa| sa.len) + shard.rf.as_deref().map_or(0, |rf| rf.len())) as u64;
 			audit.slow_rows += shard.slow.len() as u64;
 			audit.warm_rows += shard.warm;
 			match shard.home {
@@ -3801,6 +3884,22 @@ impl<K, V> TieredObjectMap<K, V> {
 			stats.conflicts += get(&counters.conflicts);
 			stats.lazy_demotions += get(&counters.lazy_demotions);
 			stats.rewanted += get(&counters.rewanted);
+
+			// rf14: the fixed F14 DRAM rows.
+			if let Some(rf) = shard.rf.as_deref() {
+				stats.rf_chunks += rf.chunk_count() as u64;
+				stats.rf_capacity += rf.cap as u64;
+				stats.rf_rows += rf.len() as u64;
+				stats.rf_bytes += rf.bytes();
+				stats.fast_rows += rf.len() as u64;
+				stats.dram_rows += rf.len() as u64;
+			}
+
+			stats.rf_shard_full += get(&counters.rf_full_promotions);
+			stats.rf_full_new += get(&counters.rf_full_new);
+			stats.rf_multi_probe += get(&counters.rf_multi_probe);
+			stats.rf_probe_max = stats.rf_probe_max.max(get(&counters.rf_probe_max));
+			stats.rf_false_tags += get(&counters.rf_false_tags);
 		}
 
 		stats.conflict_keys = row_sa::hll_estimate(&conflicted);
@@ -3867,6 +3966,13 @@ impl<K, V> TieredObjectMap<K, V> {
 			shard.fast.retain(&mut count);
 			shard.slow.retain(&mut count);
 
+			if let Some(rf) = shard.rf.as_deref_mut() {
+				rf.clear_with(|object| {
+					cleared.objects += 1;
+					cleared.base_bytes += base_size(object) as CacheSize;
+				});
+			}
+
 			if let Some(sa) = shard.sa.as_deref_mut() {
 				sa.clear_with(|object| {
 					cleared.objects += 1;
@@ -3920,6 +4026,10 @@ impl<K, V> TieredObjectMap<K, V> {
 
 			for row in shard.fast.iter().chain(shard.slow.iter()) {
 				f(row.0, row.1.value().tier(), crate::object::overhead::resident_item_bytes(&row.1));
+			}
+
+			if let Some(rf) = shard.rf.as_deref() {
+				rf.for_each(|key, object| f(key, object.value().tier(), crate::object::overhead::resident_item_bytes(object)));
 			}
 
 			if let Some(sa) = shard.sa.as_deref() {
@@ -3979,7 +4089,7 @@ impl<K, V> TieredObjectMap<K, V> {
 			let shard = shard.0.lock.read();
 			// The fast side's counter also carries the shard's tags and access
 			// bits (DRAM metadata like the fast table).
-			let own = shard.tags.as_ref().map_or(0, TagFilter::bytes) + vec_bytes(&shard.touched) + vec_bytes(&shard.copy) + shard.rp_bytes() + shard.sa.as_deref().map_or(0, row_sa::SaTable::bytes);
+			let own = shard.tags.as_ref().map_or(0, TagFilter::bytes) + vec_bytes(&shard.touched) + vec_bytes(&shard.copy) + shard.rp_bytes() + shard.sa.as_deref().map_or(0, row_sa::SaTable::bytes) + shard.rf.as_deref().map_or(0, row_f14::F14Rows::bytes);
 
 			// A slow table split by `SplitConfig::ctrl_dram` ([`SlowAlloc`]): its
 			// control pages are DRAM, its row pages the slow node's.

@@ -132,6 +132,28 @@ fn is_prime(n: usize) -> bool {
 	true
 }
 
+/// rf14: a chunk's bytes (two cache lines).
+pub const CHUNK_BYTES: usize = 128;
+
+/// rf14: `key`'s home chunk in a table of `n` chunks: its address is the array's plus `home * CHUNK_BYTES`.
+#[inline]
+pub fn home_chunk(key: u64, n: usize) -> usize {
+	home_of(mix(key), n)
+}
+
+/// rf14: the largest prime at most `n` (0 below 2).
+pub fn prev_prime(mut n: usize) -> usize {
+	while n >= 2 {
+		if is_prime(n) {
+			return n;
+		}
+
+		n -= 1;
+	}
+
+	0
+}
+
 /// The smallest prime at least `n` (and at least [`MIN_CHUNKS`]).
 pub fn next_prime(n: usize) -> usize {
 	let mut n = n.max(MIN_CHUNKS);
@@ -214,6 +236,8 @@ pub struct F14Table<T, A: Allocator, M: Allocator = Global> {
 	pub resize_ns_total: u64,
 	pub resize_ns_max: u64,
 	pub peak_len: usize,
+	/// rf14: a fixed-size table (`fixed_in`): never grown or shrunk.
+	fixed: bool,
 	_own: PhantomData<T>,
 }
 
@@ -241,6 +265,7 @@ impl<T: F14Item, A: Allocator, M: Allocator> F14Table<T, A, M> {
 			resize_ns_total: 0,
 			resize_ns_max: 0,
 			peak_len: 0,
+			fixed: false,
 			_own: PhantomData,
 		}
 	}
@@ -275,6 +300,28 @@ impl<T: F14Item, A: Allocator, M: Allocator> F14Table<T, A, M> {
 	#[inline]
 	pub fn is_empty(&self) -> bool {
 		self.len == 0
+	}
+
+	/// rf14: a FIXED table of `n` chunks (a prime), allocated now and never grown or shrunk: its caller keeps it
+	/// under [`MAX_FILL`] entries a chunk.
+	pub fn fixed_in(n: usize, alloc: A) -> Self {
+		assert!(is_prime(n), "a fixed table's chunk count is a prime");
+
+		let mut table = Self::new_in(alloc);
+		table.resize(n, &|_: &T| 0);
+		table.fixed = true;
+
+		table
+	}
+
+	/// rf14: whether the table is fixed-size (`fixed_in`).
+	pub fn is_fixed(&self) -> bool {
+		self.fixed
+	}
+
+	/// rf14: the chunk array's address (0 when none): fixed for a fixed table's life.
+	pub fn base(&self) -> usize {
+		if self.n == 0 { 0 } else { self.chunks.as_ptr() as usize }
 	}
 
 	#[inline]
@@ -430,7 +477,10 @@ impl<T: F14Item, A: Allocator, M: Allocator> F14Table<T, A, M> {
 	pub fn insert(&mut self, key: u64, item: T, hash: &dyn Fn(&T) -> u64) {
 		debug_assert!(self.locate(key, hash).0.is_none(), "insert of a key the table holds");
 
-		if self.n == 0 || self.len + 1 > self.n * MAX_FILL {
+		// rf14: a fixed table is never grown; its caller keeps it under MAX_FILL a chunk.
+		debug_assert!(!self.fixed || self.len < self.n * MAX_FILL, "a fixed table filled past MAX_FILL a chunk");
+
+		if !self.fixed && (self.n == 0 || self.len + 1 > self.n * MAX_FILL) {
 			let target = (self.n * GROWTH.0).div_ceil(GROWTH.1).max((self.len + 1).div_ceil(SHRINK_TO));
 			self.grows += 1;
 			self.resize(next_prime(target), hash);
@@ -500,7 +550,8 @@ impl<T: F14Item, A: Allocator, M: Allocator> F14Table<T, A, M> {
 		self.set_tag(i, s, 0);
 		self.len -= 1;
 
-		if self.n > SHRINK_FLOOR && self.len < self.n * SHRINK_BELOW {
+		// rf14: nor shrunk.
+		if !self.fixed && self.n > SHRINK_FLOOR && self.len < self.n * SHRINK_BELOW {
 			let target = next_prime(self.len.div_ceil(SHRINK_TO));
 
 			if target < self.n {

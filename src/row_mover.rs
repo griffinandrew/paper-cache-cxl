@@ -40,6 +40,8 @@ pub enum RowMove {
 	Lazy,
 	/// rsa: a promotion whose DRAM line had all 4 ways wanted: the row stays on CXL.
 	Conflict,
+	/// rf14: a promotion into a shard whose F14 table was full: the row stays on CXL.
+	Full,
 }
 
 /// What the stack charges a key in this mode (an object size, in the stack's bytes).
@@ -95,6 +97,7 @@ struct Local {
 	gone: u64,
 	lazy: u64,
 	conflict: u64,
+	full: u64,
 	delay_sum: u64,
 	delay_max: u64,
 	hist: Vec<u64>,
@@ -102,13 +105,13 @@ struct Local {
 
 impl Default for Local {
 	fn default() -> Self {
-		Local { to_dram: 0, to_cxl: 0, in_place: 0, gone: 0, lazy: 0, conflict: 0, delay_sum: 0, delay_max: 0, hist: vec![0; BUCKETS] }
+		Local { to_dram: 0, to_cxl: 0, in_place: 0, gone: 0, lazy: 0, conflict: 0, full: 0, delay_sum: 0, delay_max: 0, hist: vec![0; BUCKETS] }
 	}
 }
 
 impl Local {
 	fn applied(&self) -> u64 {
-		self.to_dram + self.to_cxl + self.in_place + self.gone + self.lazy + self.conflict
+		self.to_dram + self.to_cxl + self.in_place + self.gone + self.lazy + self.conflict + self.full
 	}
 
 	fn merge(&mut self, other: &Local) {
@@ -118,6 +121,7 @@ impl Local {
 		self.gone += other.gone;
 		self.lazy += other.lazy;
 		self.conflict += other.conflict;
+		self.full += other.full;
 		self.delay_sum += other.delay_sum;
 		self.delay_max = self.delay_max.max(other.delay_max);
 
@@ -203,6 +207,7 @@ impl RowMover {
 								(RowMove::Gone, _) => local.gone += 1,
 								(RowMove::Lazy, _) => local.lazy += 1,
 								(RowMove::Conflict, _) => local.conflict += 1,
+								(RowMove::Full, _) => local.full += 1,
 							}
 
 							let ns = stamp.elapsed().as_nanos() as u64;
@@ -335,7 +340,7 @@ impl RowMover {
 		let applied = total.applied();
 
 		format!(
-			"ROWMOVES rows={} movers={} queue_cap={QUEUE} submitted={} unpushed_sets={} applied={applied} moved_to_dram={} moved_to_cxl={} stale_in_place={} stale_gone={} lazy_demotions={} conflicts={} delay_mean_us={:.2} delay_p50_us={:.2} delay_p99_us={:.2} delay_p999_us={:.2} delay_max_us={:.2} queue_max={} full_waits={} full_wait_ms={:.2} get_samples={} get_agree={} get_row_cxl_stack_dram={} get_row_dram_stack_cxl={} get_untracked={} get_absent={} (1 in {SAMPLE_EVERY} GET hits, before the stack hears the hit)",
+			"ROWMOVES rows={} movers={} queue_cap={QUEUE} submitted={} unpushed_sets={} applied={applied} moved_to_dram={} moved_to_cxl={} stale_in_place={} stale_gone={} lazy_demotions={} conflicts={} shard_full={} delay_mean_us={:.2} delay_p50_us={:.2} delay_p99_us={:.2} delay_p999_us={:.2} delay_max_us={:.2} queue_max={} full_waits={} full_wait_ms={:.2} get_samples={} get_agree={} get_row_cxl_stack_dram={} get_row_dram_stack_cxl={} get_untracked={} get_absent={} (1 in {SAMPLE_EVERY} GET hits, before the stack hears the hit)",
 			self.rows,
 			movers,
 			self.submitted.get(),
@@ -346,6 +351,7 @@ impl RowMover {
 			total.gone,
 			total.lazy,
 			total.conflict,
+			total.full,
 			if applied == 0 { 0.0 } else { total.delay_sum as f64 / applied as f64 / 1000.0 },
 			total.quantile_us(0.50),
 			total.quantile_us(0.99),
