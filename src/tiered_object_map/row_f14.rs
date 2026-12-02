@@ -25,7 +25,6 @@ use std::{
 	sync::{OnceLock, atomic::Ordering},
 };
 
-use allocator_api2::alloc::Global;
 use hashbrown::HashTable;
 
 use super::row_policy::RowPolicyKind;
@@ -113,14 +112,14 @@ pub(super) fn announce_f14<K, V>(map: &TieredObjectMap<K, V>, rows: u64, chunks:
 
 /// One shard's fixed-size F14 DRAM rows, and the rehash its tag matches are confirmed with.
 pub(super) struct F14Rows<K, V> {
-	table: f14::F14Table<Object<K, V>, Counted<Global>>,
+	table: f14::F14Table<Object<K, V>, Counted<crate::numa_alloc::DramIndex>>,
 	/// Rows it holds at most: chunks x `MAX_FILL`.
 	pub(super) cap: usize,
 	pub(super) rehash: Option<Rehash<K, V>>,
 }
 
 impl<K, V> F14Rows<K, V> {
-	fn new(dram: &Counted<Global>, chunks: usize) -> Self {
+	fn new(dram: &Counted<crate::numa_alloc::DramIndex>, chunks: usize) -> Self {
 		F14Rows { table: f14::F14Table::fixed_in(chunks, dram.clone()), cap: chunks * f14::MAX_FILL, rehash: None }
 	}
 

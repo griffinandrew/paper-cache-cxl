@@ -30,7 +30,6 @@ use std::{
 	sync::OnceLock,
 };
 
-use allocator_api2::alloc::Global;
 use hashbrown::HashTable;
 
 use super::row_policy::RowPolicyKind;
@@ -184,7 +183,7 @@ pub(super) struct SaTable<K, V> {
 }
 
 impl<K, V> SaTable<K, V> {
-	fn new(dram: &Counted<Global>, lines: usize, choices: usize) -> Self {
+	fn new(dram: &Counted<crate::numa_alloc::DramIndex>, lines: usize, choices: usize) -> Self {
 		let mut array = DramVec::with_capacity_in(lines, dram.clone());
 
 		for _ in 0..lines {
@@ -847,7 +846,7 @@ mod tests {
 
 	#[test]
 	fn rsa_the_hyperloglog_counts_distinct_keys() {
-		let dram = Counted { inner: Global, bytes: Arc::new(std::sync::atomic::AtomicI64::new(0)) };
+		let dram = Counted { inner: crate::numa_alloc::DramIndex, bytes: Arc::new(std::sync::atomic::AtomicI64::new(0)) };
 		let mut sa: SaTable<u64, crate::TieredBuffer> = SaTable::new(&dram, 1, 1);
 
 		for _ in 0..3 {

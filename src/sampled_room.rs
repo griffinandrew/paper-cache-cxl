@@ -268,9 +268,10 @@ pub(crate) fn make_room_for_promotion<K: Clone, V>(objects: &ObjectMapRef<K, V>,
 fn make_room_for_promotion_untimed<K: Clone, V>(objects: &ObjectMapRef<K, V>, status: &StatusRef, key: HashedKey) -> bool {
 	let Some(cfg) = sampled::config() else { return true };
 
-	// bw2: no budget left for the promotion itself (`crate::mig_bw`): make no room for it.
+	// bw2: no budget left for the promotion itself (`crate::mig_bw`): make no room for it. `true`: the promotion goes
+	// on as before the ledger merge, and `mig_bw::admit` refuses its copy.
 	if !crate::mig_bw::has_budget() {
-		return;
+		return true;
 	}
 
 	if !cfg.promoter_room {

@@ -38,7 +38,6 @@ use std::sync::{
 	atomic::{AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering},
 };
 
-use allocator_api2::alloc::Global;
 use hashbrown::HashTable;
 
 use super::*;
@@ -218,7 +217,7 @@ pub(super) struct Sketch {
 }
 
 impl Sketch {
-	fn new(dram: &Counted<Global>, cap: usize) -> Self {
+	fn new(dram: &Counted<crate::numa_alloc::DramIndex>, cap: usize) -> Self {
 		let cells = (4 * cap).next_power_of_two().max(64);
 		let mut v = DramVec::with_capacity_in(cells, dram.clone());
 		v.resize_with(cells, || AtomicU8::new(0));
@@ -291,7 +290,7 @@ pub(super) struct Ring {
 }
 
 impl Ring {
-	fn new(dram: &Counted<Global>, room: usize) -> Self {
+	fn new(dram: &Counted<crate::numa_alloc::DramIndex>, room: usize) -> Self {
 		let n = room.next_power_of_two().max(16);
 		let mut buf = DramVec::with_capacity_in(n, dram.clone());
 		buf.resize(n, 0);
@@ -299,7 +298,7 @@ impl Ring {
 		Ring { buf, head: 0, len: 0 }
 	}
 
-	fn push(&mut self, dram: &Counted<Global>, value: u64) {
+	fn push(&mut self, dram: &Counted<crate::numa_alloc::DramIndex>, value: u64) {
 		if self.len == self.buf.len() {
 			let mut grown = Ring::new(dram, self.buf.len() * 2);
 
@@ -348,7 +347,7 @@ impl Ring {
 /// a fingerprint to the sequence number of its newest FIFO entry, so an older entry leaving takes nothing with it.
 pub(super) struct Ghost {
 	ring: Ring,
-	set: HashTable<(u32, u32), Counted<Global>>,
+	set: HashTable<(u32, u32), Counted<crate::numa_alloc::DramIndex>>,
 	seq: u32,
 	cap: usize,
 }
@@ -364,7 +363,7 @@ impl Ghost {
 		u64::from(fp).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 	}
 
-	fn insert(&mut self, dram: &Counted<Global>, key: HashedKey) {
+	fn insert(&mut self, dram: &Counted<crate::numa_alloc::DramIndex>, key: HashedKey) {
 		let fp = Self::fp(key);
 		let seq = self.seq;
 		self.seq = self.seq.wrapping_add(1);
@@ -437,7 +436,7 @@ pub(super) struct S3 {
 }
 
 impl S3 {
-	fn new(dram: &Counted<Global>, cap: usize, buckets: usize) -> Self {
+	fn new(dram: &Counted<crate::numa_alloc::DramIndex>, cap: usize, buckets: usize) -> Self {
 		let mut main_bits = DramVec::with_capacity_in(buckets.div_ceil(64), dram.clone());
 		main_bits.resize(buckets.div_ceil(64), 0);
 
@@ -1280,7 +1279,7 @@ mod tests {
 
 	#[test]
 	fn rtp_lfu_sketch_saturates_and_halves() {
-		let dram = Counted { inner: Global, bytes: Arc::new(AtomicI64::new(0)) };
+		let dram = Counted { inner: crate::numa_alloc::DramIndex, bytes: Arc::new(AtomicI64::new(0)) };
 		let mut sketch = Sketch::new(&dram, 8);
 
 		for _ in 0..100 {

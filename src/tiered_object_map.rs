@@ -2918,7 +2918,7 @@ impl<K, V> TieredObjectMap<K, V> {
 
 	/// `amount` shards (a power of two, at least 2) under `config`.
 	pub fn with_config(amount: usize, config: SplitConfig) -> Self {
-		Self::with_parts_ict(amount, config, copy_cache_env_bytes(), None, false, None, ict_env())
+		Self::with_parts_ict(amount, config, copy_cache_env_bytes(), None, false, None, None, ict_env())
 	}
 
 	/// cpc: [`Self::with_config`] with a DRAM copy cache of `copy_bytes` in all (0: none; refused unless
@@ -4034,7 +4034,7 @@ impl<K, V> TieredObjectMap<K, V> {
 				return Some(object);
 			}
 
-			shard.lookup(key, true).map(|(_, row)| &row.1)
+			shard.lookup(key, true).map(|(_, object)| object)
 		})
 		.ok()
 	}
