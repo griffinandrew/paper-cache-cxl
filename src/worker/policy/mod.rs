@@ -3776,6 +3776,8 @@ where
 						#[cfg(feature = "hybrid_cache_common")]
 						crate::puf::dump(self.status.whole_fast_tier_capacity() as u64, self.status.effective_fast_capacity() as u64);
 
+						crate::lru_ai::dump();
+
 						if crate::sampled::on() {
 							crate::sampled::dump();
 						}
@@ -4221,6 +4223,9 @@ where
 
 			crate::puf::announce(worker.status.whole_fast_tier_capacity() as u64);
 		}
+
+		// pu2: the active/inactive LRU's line (`crate::lru_ai`), when on.
+		crate::lru_ai::announce(worker.status.policy());
 		worker.publish_metadata(true);
 		worker.publish_gate();
 

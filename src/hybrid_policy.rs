@@ -101,6 +101,17 @@ pub fn admission_tier<K>(
 				None => crate::Tier::Fast,
 			}
 		},
+		// SCRATCH (bp-promoload, pu2): exact LRU with promotion on the second hit (`crate::lru_ai`): a new key is built
+		// slow, at the inactive list's head (fast under PAPER_LRU_AI_NEW=active); an existing key in the tier it is in
+		// -- an overwrite is a hit, and the stack decides whether it promotes.
+		PaperPolicy::LruCompactHybrid if crate::lru_ai::on() => match objects.get_ref(&hashed_key) {
+			Some(object) => match object.value().is_fast() {
+				true => crate::Tier::Fast,
+				false => crate::Tier::Slow,
+			},
+			None if crate::lru_ai::new_inactive() => crate::Tier::Slow,
+			None => crate::Tier::Fast,
+		},
 		PaperPolicy::LruCompactHybrid | PaperPolicy::LruSizedCompactHybrid | PaperPolicy::TwoQFastAdmissionReprieveCompactHybrid(..) | PaperPolicy::TwoQFullFastAdmissionCompactHybrid(..) => {
 			// Unconditionally Fast, and correct for every case: a brand-new
 			// key lands in `a1_in`, which is structurally Fast; a re-set of an

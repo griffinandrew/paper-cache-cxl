@@ -222,6 +222,10 @@ pub mod worker_fixed;
 #[cfg(feature = "hybrid_cache_common")]
 pub mod puf;
 
+// SCRATCH (bp-promoload, pu2): exact LRU with promotion on the second hit, Linux's active/inactive lists over the
+// hybrid LRU stack (off unless PAPER_LRU_AI=1).
+pub mod lru_ai;
+
 // SCRATCH (bp-promoload, mr): sampled tiering's room off the set path.
 #[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
 pub(crate) mod sampled_room;

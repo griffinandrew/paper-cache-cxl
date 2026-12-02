@@ -157,6 +157,17 @@ pub enum Push {
 	IfEndsFast,
 }
 
+/// SCRATCH (bp-promoload, pu2): what `TieredStack::mark_inactive` found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inactive {
+	/// A fast key: the active list.
+	Active,
+	/// A slow key's first hit: marked now.
+	Marked,
+	/// A slow key that was marked: its second hit.
+	Second,
+}
+
 /// An end of a lane.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum End {
@@ -495,6 +506,26 @@ impl<L: Layout> Lanes<L> {
 		}
 	}
 
+	/// SCRATCH (bp-promoload, pu2): a brand-new key at the head of `lane`'s SLOW part -- right behind its cursor,
+	/// or at the front when it has no fast key -- slow and booked slow (`crate::lru_ai`'s inactive head).
+	fn add_inactive(&mut self, lane: Lane, key: HashedKey, m: Meta) {
+		let payload = NodePayload {
+			size: m.size,
+			dram_resident: m.resident,
+			tier: Some(Tier::Slow),
+			freq: 0,
+			ts: 0,
+			queue: lane as u8,
+		};
+
+		match self.cursor[lane] {
+			Some(cursor) => self.set.push_after(lane, cursor, key, payload),
+			None => self.set.push_front(lane, key, payload),
+		}
+
+		self.credit(lane, Tier::Slow, m.migrating());
+	}
+
 	/// Takes a tracked key out of its lane, off the books, and steps the cursor
 	/// off it if it was the cursor (past any structural keys).
 	fn unlink(&mut self, key: HashedKey) -> Option<NodePayload> {
@@ -741,6 +772,42 @@ impl<P: TierPolicy> TieredStack<P> {
 
 	pub fn tier_of(&self, key: HashedKey) -> Option<Tier> {
 		self.lanes.set.payload(key).map(|p| placed_in(&p))
+	}
+
+	/// SCRATCH (bp-promoload, pu2): a hit under `crate::lru_ai`: on an inactive (slow) key without the mark it sets
+	/// the mark (`freq`, the reference bit) and answers `Marked`; on one with it, `Second`; on a fast key, `Active`.
+	/// One probe; a payload write only to set the mark.
+	pub fn mark_inactive(&mut self, key: HashedKey) -> Option<Inactive> {
+		let payload = self.lanes.set.payload_mut(key)?;
+
+		Some(match (placed_in(payload), payload.freq) {
+			(Tier::Fast, _) => Inactive::Active,
+			(Tier::Slow, 0) => {
+				payload.freq = 1;
+				Inactive::Marked
+			},
+			(Tier::Slow, _) => Inactive::Second,
+		})
+	}
+
+	/// SCRATCH (bp-promoload, pu2): one read of `key`'s payload for a hit under `crate::lru_ai`: whether it is
+	/// structural (as `structural_of`), its tier, and whether it carries the mark.
+	pub fn hit_view(&self, key: HashedKey) -> Option<(bool, Tier, bool)> {
+		self.lanes.set.payload(key).map(|p| (self.structural(p.migrating()), placed_in(&p), p.freq != 0))
+	}
+
+	/// SCRATCH (bp-promoload, pu2): sets `key`'s mark (`freq`, the reference bit; `crate::lru_ai`).
+	pub fn set_mark(&mut self, key: HashedKey) {
+		if let Some(payload) = self.lanes.set.payload_mut(key) {
+			payload.freq = 1;
+		}
+	}
+
+	/// SCRATCH (bp-promoload, pu2): a brand-new key at the inactive head of `lane` (`crate::lru_ai`): right behind
+	/// the cursor, built and booked slow. Nothing settled (no fast byte joined), nothing pushed (the cache built it
+	/// slow: `hybrid_policy::admission_tier`).
+	pub fn admit_inactive(&mut self, key: HashedKey, m: Meta, lane: Lane) {
+		self.lanes.add_inactive(lane, key, m);
 	}
 
 	pub fn tail(&self, lane: Lane) -> Option<HashedKey> {

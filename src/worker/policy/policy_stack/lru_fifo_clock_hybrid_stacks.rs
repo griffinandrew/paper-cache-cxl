@@ -69,7 +69,8 @@ use crate::PaperPolicy;
 
 use super::{
 	clock_hand_budget,
-	tiered_stack::{Lane, Meta, NoGhost, Push, Single, TierPolicy, TieredStack},
+	Tier,
+	tiered_stack::{Inactive, Lane, Meta, NoGhost, Push, Single, TierPolicy, TieredStack},
 	CacheSize, HashedKey, PolicyStack,
 };
 
@@ -116,8 +117,80 @@ impl TierPolicy for Lru {
 
 	/// A tracked key is moved to the front (the default `hit` and `overwrite`
 	/// both come here: an overwrite resizes first).
+	///
+	/// pu2 (`crate::lru_ai`, off by default): an inactive (slow) key's first hit only marks it, and its second
+	/// moves it to the front -- the promotion; an active key moves to the front as before.
 	fn touch(s: &mut TieredStack<Self>, key: HashedKey, structural: bool) {
+		if crate::lru_ai::on() {
+			use crate::lru_ai::{count, Stat};
+
+			match structural {
+				true => count(Stat::Structural),
+
+				false => match s.mark_inactive(key) {
+					Some(Inactive::Marked) => {
+						count(Stat::Marked);
+						return;
+					},
+
+					Some(Inactive::Second) => count(Stat::Promoted),
+					Some(Inactive::Active) => count(Stat::ActiveHits),
+					None => {},
+				},
+			}
+		}
+
 		s.to_front(key, MAIN, structural, Push::IfPromoted);
+	}
+
+	/// A hit. Off: the default -- read whether the key is structural, then `touch`. pu2 (`crate::lru_ai`): that one
+	/// read also gives the tier and the mark, so an active hit costs what it costs with the mode off; an inactive
+	/// key's first hit sets the mark and moves nothing, its second moves it to the front (the promotion).
+	fn hit(s: &mut TieredStack<Self>, key: HashedKey) {
+		if !crate::lru_ai::on() {
+			if let Some(structural) = s.structural_of(key) {
+				Self::touch(s, key, structural);
+			}
+
+			return;
+		}
+
+		use crate::lru_ai::{count, Stat};
+
+		let Some((structural, tier, marked)) = s.hit_view(key) else { return };
+
+		match (structural, tier, marked) {
+			(true, ..) => count(Stat::Structural),
+			(false, Tier::Fast, _) => count(Stat::ActiveHits),
+
+			(false, Tier::Slow, false) => {
+				s.set_mark(key);
+				count(Stat::Marked);
+				return;
+			},
+
+			(false, Tier::Slow, true) => count(Stat::Promoted),
+		}
+
+		s.to_front(key, MAIN, structural, Push::IfPromoted);
+	}
+
+	/// A new key: the front, fast, as the default does -- or, under `crate::lru_ai` (pu2), the inactive list's
+	/// head, slow (unless `PAPER_LRU_AI_NEW=active`).
+	fn admit(s: &mut TieredStack<Self>, key: HashedKey, m: Meta) {
+		if crate::lru_ai::on() {
+			use crate::lru_ai::{count, Stat};
+
+			if crate::lru_ai::new_inactive() {
+				s.admit_inactive(key, m, MAIN);
+				count(Stat::NewInactive);
+				return;
+			}
+
+			count(Stat::NewActive);
+		}
+
+		s.admit(key, m, Self::ADMIT, false);
 	}
 }
 

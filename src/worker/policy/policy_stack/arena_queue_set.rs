@@ -465,6 +465,22 @@ impl<P: Copy> ArenaQueueSet<P> {
 		self.lens[q] += 1;
 	}
 
+	/// SCRATCH (bp-promoload, pu2): links slot `i` right behind slot `a` of `q`.
+	fn link_after(&mut self, q: usize, a: u32, i: u32) {
+		let next = self.slots[a as usize].next;
+		{
+			let s = &mut self.slots[i as usize];
+			s.prev = a;
+			s.next = next;
+		}
+		self.slots[a as usize].next = i;
+		match next {
+			NIL => self.tails[q] = i,
+			n => self.slots[n as usize].prev = i,
+		}
+		self.lens[q] += 1;
+	}
+
 	fn link_back(&mut self, q: usize, i: u32) {
 		let old = self.tails[q];
 		{
@@ -503,6 +519,20 @@ impl<P: Copy> ArenaQueueSet<P> {
 		let i = self.alloc_slot(key, payload);
 		self.index_insert(i);
 		self.link_back(q, i);
+	}
+
+	/// SCRATCH (bp-promoload, pu2): inserts a NEW key right behind `anchor` (one step toward the back) in `q`, which
+	/// `anchor` must be in; at the front of `q` when `anchor` is not tracked (`crate::lru_ai`'s inactive head).
+	pub fn push_after(&mut self, q: usize, anchor: HashedKey, key: HashedKey, payload: P) {
+		debug_assert!(!self.contains(key), "push_after on an existing key");
+		let a = self.index_get(anchor);
+		let i = self.alloc_slot(key, payload);
+		self.index_insert(i);
+
+		match a {
+			NIL => self.link_front(q, i),
+			a => self.link_after(q, a, i),
+		}
 	}
 
 	/// Inserts a NEW key at the front of `q` (MRU admission).
