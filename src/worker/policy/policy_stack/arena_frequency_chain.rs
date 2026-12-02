@@ -15,9 +15,9 @@
 //! and `ArenaQueueSet` holds queues. The two LFU-ranked stacks could not:
 //!
 //! * `LfuCompactHybridStack` needs one ordered bucket per DISTINCT FREQUENCY,
-//!   per tier, because eviction has to find the MINIMUM frequency. That is a
-//!   `BTreeMap<u32, Bucket>` -- unbounded and data-dependent -- and a
-//!   fixed `[u32; MAX_QUEUES]` tag cannot express it.
+//!   per tier, because eviction has to find the MINIMUM frequency. That set is
+//!   unbounded and data-dependent (a `BTreeMap<u32, Bucket>` until cpbl, now
+//!   [`FreqBuckets`]), and a fixed `[u32; MAX_QUEUES]` tag cannot express it.
 //!
 //! * `LruLfuCompactHybridStack` additionally threads a THIRD, recency-ordered
 //!   list over the same slab, for a fast tier that ranks by recency beside a
@@ -27,7 +27,23 @@
 //!
 //! So the ORDERS are kept from `CompactFrequencyChain` and the STORAGE is taken
 //! from the arena. The bucket maps stay: they are O(distinct frequencies), not
-//! O(objects), and were never the cost.
+//! O(objects), and are not a MEMORY cost.
+//!
+//! # The bucket index (cpbl, 2026-11-26)
+//!
+//! They were a TIME cost. The two `BTreeMap<u32, Bucket>`s are replaced by
+//! [`FreqBuckets`]: a linear-probing count -> bucket table plus a 64-ary
+//! presence bitmap for the next count up, with the minimum cached. Every
+//! method below asks the same questions of it that it asked of the maps, so
+//! the structure the chain keeps is unchanged; the differential tests are the
+//! check. One path is new: a `bump` of a key that is ALONE in its bucket, with
+//! no bucket at the next count, re-keys that bucket in place
+//! ([`FreqBuckets::rename_up_one`]) instead of unlinking into an empty bucket
+//! that is then dropped and linking into a new one. The state left is the
+//! same: a bucket at `count + 1` whose native run is that one key. It is aimed
+//! at the hottest keys of a skewed trace, which tend to sit alone at their own
+//! counts (how often a bump takes it was not counted). See
+//! [`freq_buckets`](super::freq_buckets) for the profile that motivated it.
 //!
 //! # What changes, and what it is worth
 //!
@@ -137,8 +153,9 @@
 //! hope: a tier can only hold `D` distinct counts if its keys were touched at
 //! least `1 + 2 + ... + D` times, so `D <= sqrt(2N)` after `N` touches. At the
 //! 1.2e9 records of the largest trace that is under 49,000 buckets per tier,
-//! about 1 MB of keys and values per tier, before a `BTreeMap`'s node overhead
-//! (about 2.5x at worst, with every node at its minimum fill). Real traces sit
+//! about 1 MB of keys and values per tier, before the count table's slack (it
+//! is kept at most half full, so 2 to 4 slots per bucket) and the presence
+//! bitmap (one word per 64 counts, fewer above). Real traces sit
 //! far below the bound: it needs every count from 1 to `D` present at once.
 //!
 //! `LruLfuCompactHybridStack` never demotes through `demote_min_fast` -- its
@@ -147,8 +164,6 @@
 //!
 //! [`ArenaQueueSet`]: super::arena_queue_set::ArenaQueueSet
 //! [`CompactFrequencyChain`]: super::compact_frequency_chain::CompactFrequencyChain
-
-use std::collections::BTreeMap;
 
 use crate::{
 	HashedKey,
@@ -163,30 +178,21 @@ use crate::{
 			SlotSlab,
 		},
 		arena_queue_set::NodePayload,
+		freq_buckets::FreqBuckets,
 	},
 };
 
-// The bucket maps carry the same allocator gating as everything else here, and
-// for the same reason: `get_hybrid_dram_shared_overhead` drops the
+// The bucket index carries the same allocator gating as everything else here,
+// and for the same reason: `get_hybrid_dram_shared_overhead` drops the
 // eviction-stack DRAM charge to ZERO under `eviction_stacks_pmem`, on the
-// premise the stack is not in DRAM. A map that ignored the gate would sit in
-// DRAM and be charged nothing.
+// premise the stack is not in DRAM. `FreqBuckets` allocates on `crate::Hybrid`
+// under that feature, as the slab and the index do.
 //
 // One entry per DISTINCT frequency rather than per object, so this stays small.
-//
-// Under `hybrid_cache_common` the maps allocate through `crate::meta::Metered`
-// (over the same allocator), so their B-tree nodes are counted for M (S5a)
-// where they are made: every other part of this structure counts itself at
-// its growth site, and a `BTreeMap` has none a caller can see. Elsewhere M is
-// never published, and the maps are left unmetered.
-#[cfg(all(feature = "hybrid_cache_common", not(feature = "eviction_stacks_pmem")))]
-type BucketMap = BTreeMap<u32, Bucket, crate::meta::Metered>;
-#[cfg(all(feature = "hybrid_cache_common", feature = "eviction_stacks_pmem"))]
-type BucketMap = BTreeMap<u32, Bucket, crate::meta::Metered<crate::Hybrid>>;
-#[cfg(all(not(feature = "hybrid_cache_common"), not(feature = "eviction_stacks_pmem")))]
-type BucketMap = BTreeMap<u32, Bucket>;
-#[cfg(all(not(feature = "hybrid_cache_common"), feature = "eviction_stacks_pmem"))]
-type BucketMap = BTreeMap<u32, Bucket, crate::Hybrid>;
+// Its `Vec`s are allocated at exactly their capacity, so it counts its own
+// bytes for M (S5a) at its growth sites like every other part of this
+// structure, and needs no meter.
+type BucketMap = FreqBuckets<Bucket>;
 
 /// One frequency's bucket: two intrusive runs over the slab, each `NIL`-ended.
 ///
@@ -209,6 +215,9 @@ struct Bucket {
 }
 
 impl Bucket {
+	/// What an empty table entry holds. Never read as a bucket.
+	const EMPTY: Bucket = Bucket { head: NIL, tail: NIL, demoted_head: NIL, demoted_tail: NIL };
+
 	fn native(slot: u32) -> Self {
 		Bucket { head: slot, tail: slot, demoted_head: NIL, demoted_tail: NIL }
 	}
@@ -220,52 +229,13 @@ impl Bucket {
 	fn is_empty(&self) -> bool {
 		self.head == NIL && self.demoted_head == NIL
 	}
-}
 
-/// What the bucket maps' allocations are charged to: a meter under
-/// `hybrid_cache_common`, nothing elsewhere.
-#[cfg(feature = "hybrid_cache_common")]
-type BucketMeter = crate::meta::Meter;
-#[cfg(not(feature = "hybrid_cache_common"))]
-type BucketMeter = ();
-
-#[cfg(all(feature = "hybrid_cache_common", not(feature = "eviction_stacks_pmem")))]
-fn new_bucket_maps(meter: &BucketMeter) -> (BucketMap, BucketMap) {
-	(
-		BTreeMap::new_in(crate::meta::Metered::new(meter)),
-		BTreeMap::new_in(crate::meta::Metered::new(meter)),
-	)
-}
-
-#[cfg(all(feature = "hybrid_cache_common", feature = "eviction_stacks_pmem"))]
-fn new_bucket_maps(meter: &BucketMeter) -> (BucketMap, BucketMap) {
-	(
-		BTreeMap::new_in(crate::meta::Metered::new_in(crate::Hybrid, meter)),
-		BTreeMap::new_in(crate::meta::Metered::new_in(crate::Hybrid, meter)),
-	)
-}
-
-#[cfg(all(not(feature = "hybrid_cache_common"), not(feature = "eviction_stacks_pmem")))]
-fn new_bucket_maps(_meter: &BucketMeter) -> (BucketMap, BucketMap) {
-	(BTreeMap::new(), BTreeMap::new())
-}
-
-#[cfg(all(not(feature = "hybrid_cache_common"), feature = "eviction_stacks_pmem"))]
-fn new_bucket_maps(_meter: &BucketMeter) -> (BucketMap, BucketMap) {
-	(BTreeMap::new_in(crate::Hybrid), BTreeMap::new_in(crate::Hybrid))
-}
-
-/// The bucket maps' usable bytes, and the meter's own allocation that counts
-/// them. 0 where they are not metered.
-#[cfg(feature = "hybrid_cache_common")]
-fn bucket_bytes(meter: &BucketMeter) -> u64 {
-	meter.bytes() + crate::meta::Meter::own_bytes()
-}
-
-#[cfg(not(feature = "hybrid_cache_common"))]
-#[allow(dead_code)]
-fn bucket_bytes(_meter: &BucketMeter) -> u64 {
-	0
+	/// Whether `slot` is the bucket's only key, in either run.
+	#[inline]
+	fn holds_only(&self, slot: u32) -> bool {
+		(self.head == slot && self.tail == slot && self.demoted_head == NIL)
+			|| (self.demoted_head == slot && self.demoted_tail == slot && self.head == NIL)
+	}
 }
 
 /// Frequency-ordered buckets per tier, plus a recency-ordered list, over one
@@ -281,8 +251,9 @@ pub struct ArenaFrequencyChain {
 	/// Freed slab slots, reused before the slab grows.
 	free: FreeList,
 
-	/// frequency -> that bucket's two intrusive runs (see [`Bucket`]), one map
-	/// per tier. Ordered, so a tier's minimum frequency is its first entry.
+	/// frequency -> that bucket's two intrusive runs (see [`Bucket`]), one index
+	/// per tier. Ordered, so a tier's minimum frequency is its first entry
+	/// (cached: O(1)).
 	///
 	/// Two bucket sets over *one* slab is what lets this replace both of
 	/// `FrequencyChain`'s chains **and** the `entries` map they were paired
@@ -319,30 +290,21 @@ pub struct ArenaFrequencyChain {
 	/// life and every other method behaves exactly as it would without them.
 	recency_head: u32,
 	recency_tail: u32,
-
-	/// What the bucket maps' node allocations are charged to (S5a); see
-	/// `BucketMap`.
-	#[cfg_attr(not(feature = "hybrid_cache_common"), allow(dead_code))]
-	bucket_meter: BucketMeter,
 }
 
 impl Default for ArenaFrequencyChain {
 	fn default() -> Self {
-		let bucket_meter = BucketMeter::default();
-		let (fast_buckets, slow_buckets) = new_bucket_maps(&bucket_meter);
-
 		ArenaFrequencyChain {
 			slots: SlotSlab::new(),
 			index: KeylessIndex::default(),
 			free: FreeList::default(),
-			fast_buckets,
-			slow_buckets,
+			fast_buckets: FreqBuckets::new(Bucket::EMPTY),
+			slow_buckets: FreqBuckets::new(Bucket::EMPTY),
 			fast_len: 0,
 			slow_len: 0,
 			clock: 0,
 			recency_head: NIL,
 			recency_tail: NIL,
-			bucket_meter,
 		}
 	}
 }
@@ -371,19 +333,19 @@ fn node(size: ObjectSize, freq: u32, dram_resident: u8, tier: Tier) -> NodePaylo
 const STAMP_BITS: u32 = 40;
 
 /// The clock's range, and the modulus two stamps' ages are taken in.
-const STAMP_MASK: u64 = (1 << STAMP_BITS) - 1;
+pub(super) const STAMP_MASK: u64 = (1 << STAMP_BITS) - 1;
 
 /// A node's 40-bit last-touch stamp: `ts` is the low 32 bits and `queue`, a
 /// byte this chain has no other use for, the high 8.
 #[inline]
-fn stamp_of(payload: &NodePayload) -> u64 {
+pub(super) fn stamp_of(payload: &NodePayload) -> u64 {
 	((payload.queue as u64) << 32) | payload.ts as u64
 }
 
 /// Writes a 40-bit stamp into `ts` and `queue`. `stamp` is a clock value, so
 /// it is already within [`STAMP_MASK`] and the high byte cannot truncate.
 #[inline]
-fn set_stamp(payload: &mut NodePayload, stamp: u64) {
+pub(super) fn set_stamp(payload: &mut NodePayload, stamp: u64) {
 	debug_assert!(stamp <= STAMP_MASK, "stamp {stamp:#x} is wider than {STAMP_BITS} bits");
 
 	payload.ts = stamp as u32;
@@ -408,8 +370,7 @@ impl ArenaFrequencyChain {
 
 	/// Usable bytes this structure's own allocations hold (S5a): the slab's
 	/// chunks and their table, the index's buckets, the free list, and the two
-	/// bucket maps' B-tree nodes with the meter that counts them (outside
-	/// `hybrid_cache_common` the maps are not metered and count 0). O(1).
+	/// bucket indexes' tables. O(1).
 	// Read only through `PolicyStack::structure_bytes`, which only a tiered
 	// cache's worker calls (S5a).
 	#[cfg_attr(not(feature = "hybrid_cache_common"), allow(dead_code))]
@@ -417,7 +378,8 @@ impl ArenaFrequencyChain {
 		self.slots.allocated_bytes()
 			+ self.index.allocated_bytes()
 			+ self.free.allocated_bytes()
-			+ bucket_bytes(&self.bucket_meter)
+			+ self.fast_buckets.allocated_bytes()
+			+ self.slow_buckets.allocated_bytes()
 	}
 
 	pub fn len(&self) -> usize { self.fast_len + self.slow_len }
@@ -463,14 +425,40 @@ impl ArenaFrequencyChain {
 	/// at that count -- which is why a native append is always in order. At the
 	/// `u32` cap the count stays put but the key is still restamped and moved
 	/// to the newest end, as before.
+	///
+	/// A key ALONE in its bucket (either run) with no bucket at the next count
+	/// takes the in-place path: the bucket is re-keyed to the next count and
+	/// becomes a one-key native run, which is exactly what the unlink (dropping
+	/// the emptied bucket) and the link (creating the next one) would leave.
+	/// The slot's own `prev`/`next` are already `NIL`: it was alone in its run.
 	pub fn bump(&mut self, key: HashedKey) -> u32 {
 		let Some(slot) = self.slot_of(key) else { return 0 };
 		let payload = self.slots[slot as usize].payload;
 		let Some(tier) = payload.tier else { return 0 };
 
+		let next_freq = payload.freq.saturating_add(1);
+
+		let in_place = next_freq != payload.freq && {
+			let buckets = self.buckets(tier);
+			buckets.get(payload.freq).is_some_and(|b| b.holds_only(slot)) && !buckets.contains(next_freq)
+		};
+
+		if in_place {
+			let buckets = match tier {
+				Tier::Fast => &mut self.fast_buckets,
+				Tier::Slow => &mut self.slow_buckets,
+			};
+			*buckets.rename_up_one(payload.freq) = Bucket::native(slot);
+
+			let stamp = self.tick();
+			self.slots[slot as usize].payload.freq = next_freq;
+			set_stamp(&mut self.slots[slot as usize].payload, stamp);
+
+			return next_freq;
+		}
+
 		self.unlink(slot, payload.freq, tier);
 
-		let next_freq = payload.freq.saturating_add(1);
 		let stamp = self.tick();
 		self.slots[slot as usize].payload.freq = next_freq;
 		set_stamp(&mut self.slots[slot as usize].payload, stamp);
@@ -480,10 +468,10 @@ impl ArenaFrequencyChain {
 	}
 
 	/// The least-frequently-used key in a tier: the older of the two run heads
-	/// of its lowest-frequency bucket. O(log D) in the number of distinct
-	/// frequencies present, plus one stamp comparison.
+	/// of its lowest-frequency bucket. O(1): the minimum is cached, plus one
+	/// stamp comparison.
 	pub fn min_key(&self, tier: Tier) -> Option<HashedKey> {
-		let (_, bucket) = self.buckets(tier).iter().next()?;
+		let (_, bucket) = self.buckets(tier).first()?;
 		Some(self.slots[self.bucket_head(bucket) as usize].key)
 	}
 
@@ -492,12 +480,12 @@ impl ArenaFrequencyChain {
 	/// The promotion rule compares a slow key's new count against this: a slow
 	/// key overtakes the fast tier only by *strictly* exceeding its minimum.
 	pub fn min_count(&self, tier: Tier) -> Option<u32> {
-		self.buckets(tier).keys().next().copied()
+		self.buckets(tier).first_key()
 	}
 
 	/// The least-frequently-used key in a tier together with its count.
 	pub fn min_with_count(&self, tier: Tier) -> Option<(HashedKey, u32)> {
-		let (&freq, bucket) = self.buckets(tier).iter().next()?;
+		let (freq, bucket) = self.buckets(tier).first()?;
 		Some((self.slots[self.bucket_head(bucket) as usize].key, freq))
 	}
 
@@ -517,7 +505,7 @@ impl ArenaFrequencyChain {
 	///
 	/// Stamps are distinct between live keys (each tick is written into one
 	/// key), so the slow-on-a-tie rule is a determinism rule, not a policy.
-	/// Two `BTreeMap` first-entry lookups and at most four stamp reads: two to
+	/// Two cached-minimum lookups and at most four stamp reads: two to
 	/// pick the slow bucket's head between its runs (a fast bucket never has a
 	/// demoted run, so its head costs none), and two to compare across tiers.
 	///
@@ -525,11 +513,11 @@ impl ArenaFrequencyChain {
 	/// module doc). Past it, the cross-tier comparison can hand the eviction
 	/// to the wrong tier's head -- a different victim, no corruption.
 	pub fn min_over_both_tiers(&self) -> Option<(HashedKey, u32, Tier)> {
-		let head = |(&freq, bucket): (&u32, &Bucket)| (self.bucket_head(bucket), freq);
+		let head = |(freq, bucket): (u32, &Bucket)| (self.bucket_head(bucket), freq);
 
 		let (slot, freq, tier) = match (
-			self.slow_buckets.iter().next().map(head),
-			self.fast_buckets.iter().next().map(head),
+			self.slow_buckets.first().map(head),
+			self.fast_buckets.first().map(head),
 		) {
 			(None, None) => return None,
 			(Some((slot, freq)), None) => (slot, freq, Tier::Slow),
@@ -629,7 +617,7 @@ impl ArenaFrequencyChain {
 	/// is why there is no `demote(key)`.
 	pub fn demote_min_fast(&mut self) -> Option<(HashedKey, NodePayload)> {
 		let (freq, slot) = {
-			let (&freq, bucket) = self.fast_buckets.iter().next()?;
+			let (freq, bucket) = self.fast_buckets.first()?;
 			debug_assert_eq!(bucket.demoted_head, NIL, "a fast bucket never holds a demoted run");
 			(freq, bucket.head)
 		};
@@ -977,7 +965,7 @@ impl ArenaFrequencyChain {
 
 		self.slots[slot as usize].next = NIL;
 
-		match buckets.get_mut(&freq) {
+		match buckets.get_mut(freq) {
 			// A bucket can exist with an EMPTY native run when only demoted
 			// keys hold it, so the run's own tail decides, not the bucket.
 			Some(bucket) if bucket.tail != NIL => {
@@ -1007,7 +995,7 @@ impl ArenaFrequencyChain {
 	fn link_demoted(&mut self, slot: u32, freq: u32) {
 		self.slots[slot as usize].next = NIL;
 
-		match self.slow_buckets.get(&freq).map(|b| b.demoted_tail) {
+		match self.slow_buckets.get(freq).map(|b| b.demoted_tail) {
 			Some(old_tail) if old_tail != NIL => {
 				debug_assert!(
 					self.not_newer(
@@ -1019,11 +1007,11 @@ impl ArenaFrequencyChain {
 
 				self.slots[old_tail as usize].next = slot;
 				self.slots[slot as usize].prev = old_tail;
-				self.slow_buckets.get_mut(&freq).expect("just read").demoted_tail = slot;
+				self.slow_buckets.get_mut(freq).expect("just read").demoted_tail = slot;
 			},
 
 			Some(_) => {
-				let bucket = self.slow_buckets.get_mut(&freq).expect("just read");
+				let bucket = self.slow_buckets.get_mut(freq).expect("just read");
 				bucket.demoted_head = slot;
 				bucket.demoted_tail = slot;
 				self.slots[slot as usize].prev = NIL;
@@ -1055,14 +1043,14 @@ impl ArenaFrequencyChain {
 			Tier::Slow => &mut self.slow_buckets,
 		};
 
-		if let Some(bucket) = buckets.get_mut(&freq) {
+		if let Some(bucket) = buckets.get_mut(freq) {
 			if bucket.head == slot { bucket.head = next; }
 			if bucket.tail == slot { bucket.tail = prev; }
 			if bucket.demoted_head == slot { bucket.demoted_head = next; }
 			if bucket.demoted_tail == slot { bucket.demoted_tail = prev; }
 
 			if bucket.is_empty() {
-				buckets.remove(&freq);
+				buckets.remove(freq);
 			}
 		}
 	}
@@ -1077,9 +1065,9 @@ mod tests {
 	};
 
 	/// S5a: the chain's own count of its bytes is what the allocator holds for
-	/// it -- slab, index, free list AND the two bucket maps' B-tree nodes --
-	/// while 300 distinct frequencies grow the fast map past one node, keys
-	/// move to the slow map, removals empty buckets (and free their nodes) and
+	/// it -- slab, index, free list AND the two bucket indexes' tables --
+	/// while 300 distinct frequencies grow the fast index's tables, keys
+	/// move to the slow index, removals empty buckets and
 	/// the free list fills, and after a clear. Checked after every operation.
 	#[cfg(feature = "hybrid_cache_common")]
 	#[test]
@@ -1088,7 +1076,7 @@ mod tests {
 		let live = || (crate::meta::thread_live_bytes() - base) as u64;
 		let mut chain = ArenaFrequencyChain::default();
 
-		assert_eq!(live(), chain.allocated_bytes(), "a new chain: the meter's Arc, nothing else");
+		assert_eq!(live(), chain.allocated_bytes(), "a new chain: nothing allocated yet");
 
 		let key = |i: u64| i.wrapping_mul(GOLDEN) | 1;
 
@@ -1121,7 +1109,7 @@ mod tests {
 
 		chain.clear();
 		assert_eq!(live(), chain.allocated_bytes(), "after a clear");
-		assert!(chain.allocated_bytes() < grown, "the clear freed the bucket maps' nodes");
+		assert!(chain.allocated_bytes() < grown, "the clear freed the bucket indexes' tables");
 
 		drop(chain);
 		assert_eq!(live(), 0, "the chain freed everything it counted");

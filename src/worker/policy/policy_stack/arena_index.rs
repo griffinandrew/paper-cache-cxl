@@ -22,7 +22,8 @@
 //! Two structures now thread orders over this node, and they need different
 //! orders. [`ArenaQueueSet`] holds `MAX_QUEUES` intrusive queues in a fixed
 //! `[u32; 4]` of heads and tails. [`ArenaFrequencyChain`] holds one ordered
-//! bucket per DISTINCT frequency, in a `BTreeMap` per tier, because LFU
+//! bucket per DISTINCT frequency, in a `FreqBuckets` count index per tier
+//! (a `BTreeMap` until cpbl), because LFU
 //! eviction has to find the MINIMUM frequency and a four-queue tag cannot
 //! express that; it also threads a third, recency-ordered list over the same
 //! slab for the design whose fast tier ranks by recency and whose slow tier

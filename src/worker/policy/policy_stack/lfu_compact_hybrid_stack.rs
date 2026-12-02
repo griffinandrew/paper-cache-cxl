@@ -40,7 +40,12 @@
 //! # The global-eviction variant: `lfu-global-compact-hybrid`
 //!
 //! The same stack also serves `PaperPolicy::LfuGlobalCompactHybrid`, built by
-//! [`LfuCompactHybridStack::new_global`]. Admission, the latch, the strict
+//! [`LfuCompactHybridStack::new_global`], over a different chain:
+//! [`BoundaryChain`], one `(count, stamp)` order over both tiers with a
+//! pointer at the lowest fast key, where `lfu-compact-hybrid` keeps a bucket
+//! set per tier ([`ArenaFrequencyChain`]). The stack is generic over
+//! [`LfuChain`]; every decision below is the same over either chain, which
+//! `the_boundary_chain_changes_nothing_the_global_stack_does` checks. Admission, the latch, the strict
 //! promotion rule, the settle, the migrations and every overhead term are the
 //! ones above. Two things differ, both keyed off [`EvictionScope`]:
 //!
@@ -147,6 +152,8 @@ use crate::{
 		Placement,
 		SetEvent,
 		arena_frequency_chain::ArenaFrequencyChain,
+		arena_queue_set::NodePayload,
+		boundary_chain::BoundaryChain,
 		narrow_resident, drain_target, placed,
 	},
 };
@@ -167,10 +174,62 @@ pub enum EvictionScope {
 	Global,
 }
 
-pub struct LfuCompactHybridStack {
+/// What [`LfuCompactHybridStack`] asks of its chain. `lfu-compact-hybrid` runs
+/// on [`ArenaFrequencyChain`] (a bucket set per tier); `lfu-global-compact-
+/// hybrid` runs on [`BoundaryChain`] (one order over both tiers, fast from a
+/// boundary pointer up), which its global eviction and promotion rule make
+/// possible -- see that module's doc. Every method is the chain's own.
+pub trait LfuChain: Default + Send {
+	fn len(&self) -> usize;
+	fn fast_len(&self) -> usize;
+	fn slow_len(&self) -> usize;
+	fn contains(&self, key: HashedKey) -> bool;
+	fn get(&self, key: HashedKey) -> Option<NodePayload>;
+	fn insert(&mut self, key: HashedKey, size: ObjectSize, dram_resident: u8, tier: Tier);
+	fn bump(&mut self, key: HashedKey) -> u32;
+	fn min_count(&self, tier: Tier) -> Option<u32>;
+	fn min_with_count(&self, tier: Tier) -> Option<(HashedKey, u32)>;
+	fn min_over_both_tiers(&self) -> Option<(HashedKey, u32, Tier)>;
+	fn remove(&mut self, key: HashedKey) -> Option<NodePayload>;
+	fn set_tier(&mut self, key: HashedKey, tier: Tier);
+	fn demote_min_fast(&mut self) -> Option<(HashedKey, NodePayload)>;
+	fn resize(&mut self, key: HashedKey, size: ObjectSize, dram_resident: u8);
+	fn clear(&mut self);
+	fn allocated_bytes(&self) -> u64;
+}
+
+/// `LfuChain` by the chain's inherent methods, which a qualified path picks
+/// over the trait's.
+macro_rules! lfu_chain_by_inherent_methods {
+	($chain:ty) => {
+		impl LfuChain for $chain {
+			#[inline] fn len(&self) -> usize { <$chain>::len(self) }
+			#[inline] fn fast_len(&self) -> usize { <$chain>::fast_len(self) }
+			#[inline] fn slow_len(&self) -> usize { <$chain>::slow_len(self) }
+			#[inline] fn contains(&self, key: HashedKey) -> bool { <$chain>::contains(self, key) }
+			#[inline] fn get(&self, key: HashedKey) -> Option<NodePayload> { <$chain>::get(self, key) }
+			#[inline] fn insert(&mut self, key: HashedKey, size: ObjectSize, dram_resident: u8, tier: Tier) { <$chain>::insert(self, key, size, dram_resident, tier) }
+			#[inline] fn bump(&mut self, key: HashedKey) -> u32 { <$chain>::bump(self, key) }
+			#[inline] fn min_count(&self, tier: Tier) -> Option<u32> { <$chain>::min_count(self, tier) }
+			#[inline] fn min_with_count(&self, tier: Tier) -> Option<(HashedKey, u32)> { <$chain>::min_with_count(self, tier) }
+			#[inline] fn min_over_both_tiers(&self) -> Option<(HashedKey, u32, Tier)> { <$chain>::min_over_both_tiers(self) }
+			#[inline] fn remove(&mut self, key: HashedKey) -> Option<NodePayload> { <$chain>::remove(self, key) }
+			#[inline] fn set_tier(&mut self, key: HashedKey, tier: Tier) { <$chain>::set_tier(self, key, tier) }
+			#[inline] fn demote_min_fast(&mut self) -> Option<(HashedKey, NodePayload)> { <$chain>::demote_min_fast(self) }
+			#[inline] fn resize(&mut self, key: HashedKey, size: ObjectSize, dram_resident: u8) { <$chain>::resize(self, key, size, dram_resident) }
+			#[inline] fn clear(&mut self) { <$chain>::clear(self) }
+			#[inline] fn allocated_bytes(&self) -> u64 { <$chain>::allocated_bytes(self) }
+		}
+	};
+}
+
+lfu_chain_by_inherent_methods!(ArenaFrequencyChain);
+lfu_chain_by_inherent_methods!(BoundaryChain);
+
+pub struct LfuCompactHybridStack<C = ArenaFrequencyChain> {
 	/// Both tiers, one slab. Replaces `LfuHybridStack`'s `fast_chain`,
 	/// `slow_chain` and `entries` together.
-	chain: ArenaFrequencyChain,
+	chain: C,
 
 	/// Which policy this stack is: slow-first or global eviction.
 	scope: EvictionScope,
@@ -210,21 +269,27 @@ pub struct LfuCompactHybridStack {
 	measured: Option<CacheSize>,
 }
 
-impl LfuCompactHybridStack {
-	/// `PaperPolicy::LfuCompactHybrid`: slow-first eviction.
+impl LfuCompactHybridStack<ArenaFrequencyChain> {
+	/// `PaperPolicy::LfuCompactHybrid`: slow-first eviction, over a bucket set
+	/// per tier.
 	pub fn new(fast_capacity: CacheSize) -> Self {
 		Self::with_scope(fast_capacity, EvictionScope::SlowFirst)
 	}
+}
 
+impl LfuCompactHybridStack<BoundaryChain> {
 	/// `PaperPolicy::LfuGlobalCompactHybrid`: global eviction plus the
-	/// credit-limited refill. Everything else is `new`'s.
+	/// credit-limited refill, over one order with a boundary pointer
+	/// ([`BoundaryChain`]). Everything else is `new`'s.
 	pub fn new_global(fast_capacity: CacheSize) -> Self {
 		Self::with_scope(fast_capacity, EvictionScope::Global)
 	}
+}
 
+impl<C: LfuChain> LfuCompactHybridStack<C> {
 	fn with_scope(fast_capacity: CacheSize, scope: EvictionScope) -> Self {
 		LfuCompactHybridStack {
-			chain: ArenaFrequencyChain::default(),
+			chain: C::default(),
 			scope,
 			refill_credit: 0,
 			fast_capacity,
@@ -540,7 +605,7 @@ impl LfuCompactHybridStack {
 	}
 }
 
-impl PolicyStack for LfuCompactHybridStack {
+impl<C: LfuChain> PolicyStack for LfuCompactHybridStack<C> {
 	fn is_policy(&self, policy: &PaperPolicy) -> bool {
 		match self.scope {
 			EvictionScope::SlowFirst => matches!(policy, PaperPolicy::LfuCompactHybrid),
@@ -754,7 +819,7 @@ impl PolicyStack for LfuCompactHybridStack {
 mod tests {
 	use super::*;
 
-	fn drain(stack: &mut LfuCompactHybridStack) -> Vec<(HashedKey, Tier)> {
+	fn drain(stack: &mut LfuCompactHybridStack<impl LfuChain>) -> Vec<(HashedKey, Tier)> {
 		stack.drain_tier_migrations()
 	}
 
@@ -1015,7 +1080,7 @@ mod tests {
 	/// once. The fast tier now holds a key, 2, tied at the minimum count with
 	/// three slow keys that all reached that count after it did -- the shape
 	/// on which the two eviction scopes disagree.
-	fn cohort(stack: &mut LfuCompactHybridStack) {
+	fn cohort(stack: &mut LfuCompactHybridStack<impl LfuChain>) {
 		for key in 1..=5 {
 			stack.insert(key, 40);
 		}
@@ -1217,7 +1282,7 @@ mod tests {
 	/// Keys 1, 2 and 3 fast, 4 and 5 slow, key 1 hit once; then global
 	/// eviction takes fast keys 2 and 3 -- 80 bytes of credit -- leaving key 1
 	/// alone in DRAM at count 2.
-	fn credited(stack: &mut LfuCompactHybridStack) {
+	fn credited(stack: &mut LfuCompactHybridStack<impl LfuChain>) {
 		for key in 1..=5 {
 			stack.insert(key, 40);
 		}
@@ -1317,7 +1382,7 @@ mod tests {
 	/// with the test's own record of every live key's bytes and count -- which
 	/// decides when capacity eviction runs, and recognises a refill.
 	struct Replay {
-		tiered: LfuCompactHybridStack,
+		tiered: LfuCompactHybridStack<BoundaryChain>,
 		flat: crate::worker::policy::policy_stack::lfu_compact_stack::LfuCompactStack,
 		live: std::collections::HashMap<HashedKey, (ObjectSize, u32)>,
 		used: u64,
@@ -1679,5 +1744,196 @@ mod tests {
 
 		assert_eq!(second, 0, "draining twice must not double-count");
 		assert!(first <= 1);
+	}
+
+	// ── BoundaryChain: lfu-global over one order with a boundary pointer ──
+
+	fn rng(state: &mut u64) -> u64 {
+		*state ^= *state << 13;
+		*state ^= *state >> 7;
+		*state ^= *state << 17;
+		*state
+	}
+
+	/// The global stack over `BoundaryChain` (what `new_global` builds) and
+	/// over `ArenaFrequencyChain` (what it built before), driven by the same
+	/// random history -- admissions fast and slow, structural values, hits,
+	/// deletes, budget resizes and capacity eviction -- agree on every victim,
+	/// migration, demotion count, gauge, latch, credit and tier, step by step.
+	#[test]
+	fn the_boundary_chain_changes_nothing_the_global_stack_does() {
+		for seed in 1..=10u64 {
+			let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+			let fast: CacheSize = 300 + seed * 41;
+			let total = fast * 4;
+			let overhead = if seed % 3 == 0 { 3 } else { 0 };
+
+			let mut split = LfuCompactHybridStack::<ArenaFrequencyChain>::with_scope(fast, EvictionScope::Global)
+				.with_shared_overhead(overhead);
+			let mut one = LfuCompactHybridStack::new_global(fast).with_shared_overhead(overhead);
+			let keys = 20 + seed * 9;
+
+			for step in 0..30_000 {
+				let key = rng(&mut state) % keys + 1;
+				let op = rng(&mut state) % 100;
+
+				match op {
+					0..=34 => {
+						// One value in 40 is larger than the whole fast tier.
+						let size = (match rng(&mut state) % 40 {
+							0 => fast + 1 + rng(&mut state) % 200,
+							_ => 1 + rng(&mut state) % 90,
+						}) as ObjectSize;
+
+						split.insert(key, size);
+						one.insert(key, size);
+					},
+
+					35..=88 => { split.update(key); one.update(key); },
+					89..=94 => { split.remove(key); one.remove(key); },
+
+					95..=96 => {
+						let size = fast * (40 + rng(&mut state) % 120) / 100;
+						split.resize_fast_tier(size);
+						one.resize_fast_tier(size);
+					},
+
+					97 if rng(&mut state) % 40 == 0 => { split.clear(); one.clear(); },
+					_ => {},
+				}
+
+				while split.fast_bytes_used() + split.slow_bytes_used() > total {
+					let victim = split.evict_one();
+					assert_eq!(victim, one.evict_one(), "seed {seed} step {step}: victim");
+
+					if victim.is_none() {
+						break;
+					}
+				}
+
+				assert_eq!(split.drain_tier_migrations(), one.drain_tier_migrations(), "seed {seed} step {step}: migrations");
+				assert_eq!(split.drain_demotions(), one.drain_demotions(), "seed {seed} step {step}: demotions");
+				assert_eq!(
+					(split.fast_bytes_used(), split.slow_bytes_used(), split.fast_object_count(), split.slow_object_count()),
+					(one.fast_bytes_used(), one.slow_bytes_used(), one.fast_object_count(), one.slow_object_count()),
+					"seed {seed} step {step}: gauges",
+				);
+				assert_eq!(split.admission_latched(), one.admission_latched(), "seed {seed} step {step}: latch");
+				assert_eq!(split.refill_credit(), one.refill_credit(), "seed {seed} step {step}: credit");
+				assert_eq!(split.tier_of(key), one.tier_of(key), "seed {seed} step {step}: tier");
+				assert_eq!(split.chain.get(key), one.chain.get(key), "seed {seed} step {step}: payload");
+			}
+		}
+	}
+
+	/// Moving-mode micro-benchmark: the global stack over one chain
+	/// (`PAPER_LFU_CHAIN=split` for `ArenaFrequencyChain`, `boundary` for
+	/// `BoundaryChain`) replaying a Twitter v2 trace's keys and key+value
+	/// sizes: `update` on a hit, `insert` on first sight, then eviction while
+	/// over capacity. Fast tier and total are fractions of the replay's own
+	/// key+value working set (`PAPER_LFU_FAST_FRAC`, default 0.1;
+	/// `PAPER_LFU_TOTAL_FRAC`, default 0.5), so the tiers move and capacity
+	/// evicts. Prints ns per record, the move and eviction counts and a digest
+	/// of every victim and migration: equal digests across the two arms mean
+	/// the same decisions. Run with `PAPER_BUMP_TRACE=<cluster.bin>
+	/// PAPER_BUMP_LIMIT=<records> PAPER_LFU_CHAIN=<arm> cargo test --release --
+	/// --ignored global_stack_cost_on_a_trace --nocapture`.
+	#[test]
+	#[ignore]
+	fn global_stack_cost_on_a_trace() {
+		use std::time::Instant;
+
+		let path = std::env::var("PAPER_BUMP_TRACE").expect("PAPER_BUMP_TRACE");
+		let limit: usize = std::env::var("PAPER_BUMP_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+		let arm = std::env::var("PAPER_LFU_CHAIN").expect("PAPER_LFU_CHAIN=split|boundary");
+		let frac = |name: &str, default: f64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+
+		let t = Instant::now();
+		let records = crate::worker::policy::policy_stack::boundary_chain::bump_bench::records(&path, limit);
+
+		let mut seen = std::collections::HashSet::with_capacity(1 << 22);
+		let wss: u64 = records.iter().filter(|(k, _)| seen.insert(*k)).map(|&(_, size)| size as u64).sum();
+		drop(seen);
+
+		let fast = (wss as f64 * frac("PAPER_LFU_FAST_FRAC", 0.1)) as CacheSize;
+		let total = (wss as f64 * frac("PAPER_LFU_TOTAL_FRAC", 0.5)) as CacheSize;
+		eprintln!("GLOBALBENCH parsed {} records in {:.1}s; key+value wss={} fast={} total={} arm={}", records.len(), t.elapsed().as_secs_f64(), wss, fast, total, arm);
+
+		match arm.as_str() {
+			"split" => replay(LfuCompactHybridStack::<ArenaFrequencyChain>::with_scope(fast, EvictionScope::Global), &records, total, &arm),
+			"boundary" => replay(LfuCompactHybridStack::new_global(fast), &records, total, &arm),
+			other => panic!("PAPER_LFU_CHAIN={other}: split or boundary"),
+		}
+	}
+
+	fn replay<C: LfuChain>(mut stack: LfuCompactHybridStack<C>, records: &[(HashedKey, u32)], total: CacheSize, arm: &str) {
+		use std::time::Instant;
+
+		let mix = |digest: u64, x: u64| (digest ^ x).wrapping_mul(0x0000_0100_0000_01B3);
+		let mut digest = 0xCBF2_9CE4_8422_2325u64;
+		let (mut hits, mut evictions, mut to_fast, mut to_slow, mut demotions) = (0u64, 0u64, 0u64, 0u64, 0u64);
+		let segment = records.len().div_ceil(8).max(1);
+		let start = Instant::now();
+		let mut seg_start = start;
+
+		for (i, &(key, size)) in records.iter().enumerate() {
+			if stack.contains(key) {
+				hits += 1;
+				stack.update(key);
+			} else {
+				stack.insert(key, size as ObjectSize);
+			}
+
+			while stack.fast_used + stack.slow_used > total {
+				match stack.evict_one() {
+					Some(victim) => { evictions += 1; digest = mix(digest, victim); },
+					None => break,
+				}
+			}
+
+			if !stack.migrations.is_empty() {
+				for (k, tier) in stack.drain_tier_migrations() {
+					match tier {
+						Tier::Fast => to_fast += 1,
+						Tier::Slow => to_slow += 1,
+					}
+
+					digest = mix(digest, k ^ (tier == Tier::Fast) as u64);
+				}
+			}
+
+			demotions += stack.drain_demotions();
+
+			if (i + 1) % segment == 0 {
+				let now = Instant::now();
+				eprintln!(
+					"GLOBALBENCH {arm} segment {} ns/record={:.1} fast_keys={} slow_keys={}",
+					(i + 1) / segment,
+					(now - seg_start).as_nanos() as f64 / segment as f64,
+					stack.chain.fast_len(),
+					stack.chain.slow_len(),
+				);
+				seg_start = now;
+			}
+		}
+
+		let elapsed = start.elapsed();
+		eprintln!(
+			"GLOBALBENCH {arm} total records={} ns/record={:.1} secs={:.2} hits={} evictions={} to_fast={} to_slow={} demotions={} fast_keys={} slow_keys={} fast_used={} slow_used={} allocated_bytes={} digest={:016x}",
+			records.len(),
+			elapsed.as_nanos() as f64 / records.len() as f64,
+			elapsed.as_secs_f64(),
+			hits,
+			evictions,
+			to_fast,
+			to_slow,
+			demotions,
+			stack.chain.fast_len(),
+			stack.chain.slow_len(),
+			stack.fast_used,
+			stack.slow_used,
+			stack.chain.allocated_bytes(),
+			digest,
+		);
 	}
 }
