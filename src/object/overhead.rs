@@ -623,6 +623,8 @@ fn stack_dram_overhead(policy: &PaperPolicy) -> ObjectSize {
 		| PaperPolicy::TwoQCompactHybrid(..)
 		| PaperPolicy::TwoQFastAdmissionReprieveCompactHybrid(..)
 		| PaperPolicy::TwoQFullFastAdmissionCompactHybrid(..)
+		| PaperPolicy::WTinyLfuCompactHybrid(..)
+		| PaperPolicy::WTinyLfuAdaptiveCompactHybrid(..)
 		| PaperPolicy::TwoQGhostCompactHybrid(..)
 		| PaperPolicy::S3FifoCompactHybrid(..)
 		| PaperPolicy::S3FifoFaithfulCompactHybrid(..)

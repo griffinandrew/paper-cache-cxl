@@ -569,7 +569,7 @@ impl<K, V> TieredObjectMap<K, V> {
 	/// `amount` shards under `config` with the stack-driven row policy on a set-associative DRAM table of `lines`
 	/// lines a shard (refused as the environment's would be, `kind` other than `stack` included). No copy cache.
 	pub fn with_row_table_sa(amount: usize, config: SplitConfig, kind: RowPolicyKind, lines: usize) -> Self {
-		Self::with_parts(amount, config, 0, Some((kind, (lines * SA_WAYS * amount).max(1) as u64)), false, Some(lines))
+		Self::with_parts(amount, config, 0, Some((kind, (lines * SA_WAYS * amount).max(1) as u64)), false, Some(lines), None)
 	}
 
 	/// rs2: `with_row_table_sa` with `choices` candidate lines a key (1 or 2; 1 under two lines), whatever the
@@ -604,6 +604,12 @@ impl<K, V> TieredObjectMap<K, V> {
 
 	/// The stack's DRAM row table, for its `ROWSTACK` line: the SA geometry and the stack's share, or `hashbrown`.
 	pub fn row_table_note(&self) -> String {
+		// rf14: the fixed F14 table's geometry and the stack's share.
+		if self.rf_chunks != 0 {
+			let capacity = self.rf_chunks * super::f14::MAX_FILL;
+			return format!("f14_chunks_per_shard={} f14_capacity={} stack_rows=capacity_x_{}", self.rf_chunks, capacity * self.shards.len(), super::row_f14::fill());
+		}
+
 		match self.sa_lines {
 			0 => "hashbrown".to_string(),
 			lines => format!("sa_lines_per_shard={lines} sa_ways={} stack_rows=ways_x_{SA_STACK_SHARE} sa_choices={}", lines * SA_WAYS * self.shards.len(), self.sa_choices),
@@ -704,7 +710,7 @@ mod tests {
 		let none = stack(4, 0);
 		assert_eq!((none.row_policy(), none.row_sa_lines()), (None, 0));
 
-		let copy = Map::with_parts(4, SplitConfig { all_cxl: true, ..SplitConfig::ORIGINAL }, 64 * 1024, Some((RowPolicyKind::Stack, 1000)), false, Some(8));
+		let copy = Map::with_parts(4, SplitConfig { all_cxl: true, ..SplitConfig::ORIGINAL }, 64 * 1024, Some((RowPolicyKind::Stack, 1000)), false, Some(8), None);
 		assert_eq!((copy.row_policy(), copy.row_sa_lines()), (None, 0), "the copy cache refuses the policy, so SA too");
 
 		let on = stack(4, 8);

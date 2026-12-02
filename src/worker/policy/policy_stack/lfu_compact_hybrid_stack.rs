@@ -1771,6 +1771,7 @@ mod tests {
 			let mut split = LfuCompactHybridStack::<ArenaFrequencyChain>::with_scope(fast, EvictionScope::Global)
 				.with_shared_overhead(overhead);
 			let mut one = LfuCompactHybridStack::new_global(fast).with_shared_overhead(overhead);
+			one.chain = BoundaryChain::with_decay(0);
 			let keys = 20 + seed * 9;
 
 			for step in 0..30_000 {
@@ -1826,6 +1827,97 @@ mod tests {
 		}
 	}
 
+	lfu_chain_by_inherent_methods!(crate::worker::policy::policy_stack::boundary_chain::reference::Reference);
+
+	/// Decay through the whole stack: the global stack over `BoundaryChain`
+	/// with decay against the same stack over the plain reference order with
+	/// the same decay (`boundary_chain::reference::Reference`), driven by the
+	/// history above -- with halvings by the trigger (factor 1 and 3) and at
+	/// random between steps. Every victim, migration, demotion count, gauge,
+	/// latch, credit, tier, payload and the whole order agree step by step,
+	/// and the chain's own invariants hold.
+	#[test]
+	fn decay_through_the_global_stack_matches_the_reference_order() {
+		use crate::worker::policy::policy_stack::boundary_chain::reference::Reference;
+
+		for factor in [1u64, 3] {
+			for seed in 1..=8u64 {
+				let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+				let fast: CacheSize = 300 + seed * 41;
+				let total = fast * 4;
+				let overhead = if seed % 3 == 0 { 3 } else { 0 };
+
+				let mut want = LfuCompactHybridStack::<Reference>::with_scope(fast, EvictionScope::Global)
+					.with_shared_overhead(overhead);
+				want.chain = Reference::with_decay(factor);
+				let mut one = LfuCompactHybridStack::new_global(fast).with_shared_overhead(overhead);
+				one.chain = BoundaryChain::with_decay(factor);
+				let keys = 20 + seed * 9;
+
+				for step in 0..30_000 {
+					let key = rng(&mut state) % keys + 1;
+					let op = rng(&mut state) % 100;
+					let at = format!("factor {factor} seed {seed} step {step}");
+
+					match op {
+						0..=34 => {
+							let size = (match rng(&mut state) % 40 {
+								0 => fast + 1 + rng(&mut state) % 200,
+								_ => 1 + rng(&mut state) % 90,
+							}) as ObjectSize;
+
+							want.insert(key, size);
+							one.insert(key, size);
+						},
+
+						35..=86 => { want.update(key); one.update(key); },
+						87..=92 => { want.remove(key); one.remove(key); },
+
+						93..=94 => {
+							let size = fast * (40 + rng(&mut state) % 120) / 100;
+							want.resize_fast_tier(size);
+							one.resize_fast_tier(size);
+						},
+
+						95..=96 => { want.chain.decay(); one.chain.decay(); },
+						97 if rng(&mut state) % 40 == 0 => { want.clear(); one.clear(); },
+						_ => {},
+					}
+
+					while want.fast_bytes_used() + want.slow_bytes_used() > total {
+						let victim = want.evict_one();
+						assert_eq!(victim, one.evict_one(), "{at}: victim");
+
+						if victim.is_none() {
+							break;
+						}
+					}
+
+					assert_eq!(want.drain_tier_migrations(), one.drain_tier_migrations(), "{at}: migrations");
+					assert_eq!(want.drain_demotions(), one.drain_demotions(), "{at}: demotions");
+					assert_eq!(
+						(want.fast_bytes_used(), want.slow_bytes_used(), want.fast_object_count(), want.slow_object_count()),
+						(one.fast_bytes_used(), one.slow_bytes_used(), one.fast_object_count(), one.slow_object_count()),
+						"{at}: gauges",
+					);
+					assert_eq!(want.admission_latched(), one.admission_latched(), "{at}: latch");
+					assert_eq!(want.refill_credit(), one.refill_credit(), "{at}: credit");
+					assert_eq!(want.tier_of(key), one.tier_of(key), "{at}: tier");
+
+					let order: Vec<_> = want.chain.order.iter().map(|e| (e.0, e.1, e.2)).collect();
+					assert_eq!(order, one.chain.order(), "{at}: order");
+					assert_eq!(want.chain.decays(), one.chain.decays(), "{at}: halvings");
+
+					let project = |p: Option<NodePayload>| p.map(|p| (p.size, p.freq, p.tier, p.dram_resident));
+					assert_eq!(project(want.chain.get(key)), project(one.chain.get(key)), "{at}: payload");
+					one.chain.check();
+				}
+
+				assert!(want.chain.triggered >= 10, "factor {factor} seed {seed}: the trigger fired only {} times", want.chain.triggered);
+			}
+		}
+	}
+
 	/// Moving-mode micro-benchmark: the global stack over one chain
 	/// (`PAPER_LFU_CHAIN=split` for `ArenaFrequencyChain`, `boundary` for
 	/// `BoundaryChain`) replaying a Twitter v2 trace's keys and key+value
@@ -1837,7 +1929,10 @@ mod tests {
 	/// of every victim and migration: equal digests across the two arms mean
 	/// the same decisions. Run with `PAPER_BUMP_TRACE=<cluster.bin>
 	/// PAPER_BUMP_LIMIT=<records> PAPER_LFU_CHAIN=<arm> cargo test --release --
-	/// --ignored global_stack_cost_on_a_trace --nocapture`.
+	/// --ignored global_stack_cost_on_a_trace --nocapture`. `fast_hits` counts
+	/// the hits on a key that was fast when it was hit. With
+	/// `PAPER_LFU_DECAY=<k>` the boundary arm halves (see `BoundaryChain`) and
+	/// prints its halvings.
 	#[test]
 	#[ignore]
 	fn global_stack_cost_on_a_trace() {
@@ -1860,28 +1955,35 @@ mod tests {
 		eprintln!("GLOBALBENCH parsed {} records in {:.1}s; key+value wss={} fast={} total={} arm={}", records.len(), t.elapsed().as_secs_f64(), wss, fast, total, arm);
 
 		match arm.as_str() {
-			"split" => replay(LfuCompactHybridStack::<ArenaFrequencyChain>::with_scope(fast, EvictionScope::Global), &records, total, &arm),
-			"boundary" => replay(LfuCompactHybridStack::new_global(fast), &records, total, &arm),
+			"split" => { replay(LfuCompactHybridStack::<ArenaFrequencyChain>::with_scope(fast, EvictionScope::Global), &records, total, &arm); },
+			"boundary" => {
+				let stack = replay(LfuCompactHybridStack::new_global(fast), &records, total, &arm);
+				eprintln!("GLOBALBENCH {arm} decays={}", stack.chain.decays());
+			},
 			other => panic!("PAPER_LFU_CHAIN={other}: split or boundary"),
 		}
 	}
 
-	fn replay<C: LfuChain>(mut stack: LfuCompactHybridStack<C>, records: &[(HashedKey, u32)], total: CacheSize, arm: &str) {
+	fn replay<C: LfuChain>(mut stack: LfuCompactHybridStack<C>, records: &[(HashedKey, u32)], total: CacheSize, arm: &str) -> LfuCompactHybridStack<C> {
 		use std::time::Instant;
 
 		let mix = |digest: u64, x: u64| (digest ^ x).wrapping_mul(0x0000_0100_0000_01B3);
 		let mut digest = 0xCBF2_9CE4_8422_2325u64;
-		let (mut hits, mut evictions, mut to_fast, mut to_slow, mut demotions) = (0u64, 0u64, 0u64, 0u64, 0u64);
+		let (mut hits, mut fast_hits, mut evictions, mut to_fast, mut to_slow, mut demotions) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
 		let segment = records.len().div_ceil(8).max(1);
 		let start = Instant::now();
 		let mut seg_start = start;
 
 		for (i, &(key, size)) in records.iter().enumerate() {
-			if stack.contains(key) {
-				hits += 1;
-				stack.update(key);
-			} else {
-				stack.insert(key, size as ObjectSize);
+			// One probe, as `contains` was: the tier says whether it is a hit.
+			match stack.tier_of(key) {
+				Some(tier) => {
+					hits += 1;
+					fast_hits += (tier == Tier::Fast) as u64;
+					stack.update(key);
+				},
+
+				None => stack.insert(key, size as ObjectSize),
 			}
 
 			while stack.fast_used + stack.slow_used > total {
@@ -1919,11 +2021,12 @@ mod tests {
 
 		let elapsed = start.elapsed();
 		eprintln!(
-			"GLOBALBENCH {arm} total records={} ns/record={:.1} secs={:.2} hits={} evictions={} to_fast={} to_slow={} demotions={} fast_keys={} slow_keys={} fast_used={} slow_used={} allocated_bytes={} digest={:016x}",
+			"GLOBALBENCH {arm} total records={} ns/record={:.1} secs={:.2} hits={} fast_hits={} evictions={} to_fast={} to_slow={} demotions={} fast_keys={} slow_keys={} fast_used={} slow_used={} allocated_bytes={} digest={:016x}",
 			records.len(),
 			elapsed.as_nanos() as f64 / records.len() as f64,
 			elapsed.as_secs_f64(),
 			hits,
+			fast_hits,
 			evictions,
 			to_fast,
 			to_slow,
@@ -1935,5 +2038,419 @@ mod tests {
 			stack.chain.allocated_bytes(),
 			digest,
 		);
+
+		stack
+	}
+}
+
+/// rp (bp-promoload scratch, not for commit): each policy's own eviction order over a whole trace, with no cache and
+/// no policy worker, so nothing lags. Per record: `contains` -> a hit (`record_access(key, true)`, as the worker's
+/// `handle_get`), else `insert(key, key+value)` (misses send no events, as in the full-cache runs); then `evict_one`
+/// while the key+value bytes held exceed the total or the stack asks for capacity eviction (as `apply_evictions`).
+/// The stack's fast budget is unlimited, as in the static worker-fixed mode, so the tiers decide nothing. Env:
+/// `PAPER_REPLAY_TRACE`, `PAPER_REPLAY_ARMS` (comma list of policy strings, or `lfu-global-compact-hybrid@d<k>` for
+/// BoundaryChain decay k), `PAPER_REPLAY_FRACS` (fractions of the trace's key+value WSS, first sight's size),
+/// `PAPER_REPLAY_THREADS`, `PAPER_REPLAY_LIMIT`.
+#[cfg(test)]
+mod policy_replay {
+	use std::{
+		collections::HashMap,
+		hash::{DefaultHasher, Hash, Hasher},
+		io::{BufReader, Read},
+		sync::atomic::{AtomicUsize, Ordering},
+		time::Instant,
+	};
+
+	use super::*;
+	use crate::worker::policy::policy_stack::{boundary_chain::BoundaryChain, init_policy_stack};
+
+	/// The trace as (key index, key+value size) per record, each key's 64-bit hash (`bump_bench`'s hashing), and the
+	/// key+value WSS at each key's first sight.
+	fn load(path: &str, limit: usize) -> (Vec<u64>, Vec<(u32, u32)>, u64) {
+		let mut r = BufReader::with_capacity(1 << 24, std::fs::File::open(path).expect("open trace"));
+		let mut header = [0u8; 64];
+		r.read_exact(&mut header).expect("header");
+
+		let mut keys = Vec::new();
+		let mut index = HashMap::<u64, u32>::with_capacity(1 << 23);
+		let mut recs = Vec::with_capacity(limit.min(900_000_000));
+		let (mut fixed, mut key) = ([0u8; 18], [0u8; 256]);
+		let mut wss = 0u64;
+
+		while recs.len() < limit {
+			if r.read_exact(&mut fixed).is_err() {
+				break;
+			}
+
+			let len = fixed[9] as usize;
+			let value = u32::from_le_bytes([fixed[10], fixed[11], fixed[12], fixed[13]]);
+			r.read_exact(&mut key[..len]).expect("key bytes");
+
+			let mut h = DefaultHasher::new();
+			key[..len].hash(&mut h);
+			let hash = h.finish();
+			let size = len as u32 + value;
+
+			let idx = *index.entry(hash).or_insert_with(|| {
+				keys.push(hash);
+				wss += size as u64;
+				(keys.len() - 1) as u32
+			});
+
+			recs.push((idx, size));
+		}
+
+		(keys, recs, wss)
+	}
+
+	fn parse(name: &str) -> crate::policy::PaperPolicy {
+		name.parse::<crate::policy::PaperPolicy>().ok().unwrap_or_else(|| panic!("not a policy: {name}"))
+	}
+
+	fn build(arm: &str, total: CacheSize) -> Box<dyn PolicyStack> {
+		let mut stack: Box<dyn PolicyStack> = match arm.split_once("@d") {
+			Some((name, k)) => {
+				let policy = parse(name);
+				assert!(
+					matches!(policy, crate::policy::PaperPolicy::LfuGlobalCompactHybrid),
+					"{arm}: @d<k> is for lfu-global-compact-hybrid only"
+				);
+
+				// `init_policy_stack`'s construction, with the chain's decay set here instead of from the env.
+				let mut s = LfuCompactHybridStack::<BoundaryChain>::new_global((total as f64 * 0.2) as CacheSize)
+					.with_shared_overhead(crate::object::overhead::get_hybrid_dram_shared_overhead(&policy) as CacheSize);
+				s.chain = BoundaryChain::with_decay(k.parse().expect("decay factor"));
+				Box::new(s)
+			},
+			None => init_policy_stack(parse(arm), total),
+		};
+
+		stack.resize_fast_tier(crate::worker_fixed::UNLIMITED);
+		stack
+	}
+
+	struct Out {
+		hits: u64,
+		misses: u64,
+		evictions: u64,
+		exhausted: u64,
+		stray: u64,
+		held: usize,
+		len: usize,
+		secs: f64,
+	}
+
+	fn replay(arm: &str, total: CacheSize, keys: &[u64], recs: &[(u32, u32)]) -> Out {
+		let mut stack = build(arm, total);
+		let mut held = HashMap::<u64, u32>::with_capacity(1 << 22);
+		let mut used = 0u64;
+		let (mut hits, mut misses, mut evictions, mut exhausted, mut stray) = (0u64, 0u64, 0u64, 0u64, 0u64);
+		let t = Instant::now();
+
+		for (i, &(idx, size)) in recs.iter().enumerate() {
+			let key = keys[idx as usize];
+
+			if stack.contains(key) {
+				hits += 1;
+				stack.record_access(key, true);
+			} else {
+				misses += 1;
+				stack.insert(key, size as ObjectSize);
+				used += size as u64;
+
+				if let Some(old) = held.insert(key, size) {
+					used -= old as u64;
+				}
+			}
+
+			while used > total as u64 || (stack.len() > 0 && stack.needs_capacity_eviction()) {
+				match stack.evict_one() {
+					Some(victim) => {
+						evictions += 1;
+
+						match held.remove(&victim) {
+							Some(s) => used -= s as u64,
+							None => stray += 1,
+						}
+					},
+
+					None => {
+						exhausted += 1;
+						break;
+					},
+				}
+			}
+
+			// The static mode drops every move; keep the stack's queues of them bounded.
+			if i % 1024 == 1023 {
+				let _ = stack.drain_tier_migrations();
+				let _ = stack.drain_demotions();
+			}
+		}
+
+		Out { hits, misses, evictions, exhausted, stray, held: held.len(), len: stack.len(), secs: t.elapsed().as_secs_f64() }
+	}
+
+	#[test]
+	#[ignore]
+	fn policy_miss_ratio_on_a_trace() {
+		let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name}"));
+		let path = var("PAPER_REPLAY_TRACE");
+		let limit = std::env::var("PAPER_REPLAY_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+		let arms: Vec<String> = var("PAPER_REPLAY_ARMS").split(',').map(|s| s.trim().to_string()).collect();
+		let fracs: Vec<f64> = var("PAPER_REPLAY_FRACS").split(',').map(|s| s.trim().parse().expect("frac")).collect();
+		let threads: usize = std::env::var("PAPER_REPLAY_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+
+		// Every arm parses before the long load.
+		for arm in &arms {
+			let _ = build(arm, 1 << 30);
+		}
+
+		let t = Instant::now();
+		let (keys, recs, wss) = load(&path, limit);
+		eprintln!("REPLAY loaded records={} keys={} kv_wss={} in {:.1}s", recs.len(), keys.len(), wss, t.elapsed().as_secs_f64());
+
+		let jobs: Vec<(String, f64)> = arms.iter().flat_map(|a| fracs.iter().map(move |&f| (a.clone(), f))).collect();
+		let next = AtomicUsize::new(0);
+
+		std::thread::scope(|scope| {
+			for _ in 0..threads.min(jobs.len()) {
+				scope.spawn(|| {
+					loop {
+						let j = next.fetch_add(1, Ordering::Relaxed);
+						let Some((arm, frac)) = jobs.get(j) else { break };
+						let total = (wss as f64 * frac) as CacheSize;
+						let o = replay(arm, total, &keys, &recs);
+
+						eprintln!(
+							"REPLAY arm={arm} frac={frac} total={total} records={} hits={} misses={} miss_ratio={:.6} evictions={} exhausted={} stray={} held={} stack_len={} secs={:.1} ns_per_record={:.1}",
+							recs.len(),
+							o.hits,
+							o.misses,
+							o.misses as f64 / recs.len() as f64,
+							o.evictions,
+							o.exhausted,
+							o.stray,
+							o.held,
+							o.len,
+							o.secs,
+							o.secs * 1e9 / recs.len() as f64,
+						);
+					}
+				});
+			}
+		});
+	}
+
+	// ---- ids path (rp2): tiersim's prepared traces, `<dir>/ids.u32` (one u32 key id per GET) and `<dir>/sizes.u32`
+	// (key+value bytes per id; tiersim prep checks sizes never change). Key = fmix64(id + 1), a bijection, so a
+	// victim's id is `unmix(victim) - 1` and the bytes held need no map.
+
+	const C1: u64 = 0xff51_afd7_ed55_8ccd;
+	const C2: u64 = 0xc4ce_b9fe_1a85_ec53;
+
+	fn mix(mut k: u64) -> u64 {
+		k ^= k >> 33;
+		k = k.wrapping_mul(C1);
+		k ^= k >> 33;
+		k = k.wrapping_mul(C2);
+		k ^ (k >> 33)
+	}
+
+	/// The inverse of odd `c` mod 2^64 (Newton: each step doubles the correct low bits, from 3).
+	fn inverse(c: u64) -> u64 {
+		let mut x = c;
+
+		for _ in 0..6 {
+			x = x.wrapping_mul(2u64.wrapping_sub(c.wrapping_mul(x)));
+		}
+
+		assert_eq!(c.wrapping_mul(x), 1);
+		x
+	}
+
+	fn unmix(mut k: u64, (i1, i2): (u64, u64)) -> u64 {
+		k ^= k >> 33;
+		k = k.wrapping_mul(i2);
+		k ^= k >> 33;
+		k = k.wrapping_mul(i1);
+		k ^ (k >> 33)
+	}
+
+	fn read_u32s(path: &str) -> Vec<u32> {
+		let mut f = std::fs::File::open(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+		let bytes = f.metadata().expect("metadata").len() as usize;
+		assert_eq!(bytes % 4, 0, "{path}: not whole u32s");
+		let mut v = vec![0u32; bytes / 4];
+		// SAFETY: a u32 slice viewed as its bytes; every byte pattern is a valid u32.
+		f.read_exact(unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, bytes) }).expect("read");
+		v
+	}
+
+	struct OutIds {
+		hits: u64,
+		misses: u64,
+		evictions: u64,
+		exhausted: u64,
+		stray: u64,
+		reinserted: u64,
+		held: usize,
+		len: usize,
+		secs: f64,
+	}
+
+	fn replay_ids(arm: &str, total: CacheSize, ids: &[u32], sizes: &[u32], inv: (u64, u64)) -> OutIds {
+		let mut stack = build(arm, total);
+		let mut held = vec![0u64; sizes.len().div_ceil(64)];
+		let (mut used, mut nheld) = (0u64, 0usize);
+		let (mut hits, mut misses, mut evictions, mut exhausted, mut stray, mut reinserted) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+		let t = Instant::now();
+
+		for (i, &id) in ids.iter().enumerate() {
+			let key = mix(id as u64 + 1);
+
+			if stack.contains(key) {
+				hits += 1;
+				stack.record_access(key, true);
+			} else {
+				misses += 1;
+				let size = sizes[id as usize];
+				stack.insert(key, size as ObjectSize);
+				let (w, b) = (id as usize / 64, 1u64 << (id % 64));
+
+				// Held by our books but not by the stack: the stack dropped it without naming it a victim.
+				match held[w] & b {
+					0 => {
+						held[w] |= b;
+						used += size as u64;
+						nheld += 1;
+					},
+					_ => reinserted += 1,
+				}
+			}
+
+			while used > total as u64 || (stack.len() > 0 && stack.needs_capacity_eviction()) {
+				match stack.evict_one() {
+					Some(victim) => {
+						evictions += 1;
+						let v = unmix(victim, inv).wrapping_sub(1) as usize;
+
+						match v < sizes.len() && held[v / 64] & (1u64 << (v % 64)) != 0 {
+							true => {
+								held[v / 64] &= !(1u64 << (v % 64));
+								used -= sizes[v] as u64;
+								nheld -= 1;
+							},
+							false => stray += 1,
+						}
+					},
+
+					None => {
+						exhausted += 1;
+						break;
+					},
+				}
+			}
+
+			// The static mode drops every move; keep the stack's queues of them bounded.
+			if i % 1024 == 1023 {
+				let _ = stack.drain_tier_migrations();
+				let _ = stack.drain_demotions();
+			}
+		}
+
+		OutIds { hits, misses, evictions, exhausted, stray, reinserted, held: nheld, len: stack.len(), secs: t.elapsed().as_secs_f64() }
+	}
+
+	/// The ids twin of `policy_miss_ratio_on_a_trace`: `PAPER_REPLAY_IDS=<tiersim ids dir>` in place of the trace;
+	/// jobs run largest first, admitted while their estimated memory (`frac x objects x PAPER_REPLAY_KEY_BYTES`,
+	/// default 80) fits `PAPER_REPLAY_MEM_GB` (default 64), at most `PAPER_REPLAY_THREADS` at once.
+	#[test]
+	#[ignore]
+	fn policy_miss_ratio_on_ids() {
+		use std::sync::{Condvar, Mutex};
+
+		let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name}"));
+		let num = |name: &str, default: f64| std::env::var(name).ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(default);
+		let dir = var("PAPER_REPLAY_IDS");
+		let arms: Vec<String> = var("PAPER_REPLAY_ARMS").split(',').map(|s| s.trim().to_string()).collect();
+		let fracs: Vec<f64> = var("PAPER_REPLAY_FRACS").split(',').map(|s| s.trim().parse().expect("frac")).collect();
+		let threads = num("PAPER_REPLAY_THREADS", 8.0) as usize;
+		let budget = (num("PAPER_REPLAY_MEM_GB", 64.0) * 1e9) as u64;
+		let key_bytes = num("PAPER_REPLAY_KEY_BYTES", 80.0);
+
+		for arm in &arms {
+			let _ = build(arm, 1 << 30);
+		}
+
+		let inv = (inverse(C1), inverse(C2));
+
+		for x in [0u64, 1, 2, 12_345, u32::MAX as u64, u64::MAX / 3] {
+			assert_eq!(unmix(mix(x), inv), x);
+		}
+
+		let t = Instant::now();
+		let ids = read_u32s(&format!("{dir}/ids.u32"));
+		let sizes = read_u32s(&format!("{dir}/sizes.u32"));
+		let wss: u64 = sizes.iter().map(|&s| s as u64).sum();
+		assert!(ids.iter().all(|&id| (id as usize) < sizes.len()), "an id past sizes.u32");
+		eprintln!("REPLAY loaded dir={dir} records={} keys={} kv_wss={} in {:.1}s", ids.len(), sizes.len(), wss, t.elapsed().as_secs_f64());
+
+		let mut jobs: Vec<(String, f64, u64)> = arms
+			.iter()
+			.flat_map(|a| fracs.iter().map(move |&f| (a.clone(), f)))
+			.map(|(a, f)| (a, f, (f * sizes.len() as f64 * key_bytes) as u64))
+			.collect();
+		jobs.sort_by(|a, b| b.2.cmp(&a.2));
+
+		let next = AtomicUsize::new(0);
+		let reserved = (Mutex::new(0u64), Condvar::new());
+
+		std::thread::scope(|scope| {
+			for _ in 0..threads.min(jobs.len()) {
+				scope.spawn(|| {
+					loop {
+						let j = next.fetch_add(1, Ordering::Relaxed);
+						let Some((arm, frac, est)) = jobs.get(j) else { break };
+
+						{
+							let (lock, cv) = &reserved;
+							let mut r = lock.lock().unwrap();
+
+							while *r > 0 && *r + est > budget {
+								r = cv.wait(r).unwrap();
+							}
+
+							*r += est;
+						}
+
+						let total = (wss as f64 * frac) as CacheSize;
+						let o = replay_ids(arm, total, &ids, &sizes, inv);
+
+						{
+							let (lock, cv) = &reserved;
+							*lock.lock().unwrap() -= est;
+							cv.notify_all();
+						}
+
+						eprintln!(
+							"REPLAY arm={arm} frac={frac} total={total} records={} hits={} misses={} miss_ratio={:.6} evictions={} exhausted={} stray={} reinserted={} held={} stack_len={} secs={:.1} ns_per_record={:.1}",
+							ids.len(),
+							o.hits,
+							o.misses,
+							o.misses as f64 / ids.len() as f64,
+							o.evictions,
+							o.exhausted,
+							o.stray,
+							o.reinserted,
+							o.held,
+							o.len,
+							o.secs,
+							o.secs * 1e9 / ids.len() as f64,
+						);
+					}
+				});
+			}
+		});
 	}
 }

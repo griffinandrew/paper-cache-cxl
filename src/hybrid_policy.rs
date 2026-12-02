@@ -112,7 +112,7 @@ pub fn admission_tier<K>(
 			None if crate::lru_ai::new_inactive() => crate::Tier::Slow,
 			None => crate::Tier::Fast,
 		},
-		PaperPolicy::LruCompactHybrid | PaperPolicy::LruSizedCompactHybrid | PaperPolicy::TwoQFastAdmissionReprieveCompactHybrid(..) | PaperPolicy::TwoQFullFastAdmissionCompactHybrid(..) => {
+		PaperPolicy::LruCompactHybrid | PaperPolicy::LruSizedCompactHybrid | PaperPolicy::TwoQFastAdmissionReprieveCompactHybrid(..) | PaperPolicy::TwoQFullFastAdmissionCompactHybrid(..) | PaperPolicy::WTinyLfuCompactHybrid(..) | PaperPolicy::WTinyLfuAdaptiveCompactHybrid(..) => {
 			// Unconditionally Fast, and correct for every case: a brand-new
 			// key lands in `a1_in`, which is structurally Fast; a re-set of an
 			// `a1_out` key falls through to `promote_from_a1_out`, which makes

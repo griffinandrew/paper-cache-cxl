@@ -545,3 +545,137 @@ fn rsa_stack_rows_stay_consistent_through_hits_and_evictions() {
 		assert_eq!(objects.get_ref(&key).is_some(), !taken.contains(&key), "key {key:#x}");
 	}
 }
+
+// ---------------------------------------------------------------------
+// rf14: the stack-driven rows on the fixed F14 DRAM table (`tiered_object_map::row_f14`).
+// ---------------------------------------------------------------------
+
+/// A hand-driven worker in the mode over a map running the stack-driven rows on a fixed F14 table of `chunks`
+/// chunks a shard (4 shards), its movers spawned and its stack's budget set as the constructor sets them.
+#[cfg(feature = "tiered_object_map")]
+fn make_f14_worker(policy: PaperPolicy, chunks: usize) -> (Worker, Objects) {
+	use crate::tiered_object_map::{RowPolicyKind, SplitConfig, TieredObjectMap};
+
+	let objects: Objects = Arc::new(TieredObjectMap::with_row_table_f14(4, SplitConfig::ORIGINAL, RowPolicyKind::Stack, chunks));
+	let (mut worker, _status, _overhead_manager) = tiered_worker(objects.clone(), 1 << 30, policy, true, false);
+
+	worker.fixed = true;
+	worker.row_mover = Worker::row_mover_for(&objects, policy);
+	assert!(worker.row_mover.is_some(), "{policy}: no row movers");
+	assert!(worker.row_mover.as_ref().unwrap().note.starts_with("f14_chunks_per_shard="), "{}", worker.row_mover.as_ref().unwrap().note);
+
+	let budget = worker.fixed_fast_budget();
+	worker.policy_stack.resize_fast_tier(budget);
+	worker.policy_stack.set_dram_metadata(Some(0));
+	worker.apply_tier_migrations();
+
+	(worker, objects)
+}
+
+/// With the movers drained: every key's row is where the stack places it, except keys it wants in DRAM whose shard
+/// was full (on CXL, each one counted: a refused promotion or a new key filed on CXL); the F14 tables pass their
+/// checks and no shard is over its capacity. The keys off their placement.
+#[cfg(feature = "tiered_object_map")]
+fn assert_f14_rows_follow_the_stack(worker: &Worker, objects: &Objects, keys: &[HashedKey]) -> usize {
+	worker.row_mover.as_ref().expect("movers").flush();
+
+	let stats = objects.split_stats();
+	let mut full = 0;
+
+	for &key in keys {
+		let wanted = worker.policy_stack.placement_of(key);
+		let row = objects.table_of(&key);
+
+		if wanted == row {
+			continue;
+		}
+
+		assert_eq!((wanted, row), (Some(Fast), Some(Slow)), "{}: key {key:#x} is not where the stack places it, and not a full shard's", worker.status.policy());
+		full += 1;
+	}
+
+	assert!(full as u64 <= stats.rf_shard_full + stats.rf_full_new, "{full} keys off their stack placement, {} + {} counted", stats.rf_shard_full, stats.rf_full_new);
+	assert!(stats.rf_rows <= stats.rf_capacity, "{stats:?}");
+	objects.rf_check().expect("the F14 invariants");
+
+	full
+}
+
+#[cfg(feature = "tiered_object_map")]
+#[test]
+fn rf14_stack_rows_follow_the_stack_except_full_shards_and_no_object_moves() {
+	let _serialised = migration_test_lock::lock();
+	let keys: Vec<HashedKey> = (1..=400).map(spread).collect();
+
+	for policy in [PaperPolicy::LruCompactHybrid, PaperPolicy::LfuGlobalCompactHybrid] {
+		// 4 shards x 3 chunks x 10 = 120 rows of capacity; the stack's budget 95% of them.
+		let (mut worker, objects) = make_f14_worker(policy, 3);
+		let dram = objects.table_bytes().0;
+
+		for &key in &keys {
+			set(&mut worker, &objects, key);
+		}
+
+		for (n, &key) in keys.iter().enumerate() {
+			if n % 3 == 0 || n % 7 == 0 {
+				hit(&mut worker, &objects, key);
+			}
+		}
+
+		for &key in keys.iter().take(60) {
+			hit(&mut worker, &objects, key);
+			hit(&mut worker, &objects, key);
+		}
+
+		worker.publish_gate();
+		worker.refresh_tier_gauges();
+
+		assert_f14_rows_follow_the_stack(&worker, &objects, &keys);
+
+		let stats = objects.split_stats();
+
+		assert_eq!(objects.table_bytes().0, dram, "{policy}: the DRAM bytes moved");
+		assert_eq!((stats.rf_chunks, stats.rf_capacity), (12, 120));
+
+		for &key in &keys {
+			assert_eq!(bytes_tier(&objects, key), built(key), "{policy}: key {key:#x}'s bytes moved");
+		}
+
+		let line = worker.row_mover.take().expect("movers").finish();
+
+		assert!(line.contains(" shard_full="), "{line}");
+		assert!(!line.contains(" moved_to_cxl=0 "), "{policy}: nothing demoted: {line}");
+		assert!(line.contains(" lazy_demotions=0 "), "F14 demotes eagerly: {line}");
+		assert!(line.contains(" full_waits=0 "), "{line}");
+	}
+}
+
+#[cfg(feature = "tiered_object_map")]
+#[test]
+fn rf14_stack_rows_stay_consistent_through_hits_and_evictions() {
+	let _serialised = migration_test_lock::lock();
+	let keys: Vec<HashedKey> = (1..=30).map(spread).collect();
+	let (mut worker, objects) = make_f14_worker(POLICY, 2);
+
+	for &key in &keys {
+		set(&mut worker, &objects, key);
+	}
+
+	for i in [3, 9, 27, 14, 1, 30, 2] {
+		hit(&mut worker, &objects, spread(i));
+	}
+
+	assert_f14_rows_follow_the_stack(&worker, &objects, &keys);
+
+	let taken = evict(&mut worker, 10);
+	let want: Vec<HashedKey> = [4, 5, 6, 7, 8, 10, 11, 12, 13, 15].into_iter().map(spread).collect();
+
+	assert_eq!(taken, want, "the LRU order");
+	assert_eq!(objects.len(), 20);
+
+	assert_f14_rows_follow_the_stack(&worker, &objects, &keys);
+
+	for &key in &keys {
+		assert_eq!(objects.get_ref(&key).is_some(), !taken.contains(&key), "key {key:#x}");
+	}
+}
