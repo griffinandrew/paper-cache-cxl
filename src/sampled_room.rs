@@ -290,7 +290,7 @@ pub(crate) fn make_room_for_promotion<K: Clone, V>(objects: &ObjectMapRef<K, V>,
 		let mut picked = None;
 
 		crate::ledger::time_room(|| {
-			picked = pick(objects, Tier::Fast, cfg.n, sampled::now());
+			picked = pick(objects, Tier::Fast, cfg.demote_n, sampled::now());
 			true
 		});
 
@@ -319,7 +319,7 @@ pub(crate) fn make_room_for_promotion<K: Clone, V>(objects: &ObjectMapRef<K, V>,
 			let went = crate::ledger::time_room(|| {
 				got = match first.take() {
 					Some(victim) => demote_picked_sized(objects, status, victim),
-					None => demote_one_sized(objects, status, cfg.n),
+					None => demote_one_sized(objects, status, cfg.demote_n),
 				};
 				got.is_some()
 			});
@@ -329,7 +329,7 @@ pub(crate) fn make_room_for_promotion<K: Clone, V>(objects: &ObjectMapRef<K, V>,
 		} else {
 			crate::ledger::time_room(|| match first.take() {
 				Some(victim) => demote_picked(objects, status, victim),
-				None => demote_one(objects, status, cfg.n),
+				None => demote_one(objects, status, cfg.demote_n),
 			})
 		};
 
@@ -375,7 +375,7 @@ pub(crate) fn bg_pass<K: 'static + Eq + TypeSize + Clone, V>(
 		let low = fast_mark(status, cfg.bg_fast_low);
 		let mut k = 0;
 
-		while k < 64 && crate::phys::fast_bytes_signed() > low && demote_one(objects, status, cfg.n) {
+		while k < 64 && crate::phys::fast_bytes_signed() > low && demote_one(objects, status, cfg.demote_n) {
 			k += 1;
 		}
 

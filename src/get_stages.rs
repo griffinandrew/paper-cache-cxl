@@ -97,6 +97,12 @@ fn tsc() -> u64 {
 	}
 }
 
+/// sw: the step timer's clock, for the switchback guard's SET samples (`crate::swb`).
+#[inline]
+pub(crate) fn ticks() -> u64 {
+	tsc()
+}
+
 fn every() -> u32 {
 	match EVERY.load(Relaxed) {
 		0 => {
@@ -184,6 +190,9 @@ pub fn finish(served: Option<Tier>) {
 		}
 
 		add(outcome, STEPS, last - start);
+
+		// sw: every timed GET's total, any outcome, for the switchback guard (`crate::swb`; off: nothing).
+		crate::swb::note_get(last - start);
 
 		// ldg: a timed hit's total, for the promotion ledger's measured S (`crate::ledger::get_sample`).
 		if outcome < 2 {

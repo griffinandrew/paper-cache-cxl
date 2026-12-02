@@ -116,6 +116,11 @@ pub fn measured_benefit_ns(c: usize) -> Option<f64> {
 	(x > 0.0).then_some(x)
 }
 
+/// sw: the step timer's ticks per ns, for the switchback guard's lines (`crate::swb`).
+pub(crate) fn ticks_per_ns() -> Option<f64> {
+	tsc_per_ns()
+}
+
 /// v5: a class's cost per promotion in ns, for density-gated promotion (`crate::dens::admit`): measured (`PCOST`),
 /// or before any promotion of the class twice a demotion's model (the copy and one room demotion).
 pub fn promo_cost_ns(c: usize, len: u32) -> f64 {
@@ -393,6 +398,8 @@ pub fn config() -> Option<&'static Config> {
 			u8::from(set("PAPER_DENSITY_PROMOTE")),
 			u8::from(set("PAPER_LEDGER_S_NOEVENT"))
 		);
+		// sw8: demotion samples apart from eviction samples (`sampled::Config::demote_n`).
+		eprintln!("SAMPLED demote_n={} (PAPER_SAMPLED_DEMOTE_N; evictions n={})", s.demote_n, s.n);
 
 		// ldg2: the cost mode's and the victim comparison's settings (`crate::ledger_cost`, `crate::ledger_victim`).
 		crate::ledger_cost::init(Duration::from_millis(epoch_ms));
@@ -993,6 +1000,11 @@ pub fn admits() -> bool {
 		}),
 	};
 
+	// sw: in a switchback window with promotion off, no promotion goes (`crate::swb`).
+	if !crate::swb::promotions_allowed() {
+		g = Gate::Refuse;
+	}
+
 	// v5b: every promotion's predicted gain, for the calibration (`crate::dens::note_prediction`).
 	if g != Gate::Refuse && crate::dens::promote_on() {
 		crate::dens::note_prediction(HIT_LEN.with(Cell::get), r);
@@ -1212,6 +1224,9 @@ pub fn epoch() {
 
 	// dn: density demotion's table (`crate::dens`; off: nothing).
 	crate::dens::epoch();
+
+	// sw: the switchback guard's window step (`crate::swb`; off: nothing).
+	crate::swb::epoch();
 	let epoch = EPOCH.fetch_add(1, Relaxed) + 1;
 	let per_ns = tsc_per_ns();
 	// ldg2: the epoch's cost factor (`crate::ledger_cost`): full 1, busy its w, budget 0.
@@ -1496,6 +1511,9 @@ pub fn dump() {
 
 	// dn: density demotion's counts (`crate::dens`; off: nothing).
 	crate::dens::dump();
+
+	// sw: the switchback guard's counts (`crate::swb`; off: nothing).
+	crate::swb::dump();
 
 	// ldg5: the cohort ledger's counts.
 	if cohort() {

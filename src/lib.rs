@@ -229,6 +229,8 @@ pub mod ledger_cost;
 pub mod ledger_victim;
 // SCRATCH (bp-promoload, dn): density-based demotion (`PAPER_DENSITY_DEMOTE=1`).
 pub mod dens;
+// SCRATCH (bp-promoload, sw): the switchback guard (`PAPER_SWITCHBACK=1`).
+pub mod swb;
 
 // SCRATCH (bp-promoload, mr): sampled tiering's room off the set path.
 #[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
@@ -2390,9 +2392,14 @@ where
 	/// [`GateConfig::on_stall`]); [`CacheError::Internal`] if the policy worker
 	/// is gone while this set waits, or a worker could not be told.
 	pub fn set(&self, key: K, value: &[u8], ttl: Option<u32>) -> Result<(), CacheError> {
-		let admission = self.begin_set(&key, value.len(), ttl)?;
+		// sw: one in a few of a thread's SETs is timed for the switchback guard (`crate::swb`; off: nothing).
+		let t0 = crate::swb::set_begin();
+		let out = self
+			.begin_set(&key, value.len(), ttl)
+			.and_then(|admission| self.commit(admission, crate::permit::PermitKey::Owned(key), value));
 
-		self.commit(admission, crate::permit::PermitKey::Owned(key), value)
+		crate::swb::set_end(t0);
+		out
 	}
 
 	/// The admission half of `set` (S5): everything decided from `key`, the
@@ -2647,7 +2654,7 @@ where
 
 			left -= 1;
 
-			if !self.sampled_demote_one(cfg.n) {
+			if !self.sampled_demote_one(cfg.demote_n) {
 				break;
 			}
 		}
@@ -3340,9 +3347,14 @@ where
 	/// As `set`, and [`CacheError::InvalidKey`] if no key of this cache's type
 	/// holds the bytes (a `String` cache, bytes that are not UTF-8).
 	pub fn set_borrowed(&self, key: &[u8], value: &[u8], ttl: Option<u32>) -> Result<(), CacheError> {
-		let admission = self.begin_set_borrowed(key, value.len(), ttl, None)?;
+		// sw: the bench's SET path; one in a few is timed for the switchback guard (`crate::swb`; off: nothing).
+		let t0 = crate::swb::set_begin();
+		let out = self
+			.begin_set_borrowed(key, value.len(), ttl, None)
+			.and_then(|admission| self.commit(admission, crate::permit::PermitKey::Borrowed(key), value));
 
-		self.commit(admission, crate::permit::PermitKey::Borrowed(key), value)
+		crate::swb::set_end(t0);
+		out
 	}
 
 	/// [`PaperCache::tier_of`] with the key given as its bytes.

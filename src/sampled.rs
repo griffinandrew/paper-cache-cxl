@@ -62,6 +62,9 @@ use std::{
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
 	pub n: usize,
+	/// sw8: rows per DEMOTION sample (`PAPER_SAMPLED_DEMOTE_N`; default `n`): room demotions, background demotions,
+	/// the set path's demotions and the ledger's victim comparison. Evictions keep `n`.
+	pub demote_n: usize,
 	pub tick: Duration,
 	pub max_per_set: usize,
 	pub fast_frac: f64,
@@ -131,6 +134,9 @@ pub fn config() -> Option<&'static Config> {
 		let decay_ms = decay_ms_set.filter(|&d| d > 0).unwrap_or(1000);
 		let c = Config {
 			n: parse::<usize>("PAPER_SAMPLED_N").filter(|&n| n > 0).unwrap_or(8),
+			demote_n: parse::<usize>("PAPER_SAMPLED_DEMOTE_N")
+				.filter(|&n| n > 0)
+				.unwrap_or_else(|| parse::<usize>("PAPER_SAMPLED_N").filter(|&n| n > 0).unwrap_or(8)),
 			tick: Duration::from_micros(tick_us),
 			lfu: std::env::var("PAPER_SAMPLED_POLICY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("lfu")),
 			lfu_log_factor: parse::<f64>("PAPER_SAMPLED_LFU_LOG_FACTOR").filter(|f| *f >= 0.0).unwrap_or(10.0),
