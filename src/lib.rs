@@ -253,6 +253,11 @@ pub mod swb;
 #[cfg(feature = "get_stages")]
 pub mod set_stages;
 
+// SCRATCH (bp-promoload, lct): time-based tiering on a logical clock (off unless PAPER_LCT=1 or PAPER_LCT_STATS=1).
+pub mod lct;
+// lcb: a promotions-only band for fixed placement (PAPER_BAND_SET_FRAC, PAPER_BAND_BG_DEMOTE; off by default).
+pub mod band;
+
 // SCRATCH (bp-promoload, mr): sampled tiering's room off the set path.
 #[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
 pub(crate) mod sampled_room;
@@ -1459,6 +1464,11 @@ where
 			// epr: every GET counts toward the epoch, on this thread's own slot (`crate::epoch`).
 			if crate::epoch::on() {
 				crate::epoch::count_get();
+			}
+
+			// lct: every hit served from the slow tier (`crate::lct`; off: nothing).
+			if served == Some(Tier::Slow) && crate::lct::active() {
+				crate::lct::note_cxl_hit();
 			}
 
 			// swc: while the switchback guard has promotion off (`crate::swb`), a slow hit skips the promotion check
@@ -3047,6 +3057,11 @@ where
 		}
 
 		if !cfg.fixed || tier != Tier::Fast {
+			// lct: a SET the design builds slow is a SET to CXL (`crate::lct::note_set`; off: nothing).
+			if cfg.fixed && crate::lct::active() {
+				crate::lct::note_set(tier == Tier::Fast, false);
+			}
+
 			return tier;
 		}
 
@@ -3061,12 +3076,22 @@ where
 			0 => self.status.whole_fast_tier_capacity() as u64,
 			eff => eff,
 		};
-		let target = (eff as f64 * cfg.fast_frac) as i64;
+		// lcb: the SET line -- the band's when one is on (`crate::band`, PAPER_BAND_SET_FRAC), else fast_frac.
+		let target = (eff as f64 * crate::band::set_frac(cfg.fast_frac)) as i64;
 		let value = sizes.value as i64;
 		// epr: the bytes the re-placement mover holds for a promotion's room (0 unless it is making one).
 		let reserved = crate::epoch::reserved();
+		let lct = crate::lct::active();
+
+		if lct {
+			crate::lct::note_target(target);
+		}
 
 		if crate::phys::fast_bytes_approx() + value + reserved <= target {
+			if lct {
+				crate::lct::note_set(true, false);
+			}
+
 			return tier;
 		}
 
@@ -3075,12 +3100,23 @@ where
 		crate::set_stages::note_exact();
 
 		if crate::phys::fast_bytes_signed() + value + reserved <= target {
+			if lct {
+				crate::lct::note_set(true, false);
+			}
+
 			return tier;
 		}
 
 		if reserved > 0 && crate::phys::fast_bytes_signed() + value <= target {
 			crate::epoch::note_reserve_hit();
 		}
+
+		if lct {
+			crate::lct::note_set(false, true);
+		}
+
+		// lcb: a slow SET under a band, and whether the band alone sent it slow (`crate::band`; off: nothing).
+		crate::band::note_slow_set(eff, value);
 
 		// sf: DRAM is full: the first time marks it filled (`sampled::dram_filled`).
 		sampled::mark_dram_filled();

@@ -3891,6 +3891,10 @@ where
 crate::mig_bw::dump();
 							// ldg: the promotion ledger (`crate::ledger`; nothing unless PAPER_LEDGER=1 took).
 							crate::ledger::dump();
+							// lct: time-based tiering's summary (`crate::lct`; nothing unless PAPER_LCT or PAPER_LCT_STATS took).
+							crate::lct::dump();
+							// lcb: the band's summary (`crate::band`; nothing unless a band took).
+							crate::band::dump();
 						}
 
 						// epr: periodic re-placement's totals (mode on only).

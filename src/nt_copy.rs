@@ -17,7 +17,11 @@
 //!   `TieredValue::new_in` / `new_in_bytes` with `Tier::Slow` (`Object::new_in`, the non-hybrid shapes).
 //! * `PAPER_NT_MIN` -- only values of at least this many bytes stream (default 1024).
 //!
-//! Promotions (copies into DRAM) and fast-tier builds never come here. The first read of the knobs prints
+//! * lcn: `PAPER_NT_PROMOTE=1` -- a migration's copy into the FAST tier, a promotion (`migrated_to(Tier::Fast)`), with
+//!   its own floor `PAPER_NT_PROMOTE_MIN` (bytes, default 8192: in the tiersweep a streamed copy into DRAM wins from
+//!   8 KiB up, and a read soon after a streamed write is slower below that). Line `NTCOPY promote on: ...`.
+//!
+//! Fast-tier builds never come here. The first read of the knobs prints
 //! `NTCOPY on: demote=.. set=.. min=.. avx2=..` when either switch is on.
 //!
 //! Only x86_64 with AVX2 streams: on another target, or a CPU without AVX2 (`is_x86_feature_detected!`), a
@@ -56,6 +60,9 @@ pub(crate) enum Hook {
 
 	/// A value built on the slow tier at SET time (`PAPER_NT_SET`).
 	Set = 1,
+
+	/// lcn: a migration's copy into the fast tier, a promotion (`PAPER_NT_PROMOTE`).
+	Promote = 2,
 }
 
 impl Hook {
@@ -68,7 +75,12 @@ impl Hook {
 	/// A migration's copy into `tier`: the `Demote` hook for the slow tier, none for a promotion.
 	#[inline]
 	pub(crate) fn migration_to(tier: Tier) -> Option<Hook> {
-		matches!(tier, Tier::Slow).then_some(Hook::Demote)
+		if matches!(tier, Tier::Slow) {
+			return Some(Hook::Demote);
+		}
+
+		// lcn: a promotion streams only when its own switch is on (`PAPER_NT_PROMOTE`); off, no hook at all.
+		(matches!(tier, Tier::Fast) && promote_knobs().on).then_some(Hook::Promote)
 	}
 }
 
@@ -107,11 +119,46 @@ impl Knobs {
 		match hook {
 			Hook::Demote => self.demote,
 			Hook::Set => self.set,
+			Hook::Promote => promote_knobs().on,
 		}
 	}
 }
 
 static KNOBS: OnceLock<Knobs> = OnceLock::new();
+
+/// lcn: the promotion hook's knobs, read once (apart from `Knobs`, whose literal the tests build).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PromoteKnobs {
+	/// `PAPER_NT_PROMOTE=1`.
+	pub on: bool,
+
+	/// `PAPER_NT_PROMOTE_MIN`, bytes (default 8192).
+	pub min: usize,
+}
+
+static PROMOTE: OnceLock<PromoteKnobs> = OnceLock::new();
+
+/// lcn: the promotion hook's knobs in force (read on first use; `NTCOPY promote on: ...` when switched on).
+#[inline]
+pub(crate) fn promote_knobs() -> PromoteKnobs {
+	#[cfg(test)]
+	if let Some(forced) = test_override::promote() {
+		return forced;
+	}
+
+	*PROMOTE.get_or_init(|| {
+		let p = PromoteKnobs {
+			on: env_flag("PAPER_NT_PROMOTE"),
+			min: std::env::var("PAPER_NT_PROMOTE_MIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8192),
+		};
+
+		if p.on {
+			eprintln!("NTCOPY promote on: min={} avx2={}", p.min, avx2_available() as u8);
+		}
+
+		p
+	})
+}
 
 fn env_flag(name: &str) -> bool {
 	matches!(std::env::var(name).as_deref().map(str::trim), Ok("1" | "on" | "true" | "yes"))
@@ -169,8 +216,8 @@ pub(crate) fn knobs() -> Knobs {
 
 const STRIPES: usize = 64;
 
-/// 2 hooks x 3 paths x (copies, bytes).
-const FIELDS: usize = 2 * 3 * 2;
+/// 3 hooks x 3 paths x (copies, bytes).
+const FIELDS: usize = 3 * 3 * 2;
 
 #[repr(align(128))]
 struct Stripe([AtomicU64; FIELDS]);
@@ -215,13 +262,18 @@ pub(crate) fn line() -> String {
 	let k = knobs();
 	let mut out = format!("NTCOPY demote={} set={} min={} avx2={}", k.demote as u8, k.set as u8, k.min, k.avx2 as u8);
 
-	for (hook, h) in [(Hook::Demote, "demote"), (Hook::Set, "set")] {
+	for (hook, h) in [(Hook::Demote, "demote"), (Hook::Set, "set"), (Hook::Promote, "promote")] {
 		for (path, p) in [(Path::Nt, "nt"), (Path::Small, "small"), (Path::NoAvx2, "noavx2")] {
 			let (copies, bytes) = totals(hook, path);
 
 			out.push_str(&format!(" {h}_{p}={copies} {h}_{p}_bytes={bytes}"));
 		}
 	}
+
+	// lcn: the promotion hook's switch and floor, LAST: the line's head stays `NTCOPY demote=.. set=.. min=.. avx2=..`.
+	let pk = promote_knobs();
+
+	out.push_str(&format!(" promote={} promote_min={}", pk.on as u8, pk.min));
 
 	out
 }
@@ -267,9 +319,11 @@ pub(crate) unsafe fn copy_value(hook: Option<Hook>, src: *const u8, dst: *mut u8
 /// As `std::ptr::copy_nonoverlapping(src, dst, len)`.
 #[inline(never)]
 unsafe fn copy_switched(hook: Hook, k: Knobs, src: *const u8, dst: *mut u8, len: usize, value_len: usize) {
+	// lcn: a promotion's own floor.
+	let min = if hook == Hook::Promote { promote_knobs().min } else { k.min };
 	let path = 'copy: {
 		#[cfg(target_arch = "x86_64")]
-		if value_len >= k.min && k.avx2 {
+		if value_len >= min && k.avx2 {
 			// SAFETY: forwarded; `k.avx2` says this CPU has AVX2.
 			break 'copy match unsafe { copy_nt(src, dst, len) } {
 				true => Path::Nt,
@@ -280,7 +334,7 @@ unsafe fn copy_switched(hook: Hook, k: Knobs, src: *const u8, dst: *mut u8, len:
 		// SAFETY: forwarded.
 		unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
 
-		match value_len < k.min {
+		match value_len < min {
 			true => Path::Small,
 			false => Path::NoAvx2,
 		}
@@ -361,14 +415,17 @@ unsafe fn stream_lines_avx2(src: *const u8, dst: *mut u8, lines: usize) {
 pub(crate) mod test_override {
 	use std::cell::Cell;
 
-	use super::{Hook, Knobs, Path};
+	use super::{Hook, Knobs, Path, PromoteKnobs};
 
 	thread_local! {
 		static FORCED: Cell<Option<Knobs>> = const { Cell::new(None) };
 
+		/// lcn: the promotion hook's knobs, forced on THIS thread.
+		static FORCED_PROMOTE: Cell<Option<PromoteKnobs>> = const { Cell::new(None) };
+
 		/// This thread's switched-on copies per (hook, path): exact while tests run in parallel.
-		static MINE: [Cell<u64>; 6] = const {
-			[Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0)]
+		static MINE: [Cell<u64>; 9] = const {
+			[Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0)]
 		};
 	}
 
@@ -383,6 +440,24 @@ pub(crate) mod test_override {
 	}
 
 	pub(crate) struct Guard;
+
+	pub(crate) fn promote() -> Option<PromoteKnobs> {
+		FORCED_PROMOTE.with(Cell::get)
+	}
+
+	/// lcn: forces the promotion hook's knobs on THIS thread until the guard drops.
+	pub(crate) fn force_promote(p: PromoteKnobs) -> PromoteGuard {
+		FORCED_PROMOTE.with(|f| f.set(Some(p)));
+		PromoteGuard
+	}
+
+	pub(crate) struct PromoteGuard;
+
+	impl Drop for PromoteGuard {
+		fn drop(&mut self) {
+			FORCED_PROMOTE.with(|f| f.set(None));
+		}
+	}
 
 	impl Drop for Guard {
 		fn drop(&mut self) {
@@ -465,6 +540,49 @@ mod tests {
 	/// varying with both), and every source offset for lengths either side of each boundary -- the bytes match,
 	/// nothing either side of the destination is touched, and it streams exactly when there are two whole lines.
 	#[cfg(target_arch = "x86_64")]
+	/// lcn: a promotion's copy takes the Promote hook only with its switch on, streams from its own floor, and copies
+	/// every byte (and no other) whichever path it takes.
+	#[test]
+	fn ntc_promote_streams_only_with_its_switch() {
+		use super::test_override::force_promote;
+
+		let _k = force(Knobs { demote: true, set: false, min: 1024, avx2: avx2_available() });
+
+		{
+			let _p = force_promote(PromoteKnobs { on: false, min: 64 });
+
+			assert_eq!(Hook::migration_to(Tier::Fast), None, "switch off: a promotion has no hook");
+			assert_eq!(Hook::migration_to(Tier::Slow), Some(Hook::Demote));
+		}
+
+		let _p = force_promote(PromoteKnobs { on: true, min: 4096 });
+
+		assert_eq!(Hook::migration_to(Tier::Fast), Some(Hook::Promote));
+		assert_eq!(Hook::migration_to(Tier::Slow), Some(Hook::Demote), "demotions keep their own hook");
+
+		for (len, off) in [(100usize, 0usize), (4095, 3), (4096, 0), (4096, 7), (20_000, 13), (65_536, 1)] {
+			let src = pattern(len, len as u64);
+			let mut dst = vec![0u8; len + 192];
+			let (nt, small, noavx2) = (mine(Hook::Promote, Path::Nt), mine(Hook::Promote, Path::Small), mine(Hook::Promote, Path::NoAvx2));
+
+			// SAFETY: `len` bytes readable at `src`, writable at `dst + off` (`off + len <= dst.len()`); no overlap.
+			unsafe { copy_value(Some(Hook::Promote), src.as_ptr(), dst.as_mut_ptr().add(off), len, len) };
+
+			assert_eq!(&dst[off..off + len], &src[..], "len {len} off {off}: every byte copied");
+			assert!(dst[..off].iter().chain(&dst[off + len..]).all(|&b| b == 0), "len {len} off {off}: nothing else touched");
+
+			let got = (mine(Hook::Promote, Path::Nt) - nt, mine(Hook::Promote, Path::Small) - small, mine(Hook::Promote, Path::NoAvx2) - noavx2);
+
+			match (len < 4096, avx2_available()) {
+				(true, _) => assert_eq!(got, (0, 1, 0), "len {len}: under the promotion floor"),
+				(false, true) => assert_eq!(got, (1, 0, 0), "len {len}: streamed"),
+				(false, false) => assert_eq!(got, (0, 0, 1), "len {len}: no AVX2"),
+			}
+		}
+
+		assert!(line().ends_with(" promote=1 promote_min=4096"), "{}", line());
+	}
+
 	#[test]
 	fn ntc_stream_copy_every_length_and_alignment() {
 		if !avx2_available() {

@@ -345,6 +345,11 @@ pub(crate) fn item_charge(prefix: usize, len: u32) -> u64 {
 /// `TieredValue::new_in`, once the value exists.
 #[inline]
 pub(crate) fn charge(bytes: u64) {
+	// lct: the logical clock (`crate::lct`): bytes allocated in the fast tier so far.
+	if crate::lct::active() {
+		crate::lct::note_inserted(bytes);
+	}
+
 	if let Some(approx) = PHYS_FAST.add(shard(), bytes as i64) {
 		gate_hook(approx);
 	}
