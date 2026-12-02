@@ -1103,15 +1103,18 @@ pub mod migration_queue {
 							}
 
 							// mr: sampled tiering's promoter makes the fast tier's room first (`crate::sampled_room`).
+							// ldg2: `false` when the ledger's victim comparison refused it (`crate::ledger_victim`): then the
+							// promotion is not moved and is charged nothing.
 							#[cfg(feature = "tiered_object_map")]
-							if tier == Tier::Fast && crate::sampled::on() {
-								crate::sampled_room::make_room_for_promotion(&objects, &status, key);
-							}
+							let go = !(tier == Tier::Fast && crate::sampled::on())
+								|| crate::sampled_room::make_room_for_promotion(&objects, &status, key);
+							#[cfg(not(feature = "tiered_object_map"))]
+							let go = true;
 
 							let ledger_t0 = if ledgered { crate::ledger::clock() } else { 0 };
-							let applied = apply_migration_with(&objects, key, tier, status.migstats(), Some(status.gate()));
+							let applied = go && apply_migration_with(&objects, key, tier, status.migstats(), Some(status.gate()));
 
-							if ledgered {
+							if ledgered && go {
 								crate::ledger::promotion_end(ledger_t0, applied);
 							}
 

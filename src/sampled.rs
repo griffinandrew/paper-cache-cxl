@@ -626,6 +626,9 @@ pub fn start_ticker() {
 					TICK.store(((t0.elapsed().as_nanos() / tick) as u32).wrapping_add(1).max(1), Relaxed);
 
 					if let (Some(period), Some(next)) = (ledger_epoch, ledger_next) {
+						// ldg2: the cost mode's work every tick (`crate::ledger_cost::tick`: the budget's refill).
+						crate::ledger_cost::tick();
+
 						if t0.elapsed() >= next {
 							crate::ledger::epoch();
 							ledger_next = Some(t0.elapsed() + period);

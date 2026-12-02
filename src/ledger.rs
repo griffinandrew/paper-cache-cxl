@@ -46,6 +46,11 @@
 //! gap < `dram_life()` (or `dram_life()` 0) counts, R = min(3, R + 1); a longer gap resets R. A fast hit of a P
 //! object under t_L credits nothing and counts as a `burst_hit`. Off, t_L is 0 and both rules are the ones above.
 //!
+//! ldg2: COST MODES (`PAPER_LEDGER_COST`, `crate::ledger_cost`): `full` (the measured time, as above), `busy` (x w
+//! from the process's CPUs' busy fraction over the epoch), `budget` (a token bucket of move time; promotions within it
+//! cost 0). THE VICTIM COMPARISON (`PAPER_LEDGER_VICTIM=1`, `crate::ledger_victim`): a promotion that needs room goes
+//! only if its hit's gap is under the age of the victim its room would demote first.
+//!
 //! Counts are per thread, folded into the totals every 128 events, at a thread's first event after an epoch
 //! boundary, and when it exits. Lines: `LEDGER on: ...` (start), `LEDGER warm on: ...` (start, with the warm
 //! band), `LEDGER k ...` (a class's k changes), `LEDGER_STATS ...` (shutdown, after `SAMPLED_STATS`).
@@ -145,6 +150,11 @@ pub fn config() -> Option<&'static Config> {
 				eprintln!("LEDGER WARNING: PAPER_LEDGER_WARM=1 without PAPER_LEDGER=1: the warm band is ignored");
 			}
 
+			// ldg2: likewise the cost modes and the victim comparison.
+			if std::env::var("PAPER_LEDGER_COST").is_ok() || set("PAPER_LEDGER_VICTIM") {
+				eprintln!("LEDGER WARNING: PAPER_LEDGER_COST / PAPER_LEDGER_VICTIM without PAPER_LEDGER=1: ignored");
+			}
+
 			return None;
 		}
 
@@ -176,6 +186,10 @@ pub fn config() -> Option<&'static Config> {
 				crate::sampled::Promote::Gap => "gap",
 			}
 		);
+
+		// ldg2: the cost mode's and the victim comparison's settings (`crate::ledger_cost`, `crate::ledger_victim`).
+		crate::ledger_cost::init(Duration::from_millis(epoch_ms));
+		crate::ledger_victim::init();
 
 		Some(Config { epoch: Duration::from_millis(epoch_ms), carry, warm })
 	})
@@ -467,7 +481,9 @@ const FAST_TICKS: usize = 11;
 const FAST_N: usize = 12;
 const SLOW_TICKS: usize = 13;
 const SLOW_N: usize = 14;
-const FIELDS: usize = 15;
+/// ldg2: admitted by the gate, refused by the cost budget (`crate::ledger_cost`, PAPER_LEDGER_COST=budget).
+const BUDGET_REFUSED: usize = 15;
+const FIELDS: usize = 16;
 
 static TOTALS: [[AtomicU64; FIELDS]; CLASSES] = [const { [const { AtomicU64::new(0) }; FIELDS] }; CLASSES];
 
@@ -525,6 +541,8 @@ thread_local! {
 	/// The length of the value this thread's last hit found (`set_len`), and the R its stamp got (`hit_stamp`).
 	static HIT_LEN: Cell<u32> = const { Cell::new(0) };
 	static HIT_R: Cell<u32> = const { Cell::new(0) };
+	/// ldg2: the reuse gap of this thread's last hit (`hit_stamp`), for its promotion's victim comparison.
+	static HIT_GAP: Cell<u32> = const { Cell::new(0) };
 
 	/// This thread's slow hits with R = 3 per class at k = 4 since its last exploration there.
 	static EXPLORE_N: [Cell<u32>; CLASSES] = const { [const { Cell::new(0) }; CLASSES] };
@@ -564,6 +582,12 @@ pub fn set_len(len: u32) {
 	HIT_LEN.with(|l| l.set(len));
 }
 
+/// ldg2: the reuse gap of this thread's last hit, in ticks (`crate::ledger_victim::note_candidate`).
+#[inline]
+pub fn hit_gap() -> u32 {
+	HIT_GAP.with(Cell::get)
+}
+
 /// `sampled::hit_stamp` under the ledger (which counts the flag's `PromotedHit` itself): `hit_stamp_with` against
 /// the fast tier's life (and t_L) now. Notes the R it leaves for this hit's gate; a FAST hit of an object with P
 /// set credits its class S (`credit`: not within the warm band, a `burst_hit` there).
@@ -572,10 +596,13 @@ pub fn hit_stamp(prev: u32, now: u32, slow: bool) -> u32 {
 	let life = crate::sampled::dram_life();
 	let t_l = t_l(life);
 	let new = hit_stamp_with(prev, now, slow, t_l, life);
+	let gap = age(now, prev);
 
 	HIT_R.with(|r| r.set(r_of(new)));
+	// ldg2: and its gap, for a promotion's victim comparison (`crate::ledger_victim`).
+	HIT_GAP.with(|g| g.set(gap));
 
-	match credit(prev, slow, age(now, prev), t_l) {
+	match credit(prev, slow, gap, t_l) {
 		Credit::Nothing => {},
 		Credit::Benefit => {
 			let len = HIT_LEN.with(Cell::get);
@@ -596,15 +623,30 @@ pub fn admits() -> bool {
 	let c = class(HIT_LEN.with(Cell::get));
 	let r = HIT_R.with(Cell::get);
 	let k = K[c].load(Relaxed);
-	let g = EXPLORE_N.with(|n| {
+	let mut g = EXPLORE_N.with(|n| {
 		let mut x = n[c].get();
 		let g = gate(k, r, &mut x);
 
 		n[c].set(x);
 		g
 	});
+	// ldg2: a promotion the gate admits waits while the cost budget is spent (`crate::ledger_cost`; other modes:
+	// never).
+	let budget_refused = g != Gate::Refuse && !crate::ledger_cost::budget_admits();
 
-	note(c, [(SLOW_HITS, 1), (ADMITTED, u64::from(g != Gate::Refuse)), (EXPLORED, u64::from(g == Gate::Explore))]);
+	if budget_refused {
+		g = Gate::Refuse;
+	}
+
+	note(
+		c,
+		[
+			(SLOW_HITS, 1),
+			(ADMITTED, u64::from(g != Gate::Refuse)),
+			(EXPLORED, u64::from(g == Gate::Explore)),
+			(BUDGET_REFUSED, u64::from(budget_refused)),
+		],
+	);
 
 	g != Gate::Refuse
 }
@@ -677,6 +719,9 @@ pub fn promotion_end(t0: u64, moved: bool) {
 	let copy = clock().saturating_sub(t0);
 	let (len, room) = PROMO.with(Cell::get);
 
+	// ldg2: the move time comes off the cost budget (`crate::ledger_cost`, PAPER_LEDGER_COST=budget).
+	crate::ledger_cost::debit(copy + room);
+
 	if len == u32::MAX {
 		UNCLASSED[0].fetch_add(1, Relaxed);
 		UNCLASSED[1].fetch_add(copy + room, Relaxed);
@@ -714,6 +759,9 @@ static STATE: Mutex<State> = Mutex::new(State {
 /// Each class's judged windows, and changes of its k.
 static JUDGED: [AtomicU32; CLASSES] = [const { AtomicU32::new(0) }; CLASSES];
 static K_CHANGES: [AtomicU32; CLASSES] = [const { AtomicU32::new(0) }; CLASSES];
+/// ldg2: each class's cost as its windows were charged it (`crate::ledger_cost`: the measured time x the epoch's
+/// factor).
+static CHARGED_NS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 
 #[cfg(feature = "get_stages")]
 fn tsc_per_ns() -> Option<f64> {
@@ -761,6 +809,8 @@ pub fn epoch() {
 	let Some(cfg) = config() else { return };
 	let epoch = EPOCH.fetch_add(1, Relaxed) + 1;
 	let per_ns = tsc_per_ns();
+	// ldg2: the epoch's cost factor (`crate::ledger_cost`): full 1, busy its w, budget 0.
+	let factor = crate::ledger_cost::epoch_factor(epoch);
 	let mut guard = STATE.lock().unwrap_or_else(PoisonError::into_inner);
 	let st = &mut *guard;
 
@@ -792,7 +842,11 @@ pub fn epoch() {
 		}
 
 		let k = K[c].load(Relaxed);
-		let d = Window { benefit_ns: d[BENEFIT_NS], cost_ns: d[COST_NS], promos: d[PROMOS], epochs: 0 };
+		let charged = crate::ledger_cost::charge(d[COST_NS], factor);
+
+		CHARGED_NS[c].fetch_add(charged, Relaxed);
+
+		let d = Window { benefit_ns: d[BENEFIT_NS], cost_ns: charged, promos: d[PROMOS], epochs: 0 };
 		let Some((next, w)) = control(k, &mut st.window[c], d, cfg.carry) else { continue };
 
 		JUDGED[c].fetch_add(1, Relaxed);
@@ -804,7 +858,7 @@ pub fn epoch() {
 			let (s, src) = class_s(c);
 
 			eprintln!(
-				"LEDGER k class={c} k={next} from={k} promos={} benefit_us={:.1} cost_us={:.1} v_ns={:.0} S_ns={s} S_src={src} window_epochs={} epoch={epoch} t_L_ticks={}",
+				"LEDGER k class={c} k={next} from={k} promos={} benefit_us={:.1} cost_us={:.1} v_ns={:.0} S_ns={s} S_src={src} window_epochs={} epoch={epoch} t_L_ticks={} cost_factor={factor:.3}",
 				w.promos,
 				w.benefit_ns as f64 / 1e3,
 				w.cost_ns as f64 / 1e3,
@@ -851,7 +905,7 @@ pub fn dump() {
 		let per_promo = |ns: u64| ns as f64 / t[PROMOS].max(1) as f64;
 
 		eprintln!(
-			"LEDGER_STATS class={c} bytes={} k={} k_changes={} judged={} promos={} landed={} explored={} slow_hits={} admitted={} p_hits={} burst_hits={} benefit_us={:.1} cost_us={:.1} room_us={:.1} net_us={:.1} benefit_per_promo_ns={:.0} cost_per_promo_ns={:.0} S_ns={s} S_src={src} fast_hit_ns={:.0} slow_hit_ns={:.0} timed_fast={} timed_slow={} promo_mib={:.1}",
+			"LEDGER_STATS class={c} bytes={} k={} k_changes={} judged={} promos={} landed={} explored={} slow_hits={} admitted={} p_hits={} burst_hits={} benefit_us={:.1} cost_us={:.1} room_us={:.1} net_us={:.1} benefit_per_promo_ns={:.0} cost_per_promo_ns={:.0} S_ns={s} S_src={src} fast_hit_ns={:.0} slow_hit_ns={:.0} timed_fast={} timed_slow={} promo_mib={:.1} charged_cost_us={:.1} budget_refused={}",
 			class_bytes(c),
 			K[c].load(Relaxed),
 			K_CHANGES[c].load(Relaxed),
@@ -873,14 +927,16 @@ pub fn dump() {
 			mean_ns(t[SLOW_TICKS], t[SLOW_N]),
 			t[FAST_N],
 			t[SLOW_N],
-			t[PROMO_BYTES] as f64 / 1_048_576.0
+			t[PROMO_BYTES] as f64 / 1_048_576.0,
+			us(CHARGED_NS[c].load(Relaxed)),
+			t[BUDGET_REFUSED]
 		);
 	}
 
 	let life = crate::sampled::dram_life();
 
 	eprintln!(
-		"LEDGER_STATS total promos={} landed={} explored={} slow_hits={} admitted={} p_hits={} burst_hits={} benefit_us={:.1} cost_us={:.1} room_us={:.1} net_us={:.1} unclassed_promos={} unclassed_cost_us={:.1} epochs={} judged={} k_changes={} k={} warm={} t_L_ticks={} t_L_ratio={:.6} fast_cap_mib={:.1} dram_life_ticks={life}",
+		"LEDGER_STATS total promos={} landed={} explored={} slow_hits={} admitted={} p_hits={} burst_hits={} benefit_us={:.1} cost_us={:.1} room_us={:.1} net_us={:.1} unclassed_promos={} unclassed_cost_us={:.1} epochs={} judged={} k_changes={} k={} warm={} t_L_ticks={} t_L_ratio={:.6} fast_cap_mib={:.1} dram_life_ticks={life} charged_cost_us={:.1} budget_refused={}{}{}",
 		sum[PROMOS],
 		sum[LANDED],
 		sum[EXPLORED],
@@ -901,7 +957,11 @@ pub fn dump() {
 		u8::from(warm()),
 		t_l(life),
 		f64::from_bits(RATIO.load(Relaxed)),
-		FAST_CAP.load(Relaxed) as f64 / 1_048_576.0
+		FAST_CAP.load(Relaxed) as f64 / 1_048_576.0,
+		us(CHARGED_NS.iter().map(|x| x.load(Relaxed)).sum::<u64>()),
+		sum[BUDGET_REFUSED],
+		crate::ledger_cost::stats(),
+		crate::ledger_victim::stats()
 	);
 }
 

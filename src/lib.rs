@@ -224,6 +224,10 @@ pub mod mig_bw;
 // SCRATCH (bp-promoload, ldg): the promotion ledger (off unless PAPER_LEDGER=1, with sampled static promotions).
 pub mod ledger;
 
+// SCRATCH (bp-promoload, ldg2): the ledger's cost modes (PAPER_LEDGER_COST) and victim comparison (PAPER_LEDGER_VICTIM).
+pub mod ledger_cost;
+pub mod ledger_victim;
+
 // SCRATCH (bp-promoload, mr): sampled tiering's room off the set path.
 #[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
 pub(crate) mod sampled_room;
@@ -1322,6 +1326,9 @@ where
 			crate::worker::MigrationQueue::spawn(self.objects.clone(), threads, self.status.clone())
 				.expect("at least one promotion thread")
 		});
+
+		// ldg2: the candidate's reuse gap, for the promoter's victim comparison (`crate::ledger_victim`; off: nothing).
+		crate::ledger_victim::note_candidate(key);
 
 		queue.push((key, Tier::Fast));
 		sampled::count(Stat::PromoteQueued, 1);

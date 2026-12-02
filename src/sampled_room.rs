@@ -94,6 +94,30 @@ pub(crate) fn demote_one<K: Clone, V>(objects: &ObjectMapRef<K, V>, status: &Sta
 	true
 }
 
+/// ldg2: `demote_one` of a victim already picked (`make_room_for_promotion`'s victim comparison): the same move,
+/// counts and fast-tier life. `false` when the move budget is spent (`crate::mig_bw`).
+pub(crate) fn demote_picked<K: Clone, V>(
+	objects: &ObjectMapRef<K, V>,
+	status: &StatusRef,
+	(key, rank, read): (HashedKey, u32, usize),
+) -> bool {
+	if !crate::mig_bw::has_budget() {
+		return false;
+	}
+
+	sampled::count(Stat::DemoteSamples, read as u64);
+
+	if crate::worker::apply_migration_with(objects, key, Tier::Slow, status.migstats(), None) {
+		status.record_hybrid_demotion();
+		sampled::count(Stat::Demoted, 1);
+		sampled::note_demoted(sampled::since_from_rank(rank));
+	} else {
+		sampled::count(Stat::DemoteNoop, 1);
+	}
+
+	true
+}
+
 /// Evicts the slow tier's sampled oldest (the fast tier's when no slow row is found), as
 /// `PaperCache::sampled_evict_one`. `false` when the samples found nothing.
 pub(crate) fn evict_one<K: 'static + Eq + TypeSize, V>(
@@ -157,11 +181,13 @@ pub(crate) fn evict_one<K: 'static + Eq + TypeSize, V>(
 
 /// The promoter's room (`PAPER_SAMPLED_PROMOTER_ROOM=1`), asked by a promotion consumer before it copies `key` into
 /// the fast tier: while the copy would put the fast tier over `fast_frac x eff`, demote; at most `max_per_set`.
-pub(crate) fn make_room_for_promotion<K: Clone, V>(objects: &ObjectMapRef<K, V>, status: &StatusRef, key: HashedKey) {
-	let Some(cfg) = sampled::config() else { return };
+/// ldg2: answers whether the promotion goes -- false only when the ledger's victim comparison refuses it
+/// (`crate::ledger_victim`): then nothing was demoted for it.
+pub(crate) fn make_room_for_promotion<K: Clone, V>(objects: &ObjectMapRef<K, V>, status: &StatusRef, key: HashedKey) -> bool {
+	let Some(cfg) = sampled::config() else { return true };
 
 	if !cfg.promoter_room {
-		return;
+		return true;
 	}
 
 	// Read and let go (the guard holds the shard's read lock; a demotion may want its write lock).
@@ -177,23 +203,51 @@ pub(crate) fn make_room_for_promotion<K: Clone, V>(objects: &ObjectMapRef<K, V>,
 		crate::ledger::note_fast_capacity(fast_mark(status, 1.0) as u64);
 	}
 
-	let Some((Tier::Slow, value)) = found else { return };
+	let Some((Tier::Slow, value)) = found else { return true };
 	let target = fast_mark(status, cfg.fast_frac);
 
 	if crate::phys::fast_bytes_approx() + value <= target {
-		return;
+		return true;
 	}
 
 	sampled::count(Stat::PromoterRoomCalls, 1);
 
+	// ldg2: the ledger's victim comparison (`crate::ledger_victim`, PAPER_LEDGER_VICTIM=1): with room to make, the
+	// victim this room would demote first -- the oldest of a fast-tier sample, picked (and timed) here, and demoted
+	// below if the candidate goes. A candidate not expected back sooner than it is refused: nothing is demoted.
+	let mut first = None;
+
+	if crate::ledger_victim::on() && crate::phys::fast_bytes_signed() + value > target {
+		let mut picked = None;
+
+		crate::ledger::time_room(|| {
+			picked = pick(objects, Tier::Fast, cfg.n, sampled::now());
+			true
+		});
+
+		if !crate::ledger_victim::admits(key, picked.map(|(_, rank, _)| sampled::since_from_rank(rank))) {
+			return false;
+		}
+
+		first = picked;
+	}
+
 	for _ in 0..cfg.max_per_set {
 		// ldg: a demotion for this room is timed into the promotion's cost (`crate::ledger::time_room`; off: the call).
-		if crate::phys::fast_bytes_signed() + value <= target || !crate::ledger::time_room(|| demote_one(objects, status, cfg.n)) {
+		// ldg2: the first is the victim the comparison picked, when it did.
+		if crate::phys::fast_bytes_signed() + value <= target
+			|| !crate::ledger::time_room(|| match first.take() {
+				Some(victim) => demote_picked(objects, status, victim),
+				None => demote_one(objects, status, cfg.n),
+			})
+		{
 			break;
 		}
 
 		sampled::count(Stat::PromoterDemoted, 1);
 	}
+
+	true
 }
 
 /// One pass of the background thread: evictions down to `bg_total_low`, then demotions down to `bg_fast_low`, 64
