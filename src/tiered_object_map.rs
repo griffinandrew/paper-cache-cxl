@@ -164,15 +164,15 @@ impl<K, V> f14::F14Item for Object<K, V> {
 /// A shard's two F14 tables (`SplitConfig::f14`): the fast one counted as
 /// DRAM metadata, the slow one on the slow pool; and the rehash.
 struct F14Pair<K, V> {
-	fast: f14::F14Table<Object<K, V>, Counted<Global>>,
-	slow: f14::F14Table<Object<K, V>, SlowAlloc, Counted<Global>>,
+	fast: f14::F14Table<Object<K, V>, Counted<crate::numa_alloc::DramIndex>>,
+	slow: f14::F14Table<Object<K, V>, SlowAlloc, Counted<crate::numa_alloc::DramIndex>>,
 	rehash: Option<Rehash<K, V>>,
 }
 
 /// A shard's 8-byte-slot bucket table (`SplitConfig::bucket_slots`): heads
 /// counted as DRAM metadata, tail chunks on the slow pool; and the rehash.
 struct B8Pair<K, V> {
-	table: buckets8::BucketTable8<Object<K, V>, Counted<Global>, SlowAlloc>,
+	table: buckets8::BucketTable8<Object<K, V>, Counted<crate::numa_alloc::DramIndex>, SlowAlloc>,
 	rehash: Option<Rehash<K, V>>,
 }
 
@@ -187,7 +187,7 @@ impl<K, V> Placed for Object<K, V> {
 /// A shard's bucket table (`SplitConfig::buckets`): heads on the fast
 /// tables' allocator (DRAM, counted fast), tails on the slow tables' (the slow
 /// pool, counted slow).
-type Buckets<K, V> = BucketTable<Object<K, V>, Hinted<Counted<Global>>, Hinted<SlowAlloc>>;
+type Buckets<K, V> = BucketTable<Object<K, V>, Hinted<Counted<crate::numa_alloc::DramIndex>>, Hinted<SlowAlloc>>;
 
 #[inline]
 fn tier_of(fast: bool) -> Tier {
@@ -446,10 +446,10 @@ unsafe impl Allocator for SlowAlloc {
 	}
 }
 
-type FastTable<K, V> = HashTable<Row<K, V>, Hinted<Counted<Global>>>;
+type FastTable<K, V> = HashTable<Row<K, V>, Hinted<Counted<crate::numa_alloc::DramIndex>>>;
 type SlowTable<K, V> = HashTable<Row<K, V>, Hinted<SlowAlloc>>;
 
-type DramVec<T> = allocator_api2::vec::Vec<T, Counted<Global>>;
+type DramVec<T> = allocator_api2::vec::Vec<T, Counted<crate::numa_alloc::DramIndex>>;
 
 /// The per-tier map's placement rules beyond its original one, read once from
 /// the environment by [`SplitConfig::from_env`] (`TieredObjectMap::new`).
@@ -604,6 +604,9 @@ impl SplitConfig {
 
 			if let Some(n) = crate::numa_alloc::index_node_from_env() {
 				eprintln!("ICX index pool: the slow tables on node {n} (PAPER_INDEX_NODE), apart from the slow tier's values");
+			}
+			if let Some(n) = crate::numa_alloc::dram_index_node_from_env() {
+				eprintln!("DRAMINDEX pool: the index's DRAM tables and copy cache on node {n} (PAPER_INDEX_DRAM_NODE), the global allocator on node {}", crate::numa_alloc::fast_node_physical());
 			}
 			let index_dram_pct = var("SPLIT_INDEX_DRAM_PCT").map(|v| {
 				let pct: u8 = v.parse().expect("SPLIT_INDEX_DRAM_PCT: a percentage, 0 to 100");
@@ -782,7 +785,7 @@ const COPY_WAYS: usize = 4;
 const COPY_EMPTY: HashedKey = 0;
 
 /// cpc: a shard's copy lines, every way empty; no allocation when `lines` is 0.
-fn copy_array<K, V>(dram: &Counted<Global>, lines: usize) -> DramVec<CopyLine<K, V>> {
+fn copy_array<K, V>(dram: &Counted<crate::numa_alloc::DramIndex>, lines: usize) -> DramVec<CopyLine<K, V>> {
 	let mut copy = DramVec::with_capacity_in(lines, dram.clone());
 
 	for _ in 0..lines {
@@ -872,11 +875,11 @@ fn vec_bytes<T>(vec: &DramVec<T>) -> u64 {
 impl TagFilter {
 	/// No buckets and nothing allocated: what a shard holds until its first
 	/// slow row (the first `tag` finds it crowded and rebuilds).
-	fn empty(alloc: Counted<Global>) -> TagFilter {
+	fn empty(alloc: Counted<crate::numa_alloc::DramIndex>) -> TagFilter {
 		TagFilter { slots: DramVec::new_in(alloc), mask: 0, len: 0 }
 	}
 
-	fn new(alloc: Counted<Global>, buckets: usize) -> TagFilter {
+	fn new(alloc: Counted<crate::numa_alloc::DramIndex>, buckets: usize) -> TagFilter {
 		let buckets = buckets.max(TAG_FLOOR_BUCKETS).next_power_of_two();
 		let mut slots = DramVec::with_capacity_in(buckets * WAYS, alloc);
 		slots.resize(buckets * WAYS, 0);
@@ -1072,7 +1075,7 @@ pub struct Shard<K, V> {
 	hand: usize,
 	/// The shard's own DRAM allocations (tags, bits), charged with the fast
 	/// tables to the fast tier's metadata.
-	dram: Counted<Global>,
+	dram: Counted<crate::numa_alloc::DramIndex>,
 	counters: ShardCounters,
 	/// Where this shard files its rows (`SplitConfig::whole_shards`).
 	home: RowHome,
@@ -1206,7 +1209,7 @@ impl<K, V> Shard<K, V> {
 		copy_lines: usize,
 		seed: u64,
 	) -> Self {
-		let dram = Counted { inner: Global, bytes: fast_bytes.clone() };
+		let dram = Counted { inner: crate::numa_alloc::DramIndex, bytes: fast_bytes.clone() };
 		let slow = SlowAlloc::for_rows::<Row<K, V>>(Counted { inner: crate::numa_alloc::IndexSlow, bytes: slow_bytes.clone() }, ctrl.clone());
 		let copy = copy_array::<K, V>(&dram, copy_lines);
 

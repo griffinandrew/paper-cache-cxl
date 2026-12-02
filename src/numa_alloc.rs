@@ -604,6 +604,12 @@ pub const NODE_FAST_VALUES: u32 = NODEMASK_BITS as u32;
 /// slow tcache would mix its blocks with the slow pool's. Unset, the map uses the slow pool as before.
 pub const NODE_SLOW_INDEX: u32 = NODEMASK_BITS as u32 + 1;
 
+/// nft: logical index of the DRAM index pool under `PAPER_INDEX_DRAM_NODE=<n>`: an arena set of its own, bound to
+/// node n, for the split map's DRAM side (DRAM tables, copy cache, tags, control bytes), so that part can sit in DRAM
+/// while the global allocator (`PAPER_FAST_NODE`) puts everything else on CXL. Uncached, as the index pool. Unset,
+/// the map's DRAM side is the global allocator as before. Never a physical node id.
+pub const NODE_DRAM_INDEX: u32 = NODEMASK_BITS as u32 + 2;
+
 /// The physical NUMA node backing a logical pool index.
 ///
 /// Both DRAM pools -- the global allocator's `NODE_FAST` arenas (index,
@@ -628,6 +634,11 @@ fn physical_node(node: u32) -> u32 {
 	// icx: the index pool's node (`PAPER_INDEX_NODE`); only built when that is set.
 	if node == NODE_SLOW_INDEX {
 		return index_node_from_env().unwrap_or(NODE_SLOW);
+	}
+
+	// nft: the DRAM index pool's node (`PAPER_INDEX_DRAM_NODE`); only built when that is set.
+	if node == NODE_DRAM_INDEX {
+		return dram_index_node_from_env().unwrap_or_else(fast_node_physical);
 	}
 
 	node
@@ -655,6 +666,38 @@ pub fn index_node_from_env() -> Option<u32> {
 	}
 
 	(i > 0 && (n as usize) < NODEMASK_WORDS * 64).then_some(n)
+}
+
+/// nft: `PAPER_INDEX_DRAM_NODE`, if set to a valid node id (read as `index_node_from_env`).
+pub fn dram_index_node_from_env() -> Option<u32> {
+	let raw = unsafe { libc::getenv(c"PAPER_INDEX_DRAM_NODE".as_ptr()) };
+	if raw.is_null() {
+		return None;
+	}
+
+	let mut n: u32 = 0;
+	let mut i = 0;
+	loop {
+		let c = unsafe { *raw.add(i) } as u8;
+		if c == 0 {
+			break;
+		}
+		if !c.is_ascii_digit() || i >= 4 {
+			return None;
+		}
+		n = n * 10 + (c - b'0') as u32;
+		i += 1;
+	}
+
+	(i > 0 && (n as usize) < NODEMASK_WORDS * 64).then_some(n)
+}
+
+/// nft: whether the split map's DRAM side takes the DRAM index pool (`PAPER_INDEX_DRAM_NODE` set). Read once, so a
+/// block always goes back to the pool it came from.
+pub fn dram_index_pool_on() -> bool {
+	static ON: OnceLock<bool> = OnceLock::new();
+
+	*ON.get_or_init(|| dram_index_node_from_env().is_some())
 }
 
 /// icx: whether the split map's slow tables take the index pool (`PAPER_INDEX_NODE` set). Read once, so a block
@@ -906,6 +949,7 @@ static FAST_ARENAS: OnceLock<Option<NodeArenas>> = OnceLock::new();
 static SLOW_ARENAS: OnceLock<Option<NodeArenas>> = OnceLock::new();
 static VALUE_ARENAS: OnceLock<Option<NodeArenas>> = OnceLock::new();
 static INDEX_ARENAS: OnceLock<Option<NodeArenas>> = OnceLock::new();
+static DRAM_INDEX_ARENAS: OnceLock<Option<NodeArenas>> = OnceLock::new();
 
 /// Allocations that could not be routed to a bound arena.
 ///
@@ -1064,6 +1108,8 @@ fn node_arenas(node: u32) -> Option<&'static NodeArenas> {
 		&VALUE_ARENAS
 	} else if node == NODE_SLOW_INDEX {
 		&INDEX_ARENAS
+	} else if node == NODE_DRAM_INDEX {
+		&DRAM_INDEX_ARENAS
 	} else {
 		&SLOW_ARENAS
 	};
@@ -1148,7 +1194,7 @@ fn flags_for(node: u32, align: usize, size: usize) -> Option<c_int> {
 
 	if node == NODE_FAST_VALUES {
 		flags |= value_tcache_flag();
-	} else if node == NODE_SLOW_INDEX {
+	} else if node == NODE_SLOW_INDEX || node == NODE_DRAM_INDEX {
 		flags |= mallocx_tcache_none();
 	} else if node != NODE_FAST {
 		flags |= slow_tcache_flag();
@@ -1562,7 +1608,7 @@ unsafe impl<const NODE: u32> std::alloc::GlobalAlloc for NumaAlloc<NODE> {
 			0
 		} else if NODE == NODE_FAST_VALUES {
 			value_tcache_flag()
-		} else if NODE == NODE_SLOW_INDEX {
+		} else if NODE == NODE_SLOW_INDEX || NODE == NODE_DRAM_INDEX {
 			mallocx_tcache_none()
 		} else {
 			slow_tcache_flag()
@@ -2956,6 +3002,25 @@ arena_large_mallocs={arena_mallocs} {}",
 		unsafe { FastAlloc::default().deallocate(std::ptr::NonNull::new(ptr).unwrap(), layout) };
 	}
 
+	/// nft: with `PAPER_INDEX_DRAM_NODE=<n>` set, a block of the DRAM index pool is on node n, whatever node the
+	/// global allocator is on (`PAPER_FAST_NODE`). Skipped when unset.
+	#[test]
+	#[cfg(not(feature = "stock_jemalloc"))]
+	fn nft_the_dram_index_pool_lands_on_its_node() {
+		let Some(n) = dram_index_node_from_env() else {
+			println!("DRAMINDEX test skipped: PAPER_INDEX_DRAM_NODE unset");
+			return;
+		};
+		assert!(dram_index_pool_on());
+
+		let layout = Layout::from_size_align(1 << 20, 4096).unwrap();
+		let ptr = allocator_api2::alloc::Allocator::allocate(&DramIndex, layout).expect("DRAM index allocation").as_ptr().cast::<u8>();
+		unsafe { std::ptr::write_volatile(ptr, 1u8) };
+		assert_eq!(node_of(ptr), n as i32, "a DRAM index block must be on node {n}");
+		unsafe { allocator_api2::alloc::Allocator::deallocate(&DramIndex, std::ptr::NonNull::new(ptr).unwrap(), layout) };
+		println!("DRAMINDEX test: node {n} ok (global allocator on node {})", fast_node_physical());
+	}
+
 	/// The pieces `fast_node_physical` is built from. Node 0 exists and has
 	/// CPUs on any Linux box; a one-node mask has one bit, a two-node one none.
 	#[test]
@@ -3470,6 +3535,46 @@ unsafe impl allocator_api2::alloc::Allocator for FastValues {
 	unsafe fn deallocate(&self, ptr: std::ptr::NonNull<u8>, layout: std::alloc::Layout) {
 		unsafe {
 			allocator_api2::alloc::Allocator::deallocate(&NumaAlloc::<NODE_FAST_VALUES>, ptr, layout)
+		}
+	}
+}
+
+/// nft: the split map's DRAM-side allocator: `NumaAlloc<NODE_DRAM_INDEX>` (the DRAM index pool, on
+/// `PAPER_INDEX_DRAM_NODE`) when that is set, else the global allocator, as the map always used.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct DramIndex;
+
+unsafe impl allocator_api2::alloc::Allocator for DramIndex {
+	#[inline]
+	fn allocate(
+		&self,
+		layout: std::alloc::Layout,
+	) -> Result<std::ptr::NonNull<[u8]>, allocator_api2::alloc::AllocError> {
+		if dram_index_pool_on() {
+			allocator_api2::alloc::Allocator::allocate(&NumaAlloc::<NODE_DRAM_INDEX>, layout)
+		} else {
+			allocator_api2::alloc::Allocator::allocate(&allocator_api2::alloc::Global, layout)
+		}
+	}
+
+	#[inline]
+	fn allocate_zeroed(
+		&self,
+		layout: std::alloc::Layout,
+	) -> Result<std::ptr::NonNull<[u8]>, allocator_api2::alloc::AllocError> {
+		if dram_index_pool_on() {
+			allocator_api2::alloc::Allocator::allocate_zeroed(&NumaAlloc::<NODE_DRAM_INDEX>, layout)
+		} else {
+			allocator_api2::alloc::Allocator::allocate_zeroed(&allocator_api2::alloc::Global, layout)
+		}
+	}
+
+	#[inline]
+	unsafe fn deallocate(&self, ptr: std::ptr::NonNull<u8>, layout: std::alloc::Layout) {
+		if dram_index_pool_on() {
+			unsafe { allocator_api2::alloc::Allocator::deallocate(&NumaAlloc::<NODE_DRAM_INDEX>, ptr, layout) }
+		} else {
+			unsafe { allocator_api2::alloc::Allocator::deallocate(&allocator_api2::alloc::Global, ptr, layout) }
 		}
 	}
 }

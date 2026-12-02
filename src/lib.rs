@@ -2646,6 +2646,11 @@ where
 			return tier;
 		}
 
+		// nft: no fast tier (`PAPER_NO_FAST_TIER=1`): every value slow.
+		if crate::worker_fixed::no_fast_tier() {
+			return Tier::Slow;
+		}
+
 		let fits = crate::worker_fixed::fits_fast(
 			self.status.effective_fast_capacity() as u64,
 			self.status.whole_fast_tier_capacity() as u64,

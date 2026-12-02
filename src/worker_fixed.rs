@@ -55,6 +55,14 @@ pub fn on() -> bool {
 	})
 }
 
+/// nft: `PAPER_NO_FAST_TIER=1`: no fast tier -- every value is built slow, whatever the design or the room says.
+/// Read once.
+pub(crate) fn no_fast_tier() -> bool {
+	static ON: OnceLock<bool> = OnceLock::new();
+
+	*ON.get_or_init(|| std::env::var("PAPER_NO_FAST_TIER").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// The fast tier's value target as a share of eff: `FAST_TIER_DRAIN_TARGET` in (0, 1], else 0.85 (the sampled mode's
 /// `fast_frac` without its own variable). Read once.
 pub(crate) fn fast_frac() -> f64 {
@@ -101,8 +109,9 @@ pub(crate) fn announce(policy: PaperPolicy, eviction: &str, read_rings: bool) {
 	let total_gate = if crate::total_gate::config().on { "on" } else { "off" };
 
 	eprintln!(
-		"WORKER FIXED on: policy={policy} placement=static fast_frac={} (built fast while P + v <= fast_frac x eff, else slow; no byte gate, no reservation) moves=none (no migration consumers; stack fast budget unlimited; drains, correctives, heals and retries dropped) evictions=policy worker, {order}; {eviction} fallback=off shed=off warm_rows={warm} total_gate={total_gate}",
+		"WORKER FIXED on: policy={policy} placement=static fast_frac={} (built fast while P + v <= fast_frac x eff, else slow; no byte gate, no reservation) moves=none (no migration consumers; stack fast budget unlimited; drains, correctives, heals and retries dropped) evictions=policy worker, {order}; {eviction} fallback=off shed=off warm_rows={warm} total_gate={total_gate} no_fast_tier={}",
 		fast_frac(),
+		no_fast_tier(),
 	);
 
 	if !matches!(policy, PaperPolicy::LruCompactHybrid | PaperPolicy::FifoCompactHybrid | PaperPolicy::ClockCompactHybrid) {
