@@ -97,6 +97,12 @@ fn tsc() -> u64 {
 	}
 }
 
+/// sw: the step timer's clock, for the switchback guard's SET samples (`crate::swb`).
+#[inline]
+pub(crate) fn ticks() -> u64 {
+	tsc()
+}
+
 fn every() -> u32 {
 	match EVERY.load(Relaxed) {
 		0 => {
@@ -174,8 +180,14 @@ pub fn finish(served: Option<Tier>) {
 	AT.with(|at| {
 		let start = at[0].get();
 		let mut last = start;
+		// v5: the time before the event step, for S without the promotion request (`ledger::s_no_event`).
+		let mut pre_event = start;
 
 		for step in 0..STEPS {
+			if step + 1 == STEPS {
+				pre_event = last;
+			}
+
 			let t = at[step + 1].get();
 			let ticks = if t != 0 && t >= last {
 				let d = t - last;
@@ -189,6 +201,14 @@ pub fn finish(served: Option<Tier>) {
 		}
 
 		add(outcome, STEPS, last - start);
+
+		// sw: every timed GET's total, any outcome, for the switchback guard (`crate::swb`; off: nothing).
+		crate::swb::note_get(last - start);
+
+		// ldg: a timed hit's total, for the promotion ledger's measured S (`crate::ledger::get_sample`).
+		if outcome < 2 {
+			crate::ledger::get_sample(outcome == 1, if crate::ledger::s_no_event() { pre_event - start } else { last - start });
+		}
 	});
 
 	TOTALS.samples[outcome].fetch_add(1, Relaxed);
@@ -238,6 +258,15 @@ fn percentile(outcome: usize, step: usize, samples: u64, q: f64) -> u64 {
 	bucket_low(BUCKETS - 1)
 }
 
+/// ldg: the TSC's ticks per ns, as `report` reckons them (`crate::ledger`'s measured S); `None` before the first
+/// timed GET.
+pub(crate) fn tsc_per_ns() -> Option<f64> {
+	let &(t0, i0) = CLOCK.get()?;
+	let ns = i0.elapsed().as_nanos();
+
+	(ns > 0).then(|| (tsc() - t0) as f64 / ns as f64)
+}
+
 /// `GETSTAGES` lines: the sampling rate and tick rate, then one line per
 /// outcome with every step and the total as `mean/p50/p99` nanoseconds.
 pub fn report() -> String {
@@ -266,6 +295,9 @@ pub fn report() -> String {
 		}
 	}
 
+	// st: the SET path's and demotion's step timers (`crate::set_stages`).
+	out += "\n";
+	out += &crate::set_stages::report();
 	out
 }
 

@@ -942,10 +942,10 @@ impl<K> TieredValue<K> {
 		K: 'static,
 	{
 		if let Some(key_bytes) = key_as_bytes(&key) {
-			return Self::new_with_key_bytes(key_bytes, bytes, tier, expiry);
+			return Self::new_with_key_bytes(key_bytes, bytes, tier, expiry, crate::nt_copy::Hook::set_on(tier));
 		}
 
-		Self::new_with_key_value(key, bytes, tier, expiry)
+		Self::new_with_key_value(key, bytes, tier, expiry, crate::nt_copy::Hook::set_on(tier))
 	}
 
 	/// Builds an item that holds its key as BYTES (`BytesItemHeader`): the
@@ -955,7 +955,10 @@ impl<K> TieredValue<K> {
 	///
 	/// If either length does not fit a `u32`, for the reason [`TieredValue::new_in`]
 	/// gives.
-	fn new_with_key_bytes(key: &[u8], bytes: &[u8], tier: Tier, expiry: ExpireTime) -> Self {
+	///
+	/// ntc: `hook` routes the value's copy through `crate::nt_copy` (streaming stores while that hook's switch is
+	/// on); `None` is an ordinary copy.
+	fn new_with_key_bytes(key: &[u8], bytes: &[u8], tier: Tier, expiry: ExpireTime, hook: Option<crate::nt_copy::Hook>) -> Self {
 		assert!(
 			u32::try_from(bytes.len()).is_ok(),
 			"a cached value must fit a u32 length; got {} bytes",
@@ -970,6 +973,10 @@ impl<K> TieredValue<K> {
 		let len = bytes.len() as u32;
 		let layout = key_bytes_item_layout(key.len(), len);
 		let ptr = alloc_item(layout, tier);
+
+		// st: a timed migration's allocation ends here (`crate::mig_stages`).
+		#[cfg(feature = "mig_stages")]
+		crate::mig_stages::mark(crate::mig_stages::ALLOC);
 
 		// SAFETY: `ptr` names `layout.size()` writable bytes, 8-aligned, which
 		// is at least `key_bytes_value_offset(key.len()) + len`: the header,
@@ -989,9 +996,13 @@ impl<K> TieredValue<K> {
 				key.len(),
 			);
 
-			std::ptr::copy_nonoverlapping(
+			// ntc: streamed under the hook's switch; ends with an `sfence` when it streamed, so every byte is globally
+			// visible before the handle below exists, and so before anything publishes it.
+			crate::nt_copy::copy_value(
+				hook,
 				bytes.as_ptr(),
 				ptr.as_ptr().add(key_bytes_value_offset(key.len())),
+				len as usize,
 				len as usize,
 			);
 		}
@@ -1025,11 +1036,13 @@ impl<K> TieredValue<K> {
 	where
 		K: KeyBytes,
 	{
-		Self::new_with_key_bytes(key, bytes, tier, expiry)
+		Self::new_with_key_bytes(key, bytes, tier, expiry, crate::nt_copy::Hook::set_on(tier))
 	}
 
 	/// Builds an item that holds its key as a `K` (`ItemHeader<K>`).
-	fn new_with_key_value(key: K, bytes: &[u8], tier: Tier, expiry: ExpireTime) -> Self {
+	///
+	/// ntc: `hook` as for `new_with_key_bytes`.
+	fn new_with_key_value(key: K, bytes: &[u8], tier: Tier, expiry: ExpireTime, hook: Option<crate::nt_copy::Hook>) -> Self {
 		assert!(
 			u32::try_from(bytes.len()).is_ok(),
 			"a cached value must fit a u32 length; got {} bytes",
@@ -1039,6 +1052,10 @@ impl<K> TieredValue<K> {
 		let len = bytes.len() as u32;
 		let layout = item_layout::<K>(len);
 		let ptr = alloc_item(layout, tier);
+
+		// st: a timed migration's allocation ends here (`crate::mig_stages`).
+		#[cfg(feature = "mig_stages")]
+		crate::mig_stages::mark(crate::mig_stages::ALLOC);
 
 		// SAFETY: `ptr` names `layout.size()` writable bytes aligned for
 		// `ItemHeader<K>`, and that size is at least `bytes_offset::<K>() +
@@ -1051,9 +1068,12 @@ impl<K> TieredValue<K> {
 				key,
 			});
 
-			std::ptr::copy_nonoverlapping(
+			// ntc: as in `new_with_key_bytes`.
+			crate::nt_copy::copy_value(
+				hook,
 				bytes.as_ptr(),
 				ptr.as_ptr().add(bytes_offset::<K>()),
+				len as usize,
 				len as usize,
 			);
 		}
@@ -1139,6 +1159,10 @@ impl<K> TieredValue<K> {
 
 		let ptr = alloc_item(layout, tier);
 
+		// st: a timed migration's allocation ends here (`crate::mig_stages`).
+		#[cfg(feature = "mig_stages")]
+		crate::mig_stages::mark(crate::mig_stages::ALLOC);
+
 		// PHYS_FAST: charged once, at the allocation -- and what is charged
 		// is what is refunded, whichever way this ends.
 		let charge = match tier {
@@ -1186,6 +1210,10 @@ impl<K> TieredValue<K> {
 		let layout = key_bytes_item_layout(key.len(), len);
 		let prefix = key_bytes_value_offset(key.len());
 		let ptr = alloc_item(layout, tier);
+
+		// st: a timed migration's allocation ends here (`crate::mig_stages`).
+		#[cfg(feature = "mig_stages")]
+		crate::mig_stages::mark(crate::mig_stages::ALLOC);
 
 		// SAFETY: `ptr` names `layout.size()` writable bytes, 8-aligned, and the
 		// layout's size is at least `prefix + len`, which is past the 12-byte
@@ -1254,10 +1282,12 @@ impl<K> TieredValue<K> {
 		K: Clone,
 	{
 		if let Some(key) = self.key_bytes() {
-			return Self::new_with_key_bytes(key, self.bytes(), tier, self.expiry());
+			return Self::new_with_key_bytes(key, self.bytes(), tier, self.expiry(), crate::nt_copy::Hook::migration_to(tier));
 		}
 
-		Self::new_with_key_value(self.key().clone(), self.bytes(), tier, self.expiry())
+		// ntc: a demotion (into the slow tier) copies through `crate::nt_copy` (`PAPER_NT_DEMOTE`); a promotion keeps
+		// ordinary stores -- its bytes are hot and about to be read.
+		Self::new_with_key_value(self.key().clone(), self.bytes(), tier, self.expiry(), crate::nt_copy::Hook::migration_to(tier))
 	}
 
 	/// The real key, for an item that holds it as a `K`. On the item's tier.

@@ -45,6 +45,9 @@
 //! candidates its samples have seen. A victim's sample offers every row it read to the pool, which keeps the
 //! `pool` oldest; the pool's oldest then goes -- once a fresh read of its stamp agrees: a candidate gone or now in
 //! the other tier is dropped, one touched since goes back in with its new stamp, and the next oldest is tried.
+//!
+//! ldg: `PAPER_LEDGER=1` (`crate::ledger`): under static promotions and LRU, the stamp carries P and R under a
+//! 28-bit tick, and a per-size-class gate learned from a ledger of promotions' benefit and cost replaces the rule.
 
 use std::{
 	cell::{Cell, RefCell},
@@ -59,6 +62,9 @@ use std::{
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
 	pub n: usize,
+	/// sw8: rows per DEMOTION sample (`PAPER_SAMPLED_DEMOTE_N`; default `n`): room demotions, background demotions,
+	/// the set path's demotions and the ledger's victim comparison. Evictions keep `n`.
+	pub demote_n: usize,
 	pub tick: Duration,
 	pub max_per_set: usize,
 	pub fast_frac: f64,
@@ -128,6 +134,9 @@ pub fn config() -> Option<&'static Config> {
 		let decay_ms = decay_ms_set.filter(|&d| d > 0).unwrap_or(1000);
 		let c = Config {
 			n: parse::<usize>("PAPER_SAMPLED_N").filter(|&n| n > 0).unwrap_or(8),
+			demote_n: parse::<usize>("PAPER_SAMPLED_DEMOTE_N")
+				.filter(|&n| n > 0)
+				.unwrap_or_else(|| parse::<usize>("PAPER_SAMPLED_N").filter(|&n| n > 0).unwrap_or(8)),
 			tick: Duration::from_micros(tick_us),
 			lfu: std::env::var("PAPER_SAMPLED_POLICY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("lfu")),
 			lfu_log_factor: parse::<f64>("PAPER_SAMPLED_LFU_LOG_FACTOR").filter(|f| *f >= 0.0).unwrap_or(10.0),
@@ -255,6 +264,11 @@ pub fn now() -> u32 {
 /// The age of `stamp` now, wrapping in 31 bits (a 1 ms tick wraps after 24 days; bit 31 is the flag below).
 #[inline]
 pub fn age(now: u32, stamp: u32) -> u32 {
+	// ldg: under the promotion ledger the tick is the low 28 bits, under P and R (`crate::ledger`).
+	if crate::ledger::on() {
+		return crate::ledger::age(now, stamp);
+	}
+
 	now.wrapping_sub(stamp) & LRU_TIME
 }
 
@@ -294,6 +308,17 @@ pub fn promote() -> Promote {
 #[inline]
 pub fn hit_stamp(prev: u32, now: u32, slow: bool) -> u32 {
 	let flag = flag_bit();
+
+	// ldg: under the promotion ledger, its stamp (`crate::ledger::hit_stamp`): the flag as below (a fast hit clears
+	// it, counted), P kept, R updated, the tick in 28 bits; `PAPER_SAMPLED_PROMOTE` sets no flag.
+	if crate::ledger::on() {
+		if !slow && prev & flag != 0 {
+			count(Stat::PromotedHit, 1);
+		}
+
+		return crate::ledger::hit_stamp(prev, now, slow);
+	}
+
 	let base = if lfu() {
 		lfu_hit(prev, now) & !LFU_FLAG
 	} else if s3() {
@@ -330,6 +355,16 @@ pub fn landed_stamp(stamp: u32, fast: bool) -> u32 {
 	}
 
 	let flag = flag_bit();
+
+	// ldg: under the promotion ledger a promotion also sets P and a demotion clears it (`crate::ledger::landed`); R
+	// and the tick are kept.
+	if crate::ledger::on() {
+		if !fast && stamp & flag != 0 {
+			count(Stat::PromotedDemotedUnhit, 1);
+		}
+
+		return crate::ledger::landed(stamp, fast);
+	}
 
 	// q3: a copy joins its queue afresh: the hot pool (a promotion) or main (a demotion), counter 0, time now.
 	if s3() {
@@ -413,6 +448,11 @@ pub fn dram_life() -> u32 {
 /// pg: whether this thread's slow-tier hit (its stamp before the hit: `prev`) promotes, by `promote()`.
 #[inline]
 pub fn admits_promotion(now: u32) -> bool {
+	// ldg: the promotion ledger's per-class gate replaces the rule (`crate::ledger::admits`).
+	if crate::ledger::on() {
+		return crate::ledger::admits();
+	}
+
 	// q3: a main item whose counter this hit leaves at the hot mark or more.
 	if s3() {
 		let after = s3_bump(prev());
@@ -483,6 +523,9 @@ pub fn new_stamp() -> u32 {
 		lfu_pack(LFU_INIT, lfu_period(now))
 	} else if s3() {
 		now & S3_TIME
+	} else if crate::ledger::on() {
+		// ldg: the tick in 28 bits; no flag, P or R (`crate::ledger`).
+		crate::ledger::new_stamp(now)
 	} else {
 		now & LRU_TIME
 	}
@@ -589,15 +632,29 @@ pub fn start_ticker() {
 	let Some(cfg) = config().copied() else { return };
 
 	STARTED.get_or_init(|| {
+		// ldg: the promotion ledger's controller runs on this thread, every epoch (`crate::ledger::epoch`; off: never).
+		let ledger_epoch = crate::ledger::epoch_period();
+
 		std::thread::Builder::new()
 			.name("sampled-tick".into())
 			.spawn(move || {
 				let t0 = Instant::now();
 				let tick = cfg.tick.as_nanos().max(1);
+				let mut ledger_next = ledger_epoch;
 
 				loop {
 					std::thread::sleep(cfg.tick);
 					TICK.store(((t0.elapsed().as_nanos() / tick) as u32).wrapping_add(1).max(1), Relaxed);
+
+					if let (Some(period), Some(next)) = (ledger_epoch, ledger_next) {
+						// ldg2: the cost mode's work every tick (`crate::ledger_cost::tick`: the budget's refill).
+						crate::ledger_cost::tick();
+
+						if t0.elapsed() >= next {
+							crate::ledger::epoch();
+							ledger_next = Some(t0.elapsed() + period);
+						}
+					}
 				}
 			})
 			.expect("spawn the sampled-tick thread");
@@ -1259,5 +1316,43 @@ mod s3_tests {
 		}
 
 		assert!(seen.0 && seen.1, "both pushed keys come back");
+	}
+}
+
+/// SCRATCH (bp-promoload, sf): `PAPER_SAMPLED_SET_SLOW_AFTER_FILL=1`, with fixed placement: once DRAM has filled the
+/// first time ([`mark_dram_filled`]), every SET is built on the slow tier, so the room evictions free in DRAM is left to
+/// promotions. Read once; prints `SAMPLED set_slow_after_fill on: ...` when set.
+pub fn set_slow_after_fill() -> bool {
+	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+	*ON.get_or_init(|| {
+		let on = std::env::var("PAPER_SAMPLED_SET_SLOW_AFTER_FILL").is_ok_and(|v| v.trim() == "1");
+
+		if on {
+			eprintln!("SAMPLED set_slow_after_fill on: after DRAM first fills, every SET goes to CXL (DRAM room is left to promotions)");
+		}
+
+		on
+	})
+}
+
+/// sf: whether DRAM has filled once (a fixed-placement SET found no room in it).
+static DRAM_FILLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// sf: whether DRAM has filled once ([`mark_dram_filled`]).
+#[inline]
+pub fn dram_filled() -> bool {
+	DRAM_FILLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// sf: a fixed-placement SET found DRAM full. The first call marks it filled (one read-modify-write, then loads only)
+/// and, under [`set_slow_after_fill`], prints `SAMPLED DRAM first filled`.
+#[inline]
+pub fn mark_dram_filled() {
+	if !DRAM_FILLED.load(std::sync::atomic::Ordering::Relaxed)
+		&& !DRAM_FILLED.swap(true, std::sync::atomic::Ordering::Relaxed)
+		&& set_slow_after_fill()
+	{
+		eprintln!("SAMPLED DRAM first filled: every later SET goes to CXL");
 	}
 }

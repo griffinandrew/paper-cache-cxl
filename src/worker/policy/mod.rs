@@ -820,6 +820,13 @@ pub mod migration_queue {
 			return false;
 		}
 
+		// bw: the migration bandwidth budget (`crate::mig_bw`, `PAPER_MIG_BW_MBPS`): a copy over it is not built.
+		if !crate::mig_bw::admit(old_value.len() as u64) {
+			#[cfg(feature = "mig_stages")]
+			crate::mig_stages::finish(crate::mig_stages::NOT_APPLIED);
+			return false;
+		}
+
 		// The promotion gate: a copy that would take P past the promotion level
 		// is not built. Asked after the decline above (a value already fast
 		// charges nothing) and before the copy (nothing to free, no CXL read).
@@ -1119,17 +1126,32 @@ pub mod migration_queue {
 								continue;
 							}
 
-							// mr: sampled tiering's promoter makes the fast tier's room first (`crate::sampled_room`).
-							#[cfg(feature = "tiered_object_map")]
-							if tier == Tier::Fast && crate::sampled::on() {
-								crate::sampled_room::make_room_for_promotion(&objects, &status, key);
+							// ldg: the promotion ledger (`crate::ledger`) charges this promotion's room and its copy to its class.
+							let ledgered = tier == Tier::Fast && crate::ledger::on();
+
+							if ledgered {
+								crate::ledger::promotion_begin();
 							}
+
+							// mr: sampled tiering's promoter makes the fast tier's room first (`crate::sampled_room`).
+							// ldg2: `false` when the ledger's victim comparison refused it (`crate::ledger_victim`): then the
+							// promotion is not moved and is charged nothing.
+							#[cfg(feature = "tiered_object_map")]
+							let go = !(tier == Tier::Fast && crate::sampled::on())
+								|| crate::sampled_room::make_room_for_promotion(&objects, &status, key);
+							#[cfg(not(feature = "tiered_object_map"))]
+							let go = true;
 
 							// puf: promote until full (`crate::puf`): its promotions copy only with room, the latch open.
 							let puf = crate::puf::consumer_admit(&objects, &status, key, tier);
-							let applied = puf.go() && apply_migration_with(&objects, key, tier, status.migstats(), Some(status.gate()));
+							let ledger_t0 = if ledgered { crate::ledger::clock() } else { 0 };
+							let applied = go && puf.go() && apply_migration_with(&objects, key, tier, status.migstats(), Some(status.gate()));
 
 							puf.done(applied);
+
+							if ledgered && go {
+								crate::ledger::promotion_end(ledger_t0, applied);
+							}
 
 							if applied {
 								finish.landed = true;
@@ -3861,9 +3883,14 @@ where
 						crate::lru_ai::dump();
 						#[cfg(feature = "tiered_object_map")]
 						crate::ict::dump(&self.objects, &self.status);
+						// ntc: the streaming-store copies into the slow tier (`crate::nt_copy`), per hook.
+						crate::nt_copy::dump();
 
 						if crate::sampled::on() {
 							crate::sampled::dump();
+crate::mig_bw::dump();
+							// ldg: the promotion ledger (`crate::ledger`; nothing unless PAPER_LEDGER=1 took).
+							crate::ledger::dump();
 						}
 
 						// epr: periodic re-placement's totals (mode on only).

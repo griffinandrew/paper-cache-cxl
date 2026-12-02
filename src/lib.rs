@@ -130,6 +130,10 @@ pub mod value;
 /// key as `&[u8]`, for a cache keyed by `Box<[u8]>`, `Vec<u8>` or `String`.
 mod key_bytes;
 
+/// SCRATCH (bp-promoload, ntc): streaming-store copies into the slow tier (`PAPER_NT_DEMOTE`, `PAPER_NT_SET`,
+/// `PAPER_NT_MIN`). See the module.
+pub(crate) mod nt_copy;
+
 pub use crate::key_bytes::KeyBytes;
 
 /// `paper_cache::TieredValue`, alongside `paper_cache::TieredBuffer`.
@@ -232,6 +236,22 @@ pub mod ict;
 // SCRATCH (bp-promoload, rtp phase 2): stack-driven row movers (off unless SPLIT_ROW_POLICY=stack).
 #[allow(dead_code)]
 pub(crate) mod row_mover;
+// SCRATCH (bp-promoload, bw): a bandwidth budget for migration copies (PAPER_MIG_BW_MBPS).
+pub mod mig_bw;
+
+// SCRATCH (bp-promoload, ldg): the promotion ledger (off unless PAPER_LEDGER=1, with sampled static promotions).
+pub mod ledger;
+
+// SCRATCH (bp-promoload, ldg2): the ledger's cost modes (PAPER_LEDGER_COST) and victim comparison (PAPER_LEDGER_VICTIM).
+pub mod ledger_cost;
+pub mod ledger_victim;
+// SCRATCH (bp-promoload, dn): density-based demotion (`PAPER_DENSITY_DEMOTE=1`).
+pub mod dens;
+// SCRATCH (bp-promoload, sw): the switchback guard (`PAPER_SWITCHBACK=1`).
+pub mod swb;
+// SCRATCH (bp-promoload, st): the SET path's and demotion's step timers (`get_stages`).
+#[cfg(feature = "get_stages")]
+pub mod set_stages;
 
 // SCRATCH (bp-promoload, mr): sampled tiering's room off the set path.
 #[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
@@ -849,6 +869,11 @@ where
 
 				crate::sampled::set_prev(prev);
 
+				// ldg: the hit value's length, for the promotion ledger's size class (`crate::ledger`).
+				if crate::ledger::on() {
+					crate::ledger::set_len(value.len());
+				}
+
 				// epr: periodic re-placement (`crate::epoch`): the read counter, and a candidate push.
 				if crate::epoch::on() {
 					let (stamp, push) = crate::epoch::hit(prev, value.len(), served == Some(Tier::Slow));
@@ -968,6 +993,11 @@ where
 				let prev = value.stamp();
 
 				crate::sampled::set_prev(prev);
+
+				// ldg: the hit value's length, for the promotion ledger's size class (`crate::ledger`).
+				if crate::ledger::on() {
+					crate::ledger::set_len(value.len());
+				}
 
 				// epr: periodic re-placement (`crate::epoch`): the read counter, and a candidate push.
 				if crate::epoch::on() {
@@ -1431,7 +1461,12 @@ where
 				crate::epoch::count_get();
 			}
 
-			if served == Some(Tier::Slow) && (!crate::sampled::fixed() || crate::sampled::fixed_promotes()) {
+			// swc: while the switchback guard has promotion off (`crate::swb`), a slow hit skips the promotion check
+			// entirely (`sampled_promote`: the ledger's gate and its counts), so off takes fixed placement's path.
+			if served == Some(Tier::Slow)
+				&& (!crate::sampled::fixed() || crate::sampled::fixed_promotes())
+				&& crate::swb::promotions_allowed()
+			{
 				self.sampled_promote(hashed_key);
 			}
 
@@ -1508,6 +1543,9 @@ where
 			crate::worker::MigrationQueue::spawn(self.objects.clone(), threads, self.status.clone())
 				.expect("at least one promotion thread")
 		});
+
+		// ldg2: the candidate's reuse gap, for the promoter's victim comparison (`crate::ledger_victim`; off: nothing).
+		crate::ledger_victim::note_candidate(key);
 
 		queue.push((key, Tier::Fast));
 		sampled::count(Stat::PromoteQueued, 1);
@@ -2466,6 +2504,11 @@ where
 
 		// SCRATCH (bp-promoload, sl): sampled LRU's clock (`crate::sampled`; nothing unless PAPER_SAMPLED=1).
 		crate::sampled::start_ticker();
+
+		// ldg: the promotion ledger's settings, read once (`LEDGER on` / `LEDGER WARNING`; its controller runs on the
+		// ticker's thread).
+		let _ = crate::ledger::on();
+
 		let overhead_manager = Arc::new(OverheadManager::new(&status));
 
 		// A TIERED cache: counted in `phys::live_tiered_caches` until its
@@ -2511,6 +2554,13 @@ where
 		// `broadcast` calls after this returns, where nothing else would.
 		#[cfg(all(feature = "gate_ts", feature = "hybrid_cache_common"))]
 		status.start_gate_ts();
+
+		// ldg: the fast tier's capacity, for the promotion ledger's warm band (`crate::ledger::note_fast_capacity`:
+		// prints `LEDGER warm on` once; nothing unless PAPER_LEDGER_WARM=1 took).
+		crate::ledger::note_fast_capacity(match status.effective_fast_capacity() as u64 {
+			0 => status.whole_fast_tier_capacity() as u64,
+			eff => eff,
+		});
 
 		let cache: Self = Self::assemble(objects, status, overhead_manager, workers, hasher);
 
@@ -2626,9 +2676,14 @@ where
 	/// [`GateConfig::on_stall`]); [`CacheError::Internal`] if the policy worker
 	/// is gone while this set waits, or a worker could not be told.
 	pub fn set(&self, key: K, value: &[u8], ttl: Option<u32>) -> Result<(), CacheError> {
-		let admission = self.begin_set(&key, value.len(), ttl)?;
+		// sw: one in a few of a thread's SETs is timed for the switchback guard (`crate::swb`; off: nothing).
+		let t0 = crate::swb::set_begin();
+		let out = self
+			.begin_set(&key, value.len(), ttl)
+			.and_then(|admission| self.commit(admission, crate::permit::PermitKey::Owned(key), value));
 
-		self.commit(admission, crate::permit::PermitKey::Owned(key), value)
+		crate::swb::set_end(t0);
+		out
 	}
 
 	/// The admission half of `set` (S5): everything decided from `key`, the
@@ -2772,7 +2827,16 @@ where
 		// target -- and takes no byte-gate reservation.
 		#[cfg(feature = "tiered_object_map")]
 		if crate::sampled::on() {
+			#[cfg(feature = "get_stages")]
+			crate::set_stages::mark(crate::set_stages::ADMIT);
+
 			let tier = self.sampled_make_room(&sizes, tier);
+
+			#[cfg(feature = "get_stages")]
+			{
+				crate::set_stages::mark(crate::set_stages::PLACE);
+				crate::set_stages::set_tier(tier);
+			}
 
 			return Ok(gate::Admission { hashed, tier, placement, len, ttl, sizes, reservation: gate::Reservation::none() });
 		}
@@ -2890,6 +2954,9 @@ where
 			}
 		}
 
+		#[cfg(feature = "get_stages")]
+		crate::set_stages::mark(crate::set_stages::EVICT);
+
 		if cfg.fixed || tier != Tier::Fast {
 			return self.sampled_fixed_tier(cfg, sizes, tier);
 		}
@@ -2908,6 +2975,8 @@ where
 		}
 
 		sampled::count(Stat::SetsOverFast, 1);
+		#[cfg(feature = "get_stages")]
+		crate::set_stages::note_exact();
 
 		while crate::phys::fast_bytes_signed() + value > target {
 			if left == 0 {
@@ -2917,9 +2986,15 @@ where
 
 			left -= 1;
 
-			if !self.sampled_demote_one(cfg.n) {
+			if !self.sampled_demote_one(cfg.demote_n) {
 				break;
 			}
+		}
+
+		// bw: the move budget refused this set's room: build it slow rather than past the fast tier's target.
+		if crate::mig_bw::on() && crate::phys::fast_bytes_signed() + value > target {
+			crate::mig_bw::count_slow_set();
+			return Tier::Slow;
 		}
 
 		tier
@@ -2975,6 +3050,13 @@ where
 			return tier;
 		}
 
+		// sf: `PAPER_SAMPLED_SET_SLOW_AFTER_FILL=1`: once DRAM has filled the first time, every SET goes to CXL, so
+		// the DRAM room evictions free is left to promotions.
+		if sampled::set_slow_after_fill() && sampled::dram_filled() {
+			sampled::count(Stat::StaticSlowSets, 1);
+			return Tier::Slow;
+		}
+
 		let eff = match self.status.effective_fast_capacity() as u64 {
 			0 => self.status.whole_fast_tier_capacity() as u64,
 			eff => eff,
@@ -2984,9 +3066,15 @@ where
 		// epr: the bytes the re-placement mover holds for a promotion's room (0 unless it is making one).
 		let reserved = crate::epoch::reserved();
 
-		if crate::phys::fast_bytes_approx() + value + reserved <= target
-			|| crate::phys::fast_bytes_signed() + value + reserved <= target
-		{
+		if crate::phys::fast_bytes_approx() + value + reserved <= target {
+			return tier;
+		}
+
+		// st: the estimate says DRAM is full, so the exact count is read (`crate::set_stages::note_exact`).
+		#[cfg(feature = "get_stages")]
+		crate::set_stages::note_exact();
+
+		if crate::phys::fast_bytes_signed() + value + reserved <= target {
 			return tier;
 		}
 
@@ -2994,6 +3082,8 @@ where
 			crate::epoch::note_reserve_hit();
 		}
 
+		// sf: DRAM is full: the first time marks it filled (`sampled::dram_filled`).
+		sampled::mark_dram_filled();
 		sampled::count(Stat::StaticSlowSets, 1);
 		Tier::Slow
 	}
@@ -3102,6 +3192,11 @@ where
 	#[cfg(feature = "tiered_object_map")]
 	fn sampled_demote_one(&self, n: usize) -> bool {
 		use crate::sampled::{self, Stat};
+
+		// bw: no move budget left (`crate::mig_bw`): no sample, no demotion.
+		if !crate::mig_bw::has_budget() {
+			return false;
+		}
 
 		let Some((key, rank, read)) = self.sampled_pick(Tier::Fast, n, sampled::now()) else {
 			sampled::count(Stat::DemoteEmpty, 1);
@@ -3287,8 +3382,20 @@ where
 
 		let mut pending = self.allocate(admission, key);
 
+		#[cfg(feature = "get_stages")]
+		crate::set_stages::mark(crate::set_stages::ALLOC);
+
 		pending.write(value);
-		pending.commit()
+
+		#[cfg(feature = "get_stages")]
+		crate::set_stages::mark(crate::set_stages::COPY);
+
+		let committed = pending.commit();
+
+		#[cfg(feature = "get_stages")]
+		crate::set_stages::mark(crate::set_stages::INSERT);
+
+		committed
 	}
 
 	/// The publish half of a set: `object` -- built from a value copied from a
@@ -3636,9 +3743,18 @@ where
 	/// As `set`, and [`CacheError::InvalidKey`] if no key of this cache's type
 	/// holds the bytes (a `String` cache, bytes that are not UTF-8).
 	pub fn set_borrowed(&self, key: &[u8], value: &[u8], ttl: Option<u32>) -> Result<(), CacheError> {
-		let admission = self.begin_set_borrowed(key, value.len(), ttl, None)?;
+		// sw: the bench's SET path; one in a few is timed for the switchback guard (`crate::swb`; off: nothing).
+		let t0 = crate::swb::set_begin();
+		#[cfg(feature = "get_stages")]
+		crate::set_stages::begin();
+		let out = self
+			.begin_set_borrowed(key, value.len(), ttl, None)
+			.and_then(|admission| self.commit(admission, crate::permit::PermitKey::Borrowed(key), value));
 
-		self.commit(admission, crate::permit::PermitKey::Borrowed(key), value)
+		#[cfg(feature = "get_stages")]
+		crate::set_stages::finish(out.is_ok());
+		crate::swb::set_end(t0);
+		out
 	}
 
 	/// [`PaperCache::tier_of`] with the key given as its bytes.
@@ -3667,6 +3783,9 @@ where
 			key_size: crate::value::TieredValue::<K>::key_accounted_size_for_bytes(key.len()),
 			prefix: crate::value::TieredValue::<K>::item_prefix_bytes_for_bytes(key.len()),
 		};
+
+		#[cfg(feature = "get_stages")]
+		crate::set_stages::mark(crate::set_stages::HASH);
 
 		self.begin_set_until(figures, len, ttl, deadline)
 	}
