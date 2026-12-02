@@ -130,6 +130,10 @@ pub mod value;
 /// key as `&[u8]`, for a cache keyed by `Box<[u8]>`, `Vec<u8>` or `String`.
 mod key_bytes;
 
+/// SCRATCH (bp-promoload, ntc): streaming-store copies into the slow tier (`PAPER_NT_DEMOTE`, `PAPER_NT_SET`,
+/// `PAPER_NT_MIN`). See the module.
+pub(crate) mod nt_copy;
+
 pub use crate::key_bytes::KeyBytes;
 
 /// `paper_cache::TieredValue`, alongside `paper_cache::TieredBuffer`.

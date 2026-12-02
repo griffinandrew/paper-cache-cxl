@@ -3748,6 +3748,8 @@ where
 						// Real totals, whatever this run's call volume was.
 						self.status.migstats().dump_final();
 						crate::total_gate::dump();
+						// ntc: the streaming-store copies into the slow tier (`crate::nt_copy`), per hook.
+						crate::nt_copy::dump();
 
 						if crate::sampled::on() {
 							crate::sampled::dump();

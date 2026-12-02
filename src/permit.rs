@@ -379,6 +379,9 @@ where
 	///
 	/// If `bytes` is longer than what is unfilled.
 	pub fn write(&mut self, bytes: &[u8]) {
+		// ntc: a value built on the slow tier streams the client's bytes in (`PAPER_NT_SET=1`, `crate::nt_copy`) when
+		// the whole value is at least `PAPER_NT_MIN` bytes.
+		let (hook, value_len) = (crate::nt_copy::Hook::set_on(self.value.tier()), self.value.len());
 		let slot = self.unfilled();
 
 		assert!(bytes.len() <= slot.len(), "{} bytes written to a value with {} unfilled", bytes.len(), slot.len());
@@ -387,7 +390,9 @@ where
 		// allocation the caller's slice cannot overlap, and a `MaybeUninit<u8>`
 		// has a `u8`'s layout.
 		unsafe {
-			std::ptr::copy_nonoverlapping(bytes.as_ptr(), slot.as_mut_ptr().cast::<u8>(), bytes.len());
+			// ntc: ends with an `sfence` when it streamed, so every byte is globally visible before `commit` writes the
+			// item's header and the map insert publishes it.
+			crate::nt_copy::copy_value(hook, bytes.as_ptr(), slot.as_mut_ptr().cast::<u8>(), bytes.len(), value_len);
 			self.advance(bytes.len());
 		}
 	}
