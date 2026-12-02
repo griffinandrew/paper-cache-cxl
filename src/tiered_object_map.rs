@@ -2311,6 +2311,103 @@ impl<K, V> TieredObjectMap<K, V> {
 		None
 	}
 
+	/// SCRATCH (bp-promoload, dn): `sample_oldest` keeping the row with the LOWEST `score(len, age)` instead (density
+	/// demotion, `crate::dens`), each row read handed to `seen(len, age)` first (its census): `(key, age, rows read,
+	/// whether it is also the oldest read)`. The split map's hashbrown tables only, and not under F14 (`None` there).
+	pub fn sample_min_by(
+		&self,
+		tier: Tier,
+		n: usize,
+		rand: u64,
+		now: u32,
+		mut seen: impl FnMut(u32, u32),
+		score: impl Fn(u32, u32) -> f32,
+	) -> Option<(HashedKey, u32, usize, bool)> {
+		let c = &self.config;
+
+		if c.whole_shards() || c.buckets || c.all_cxl || c.bucket_slots.is_some() {
+			return None;
+		}
+
+		let mut read = 0usize;
+
+		for attempt in 0..4u32 {
+			let r = rand.rotate_left(attempt * 16) ^ u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+			let shard = self.shards[(r as usize) & (self.shards.len() - 1)].0.lock.read();
+
+			if shard.f14.is_some() {
+				return None;
+			}
+
+			// The two tables' allocators differ (DRAM, CXL): one call each.
+			let (best, got) = match tier {
+				Tier::Fast => Self::sample_table_by(&shard.fast, tier, n, r >> 32, now, &mut seen, &score),
+				Tier::Slow => Self::sample_table_by(&shard.slow, tier, n, r >> 32, now, &mut seen, &score),
+			};
+
+			read += got;
+
+			if let Some((key, age, oldest)) = best {
+				return Some((key, age, read, oldest));
+			}
+		}
+
+		None
+	}
+
+	/// SCRATCH (bp-promoload, dn): `sample_min_by`'s read of one table, as `sample_table`'s rows.
+	fn sample_table_by<A: Allocator>(
+		table: &HashTable<Row<K, V>, A>,
+		tier: Tier,
+		n: usize,
+		start: u64,
+		now: u32,
+		seen: &mut impl FnMut(u32, u32),
+		score: &impl Fn(u32, u32) -> f32,
+	) -> (Option<(HashedKey, u32, bool)>, usize) {
+		if table.is_empty() {
+			return (None, 0);
+		}
+
+		let buckets = table.num_buckets();
+		let start = (start as usize) % buckets;
+		let visits = buckets.min(n.saturating_mul(16).max(64));
+		let mut best: Option<(HashedKey, u32, f32)> = None;
+		let mut oldest = 0u32;
+		let mut got = 0usize;
+
+		for v in 0..visits {
+			if got >= n {
+				break;
+			}
+
+			let Some(row) = table.get_bucket((start + v) % buckets) else { continue };
+			let value = row.1.value();
+
+			// A warm row: a slow value's row kept in the fast table.
+			if value.tier() != tier {
+				continue;
+			}
+
+			got += 1;
+
+			let age = crate::sampled::rank(now, value.stamp());
+			let len = u32::try_from(value.len()).unwrap_or(u32::MAX);
+
+			seen(len, age);
+
+			let sc = score(len, age);
+
+			if best.is_none_or(|(_, _, b)| sc < b) {
+				best = Some((row.0, age, sc));
+			}
+
+			oldest = oldest.max(age);
+		}
+
+		(best.map(|(key, age, _)| (key, age, age >= oldest)), got)
+	}
+
 	/// SCRATCH (bp-promoload, st): static placement's victim (`PAPER_SAMPLED_STATIC=1`): up to `n` rows from EACH
 	/// of a random shard's two tables, whatever their value's tier (the fast table's warm rows included, so a slow
 	/// object whose row is warm can still go), and the oldest of them all: `(key, age, its value's tier, rows

@@ -66,6 +66,31 @@ pub(crate) fn fast_mark(status: &StatusRef, frac: f64) -> i64 {
 	(eff as f64 * frac) as i64
 }
 
+/// dn: a demotion's DRAM victim: under density demotion (`crate::dens`) the sampled row with the lowest density, once
+/// its first table exists (before: the oldest), every row read joining its census; else `pick`'s oldest.
+fn pick_fast<K: Clone, V>(objects: &ObjectMapRef<K, V>, n: usize, now: u32) -> Option<(HashedKey, u32, usize)> {
+	if crate::dens::on() {
+		let ready = crate::dens::ready();
+		let got = if ready {
+			objects.sample_min_by(Tier::Fast, n, sampled::rand(), now, crate::dens::note_resident, crate::dens::score)
+		} else {
+			objects.sample_min_by(Tier::Fast, n, sampled::rand(), now, crate::dens::note_resident, |_, age| -(age as f32))
+		};
+
+		if let Some((key, age, read, oldest)) = got {
+			if ready {
+				crate::dens::note_pick(!oldest);
+			} else {
+				crate::dens::note_fallback();
+			}
+
+			return Some((key, age, read));
+		}
+	}
+
+	pick(objects, Tier::Fast, n, now)
+}
+
 /// Demotes the fast tier's sampled oldest, as `PaperCache::sampled_demote_one`. `false` when the sample found nothing.
 pub(crate) fn demote_one<K: Clone, V>(objects: &ObjectMapRef<K, V>, status: &StatusRef, n: usize) -> bool {
 	// bw: no move budget left (`crate::mig_bw`): no sample, no demotion (the background pass ends, the promoter stops
@@ -75,7 +100,7 @@ pub(crate) fn demote_one<K: Clone, V>(objects: &ObjectMapRef<K, V>, status: &Sta
 	}
 
 	// q3: the hot pool's own CLOCK (`s3_hot_victim`).
-	let picked = if sampled::s3() { s3_hot_victim(objects, n) } else { pick(objects, Tier::Fast, n, sampled::now()) };
+	let picked = if sampled::s3() { s3_hot_victim(objects, n) } else { pick_fast(objects, n, sampled::now()) };
 	let Some((key, rank, read)) = picked else {
 		sampled::count(Stat::DemoteEmpty, 1);
 		return false;
@@ -125,7 +150,7 @@ pub(crate) fn demote_one_sized<K: Clone, V>(objects: &ObjectMapRef<K, V>, status
 		return None;
 	}
 
-	let picked = if sampled::s3() { s3_hot_victim(objects, n) } else { pick(objects, Tier::Fast, n, sampled::now()) };
+	let picked = if sampled::s3() { s3_hot_victim(objects, n) } else { pick_fast(objects, n, sampled::now()) };
 	let Some(victim) = picked else {
 		sampled::count(Stat::DemoteEmpty, 1);
 		return None;

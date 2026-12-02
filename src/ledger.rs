@@ -876,6 +876,11 @@ pub fn hit_stamp(prev: u32, now: u32, slow: bool) -> u32 {
 	let new = hit_stamp_with(prev, now, slow, t_l, life);
 	let gap = age(now, prev);
 
+	// dn: a DRAM hit, for density demotion's counts (`crate::dens`).
+	if !slow && crate::dens::on() {
+		crate::dens::note_hit(HIT_LEN.with(Cell::get), gap);
+	}
+
 	HIT_R.with(|r| r.set(r_of(new)));
 	// ldg2: and its gap, for a promotion's victim comparison (`crate::ledger_victim`).
 	HIT_GAP.with(|g| g.set(gap));
@@ -1138,6 +1143,9 @@ fn class_s(c: usize) -> (u64, &'static str) {
 /// then its window (`control`), printing `LEDGER k ...` when its k changes.
 pub fn epoch() {
 	let Some(cfg) = config() else { return };
+
+	// dn: density demotion's table (`crate::dens`; off: nothing).
+	crate::dens::epoch();
 	let epoch = EPOCH.fetch_add(1, Relaxed) + 1;
 	let per_ns = tsc_per_ns();
 	// ldg2: the epoch's cost factor (`crate::ledger_cost`): full 1, busy its w, budget 0.
@@ -1403,6 +1411,9 @@ pub fn dump() {
 			TOUCHED.load(Relaxed) as f64 / 1_073_741_824.0
 		);
 	}
+
+	// dn: density demotion's counts (`crate::dens`; off: nothing).
+	crate::dens::dump();
 
 	// ldg5: the cohort ledger's counts.
 	if cohort() {

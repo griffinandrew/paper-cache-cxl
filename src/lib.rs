@@ -227,6 +227,8 @@ pub mod ledger;
 // SCRATCH (bp-promoload, ldg2): the ledger's cost modes (PAPER_LEDGER_COST) and victim comparison (PAPER_LEDGER_VICTIM).
 pub mod ledger_cost;
 pub mod ledger_victim;
+// SCRATCH (bp-promoload, dn): density-based demotion (`PAPER_DENSITY_DEMOTE=1`).
+pub mod dens;
 
 // SCRATCH (bp-promoload, mr): sampled tiering's room off the set path.
 #[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
