@@ -325,6 +325,18 @@ impl<T> ChunkedSlab<T> {
 		self.len += 1;
 	}
 
+	/// wpp: the address of element `id`, or `None` at or past `len`: for a
+	/// prefetch, which wants an address and no load of the element. Reads the
+	/// chunk table, as indexing does, and nothing else.
+	#[inline(always)]
+	pub fn addr_of(&self, id: usize) -> Option<*const T> {
+		if id >= self.len {
+			return None;
+		}
+
+		Some(self.chunks[id >> Self::CHUNK_BITS].as_ptr().wrapping_add(id & Self::OFFSET_MASK))
+	}
+
 	/// Commits whole chunks until `additional` more elements fit without
 	/// allocating.
 	pub fn reserve(&mut self, additional: usize) {
@@ -536,6 +548,66 @@ impl KeylessIndex {
 		#[cfg(test)]
 		count_probe();
 
+		if self.buckets.is_empty() {
+			return NIL;
+		}
+
+		let mask = self.buckets.len() - 1;
+		let mut b = self.home(key);
+
+		loop {
+			let slot = self.buckets[b];
+
+			if slot == NIL {
+				return NIL;
+			}
+
+			if slots[slot as usize].key == key {
+				return slot;
+			}
+
+			b = (b + 1) & mask;
+		}
+	}
+
+	/// wpp: the address of `key`'s home bucket, for a prefetch; `None` while
+	/// the table is empty. Loads nothing but the table's own header.
+	#[inline(always)]
+	pub fn home_addr(&self, key: HashedKey) -> Option<*const u32> {
+		(!self.buckets.is_empty()).then(|| self.buckets.as_ptr().wrapping_add(self.home(key)))
+	}
+
+	/// wpp: the slot numbers in `key`'s home bucket and the bucket after it --
+	/// the first two buckets [`get`] reads -- WITHOUT comparing keys, so without
+	/// touching the slab: the prefetch pipeline's guess at `key`'s node, which
+	/// a collision can make wrong (a wasted prefetch). `[NIL, NIL]` when the
+	/// home bucket is empty (`get` would stop there: `key` is absent).
+	///
+	/// [`get`]: KeylessIndex::get
+	#[inline(always)]
+	pub fn home_slots(&self, key: HashedKey) -> [u32; 2] {
+		if self.buckets.is_empty() {
+			return [NIL; 2];
+		}
+
+		let mask = self.buckets.len() - 1;
+		let b = self.home(key);
+		let first = self.buckets[b];
+
+		if first == NIL {
+			return [NIL; 2];
+		}
+
+		[first, self.buckets[(b + 1) & mask]]
+	}
+
+	/// wpp: [`get`] without counting a probe: the lookup the prefetch pipeline
+	/// makes ahead of the operation that will make it again (counted). `get`'s
+	/// loop, copied, so that `get` itself is unchanged.
+	///
+	/// [`get`]: KeylessIndex::get
+	#[inline]
+	pub fn peek<P>(&self, slots: &SlotSlab<P>, key: HashedKey) -> u32 {
 		if self.buckets.is_empty() {
 			return NIL;
 		}

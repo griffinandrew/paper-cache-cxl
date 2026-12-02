@@ -2573,6 +2573,9 @@ pub mod eviction_watermarks {
 
 mod policy_stack;
 
+// SCRATCH (bp-promoload, wpp): the policy worker's prefetch pipeline (`PAPER_WORKER_PREFETCH`).
+mod prefetch_pipeline;
+
 use std::{
 	thread,
 	time::{Instant, Duration},
@@ -3562,6 +3565,12 @@ pub struct PolicyWorker<K, V> {
 	#[cfg(feature = "hybrid_cache_common")]
 	fixed_stats: crate::worker_fixed::Stats,
 
+	/// SCRATCH (bp-promoload, wpp): the prefetch pipeline's settings
+	/// (`prefetch_pipeline`): `PAPER_WORKER_PREFETCH` and
+	/// `PAPER_WORKER_PREFETCH_LINKS` at construction (a test sets them on a
+	/// worker it drives). Distance 0: off, the loop as it was.
+	prefetch: prefetch_pipeline::Settings,
+
 	/// Test builds flush the migration consumers after every batch, so a test
 	/// sees a migration land when the call that queued it returns. A test
 	/// that parks a consumer and keeps driving the worker turns this off.
@@ -3698,6 +3707,12 @@ where
 		// load, repeatedly growing) a new one every millisecond.
 		let mut events = Vec::<WorkerEvent>::new();
 
+		// wpp: the prefetch pipeline (`prefetch_pipeline`; `None`: off), and
+		// its startup line.
+		self.prefetch.announce();
+
+		let mut prefetch = prefetch_pipeline::Pipeline::new(self.prefetch);
+
 		loop {
 			// Test builds: a gate test holding the workers.
 			#[cfg(all(test, feature = "hybrid_cache_common"))]
@@ -3770,7 +3785,29 @@ where
 
 			let mut has_current_set = false;
 
-			for event in events.drain(..) {
+			// wpp: the first units' buckets, which the steps below reach only
+			// from their own distance.
+			if let Some(pipeline) = prefetch.as_mut() {
+				let stack = &*self.policy_stack;
+
+				pipeline.begin(&events, |key| stack.prefetch_ahead(Some(key), None, None));
+			}
+
+			let mut pending = events.drain(..);
+
+			while let Some(event) = pending.next() {
+				// wpp: hints for the units ahead (`prefetch_pipeline`): here for an
+				// event of one unit; a batch's, before each of its gets.
+				if let Some(pipeline) = prefetch.as_mut() {
+					pipeline.enter();
+
+					if !matches!(event, WorkerEvent::GetBatch(_)) {
+						let (bucket, node, links) = pipeline.step(&[], pending.as_slice());
+
+						self.policy_stack.prefetch_ahead(bucket, node, links);
+					}
+				}
+
 				// Test builds: a gate test slowing the worker down.
 				#[cfg(all(test, feature = "hybrid_cache_common"))]
 				crate::gate::test_hooks::event_delay();
@@ -3780,6 +3817,13 @@ where
 					// eb: one client thread's gets in its order (`crate::event_batch`).
 					WorkerEvent::GetBatch(gets) => {
 						for &(key, served) in gets.iter() {
+							// wpp: hints for the units ahead, inside this batch and past it.
+							if let Some(pipeline) = prefetch.as_mut() {
+								let (bucket, node, links) = pipeline.step(&gets, pending.as_slice());
+
+								self.policy_stack.prefetch_ahead(bucket, node, links);
+							}
+
 							self.handle_get(key, served);
 						}
 					},
@@ -4069,6 +4113,8 @@ where
 
 			last_set_time: None,
 
+			prefetch: prefetch_pipeline::Settings::from_env(),
+
 			#[cfg(feature = "hybrid_cache_common")]
 			#[cfg(feature = "hybrid_cache_common")]
 			tier_migration: false,
@@ -4195,6 +4241,8 @@ where
 			eviction_watermarks,
 
 			last_set_time: None,
+
+			prefetch: prefetch_pipeline::Settings::from_env(),
 
 			tier_migration: true,
 
@@ -8483,6 +8531,10 @@ mod flat_merged_tests;
 // SCRATCH (bp-promoload, wf): fixed placement + policy-worker eviction (`crate::worker_fixed`).
 #[cfg(all(test, feature = "hybrid_cache_common", not(feature = "merged_object_store")))]
 mod worker_fixed_tests;
+
+// SCRATCH (bp-promoload, wpp): the prefetch pipeline in the worker's own loop (`run`).
+#[cfg(all(test, feature = "hybrid_cache_common", not(feature = "merged_object_store")))]
+mod wpp_tests;
 
 #[cfg(all(test, feature = "hybrid_cache_common"))]
 mod reconcile_tests {
