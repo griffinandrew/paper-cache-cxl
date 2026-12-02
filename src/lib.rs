@@ -228,6 +228,9 @@ pub mod ledger;
 pub mod ledger_cost;
 pub mod ledger_victim;
 
+// SCRATCH (bp-promoload, lct): time-based tiering on a logical clock (off unless PAPER_LCT=1 or PAPER_LCT_STATS=1).
+pub mod lct;
+
 // SCRATCH (bp-promoload, mr): sampled tiering's room off the set path.
 #[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
 pub(crate) mod sampled_room;
@@ -1256,6 +1259,11 @@ where
 		// sl: sampled LRU (`crate::sampled`): no policy events. A hit served from the slow tier queues its promotion.
 		#[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
 		if crate::sampled::on() {
+			// lct: every hit served from the slow tier (`crate::lct`; off: nothing).
+			if served == Some(Tier::Slow) && crate::lct::active() {
+				crate::lct::note_cxl_hit();
+			}
+
 			if served == Some(Tier::Slow) && (!crate::sampled::fixed() || crate::sampled::fixed_promotes()) {
 				self.sampled_promote(hashed_key);
 			}
@@ -2677,6 +2685,11 @@ where
 		}
 
 		if !cfg.fixed || tier != Tier::Fast {
+			// lct: a SET the design builds slow is a SET to CXL (`crate::lct::note_set`; off: nothing).
+			if cfg.fixed && crate::lct::active() {
+				crate::lct::note_set(tier == Tier::Fast, false);
+			}
+
 			return tier;
 		}
 
@@ -2686,9 +2699,22 @@ where
 		};
 		let target = (eff as f64 * cfg.fast_frac) as i64;
 		let value = sizes.value as i64;
+		let lct = crate::lct::active();
+
+		if lct {
+			crate::lct::note_target(target);
+		}
 
 		if crate::phys::fast_bytes_approx() + value <= target || crate::phys::fast_bytes_signed() + value <= target {
+			if lct {
+				crate::lct::note_set(true, false);
+			}
+
 			return tier;
+		}
+
+		if lct {
+			crate::lct::note_set(false, true);
 		}
 
 		sampled::count(Stat::StaticSlowSets, 1);

@@ -424,6 +424,9 @@ static DRAM_LIFE: AtomicU32 = AtomicU32::new(0);
 
 #[inline]
 pub fn note_demoted(since: u32) {
+	// lct: the victim's age on the logical clock, for DRAM turnover (`crate::lct::note_demoted`; off: nothing).
+	crate::lct::note_demoted(since);
+
 	let old = DRAM_LIFE.load(Relaxed);
 
 	DRAM_LIFE.store(if old == 0 { since.max(1) } else { (old - old / 64 + since / 64).max(1) }, Relaxed);
@@ -440,6 +443,11 @@ pub fn admits_promotion(now: u32) -> bool {
 	// ldg: the promotion ledger's per-class gate replaces the rule (`crate::ledger::admits`).
 	if crate::ledger::on() {
 		return crate::ledger::admits();
+	}
+
+	// lct: time-based tiering's gate (`crate::lct::admits`): the gap on the logical clock against DRAM turnover.
+	if crate::lct::on() {
+		return crate::lct::admits(now, prev());
 	}
 
 	// q3: a main item whose counter this hit leaves at the hot mark or more.
@@ -623,7 +631,11 @@ pub fn start_ticker() {
 
 				loop {
 					std::thread::sleep(cfg.tick);
-					TICK.store(((t0.elapsed().as_nanos() / tick) as u32).wrapping_add(1).max(1), Relaxed);
+					let next = ((t0.elapsed().as_nanos() / tick) as u32).wrapping_add(1).max(1);
+
+					// lct: the logical clock at this tick, recorded before any item can carry it (`crate::lct::tick`).
+					crate::lct::tick(next);
+					TICK.store(next, Relaxed);
 
 					if let (Some(period), Some(next)) = (ledger_epoch, ledger_next) {
 						// ldg2: the cost mode's work every tick (`crate::ledger_cost::tick`: the budget's refill).
