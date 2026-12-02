@@ -222,6 +222,11 @@ pub mod worker_fixed;
 #[cfg(feature = "hybrid_cache_common")]
 pub mod puf;
 
+// SCRATCH (bp-promoload, ict): the inclusive copy tier (off unless PAPER_ICT=1, with the fixed mode, no fast tier, the
+// index on CXL and a DRAM copy table).
+#[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
+pub mod ict;
+
 // SCRATCH (bp-promoload, mr): sampled tiering's room off the set path.
 #[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
 pub(crate) mod sampled_room;
@@ -700,6 +705,21 @@ where
 		self.get_hashed(self.hash_key(key), |object| object.key_matches(key))
 	}
 
+	/// ict: the GET paths' lookup: with the inclusive copy tier on (`crate::ict`), the key's DRAM copy if it has one,
+	/// else its row; otherwise exactly the map's `get_ref`.
+	#[inline(always)]
+	fn read_ref(&self, hashed_key: &HashedKey) -> Option<impl std::ops::Deref<Target = Object<K, V>> + '_> {
+		#[cfg(feature = "tiered_object_map")]
+		{
+			self.objects.get_read_ref(hashed_key)
+		}
+
+		#[cfg(not(feature = "tiered_object_map"))]
+		{
+			self.objects.get_ref(hashed_key)
+		}
+	}
+
 	/// `get` once the key is hashed, with `matches` the comparison of the
 	/// object found at the hash against the key: the one body behind `get` and
 	/// `get_borrowed`.
@@ -721,7 +741,11 @@ where
 			#[cfg(feature = "hybrid_cache_common")]
 			let mut puf_charge: Option<u64> = None;
 
-			let (served, result) = match self.objects.get_ref(&hashed_key) {
+			// ict: whether this hit asks for a copy (`crate::ict`), queued once the guard is gone.
+			#[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
+			let mut ict_fill = false;
+
+			let (served, result) = match self.read_ref(&hashed_key) {
 				Some(object) => {
 					object.value().prefetch(knobs);
 
@@ -740,6 +764,12 @@ where
 							#[cfg(feature = "hybrid_cache_common")]
 							if tier == Tier::Slow && crate::puf::on_slow_hit(|| value.mark_slow_hit()) {
 								puf_charge = Some(value.fast_charge());
+							}
+
+							// ict: the hit's tier counted; a slow hit marks the item, and its second asks for a copy.
+							#[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
+							{
+								ict_fill = crate::ict::on_hit(tier, || value.mark_slow_hit());
 							}
 
 							(Some(tier), Ok(value.bytes().to_vec()))
@@ -775,10 +805,15 @@ where
 				self.puf_promote(hashed_key, charge);
 			}
 
+			#[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
+			if ict_fill {
+				self.ict_promote(hashed_key);
+			}
+
 			return result;
 		}
 
-		let snapshot = match self.objects.get_ref(&hashed_key) {
+		let snapshot = match self.read_ref(&hashed_key) {
 			Some(object) => {
 				object.value().prefetch(knobs);
 
@@ -813,6 +848,14 @@ where
 		let puf_charge = match (&snapshot, served) {
 			(Some(value), Some(Tier::Slow)) if crate::puf::on_slow_hit(|| value.mark_slow_hit()) => Some(value.fast_charge()),
 			_ => None,
+		};
+
+		// ict: the inclusive copy tier (`crate::ict`): the hit's tier counted; a slow hit marks the item, and its second
+		// asks for a copy -- queued after the copy.
+		#[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
+		let ict_fill = match (&snapshot, served) {
+			(Some(value), Some(tier)) => crate::ict::on_hit(tier, || value.mark_slow_hit()),
+			_ => false,
 		};
 
 		let result = match snapshot {
@@ -846,6 +889,11 @@ where
 			self.puf_promote(hashed_key, charge);
 		}
 
+		#[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
+		if ict_fill {
+			self.ict_promote(hashed_key);
+		}
+
 		result
 	}
 
@@ -873,7 +921,7 @@ where
 	) -> Result<(), CacheError> {
 		let knobs = crate::read_path::knobs();
 
-		let snapshot = match self.objects.get_ref(&hashed_key) {
+		let snapshot = match self.read_ref(&hashed_key) {
 			Some(object) => {
 				object.value().prefetch(knobs);
 
@@ -910,6 +958,14 @@ where
 			_ => None,
 		};
 
+		// ict: the inclusive copy tier (`crate::ict`): the hit's tier counted; a slow hit marks the item, and its second
+		// asks for a copy -- queued after the copy.
+		#[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
+		let ict_fill = match (&snapshot, served) {
+			(Some(value), Some(tier)) => crate::ict::on_hit(tier, || value.mark_slow_hit()),
+			_ => false,
+		};
+
 		let result = match snapshot {
 			Some(value) => {
 				self.status.incr_hits();
@@ -939,6 +995,11 @@ where
 		#[cfg(feature = "hybrid_cache_common")]
 		if let Some(charge) = puf_charge {
 			self.puf_promote(hashed_key, charge);
+		}
+
+		#[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
+		if ict_fill {
+			self.ict_promote(hashed_key);
 		}
 
 		result
@@ -1458,6 +1519,28 @@ where
 				crate::puf::queued();
 			},
 		}
+	}
+
+	/// SCRATCH (bp-promoload, ict): a copying slow hit's copy (`crate::ict`), queued on the mode's migration queue
+	/// (the sampled mode's field, which the fixed mode never uses; spawned at the first, `PAPER_ICT_THREADS`), unless
+	/// one for the key's bucket is in flight. Its consumers copy instead of moving (`crate::ict::fill`).
+	#[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
+	#[inline(never)]
+	fn ict_promote(&self, key: HashedKey) {
+		let Some(cfg) = crate::ict::config() else { return };
+
+		if self.status.migration_in_flight().pending(key) != 0 {
+			crate::ict::in_flight();
+			return;
+		}
+
+		let queue = self.sampled_promoter.get_or_init(|| {
+			crate::worker::MigrationQueue::spawn(self.objects.clone(), cfg.threads, self.status.clone())
+				.expect("PAPER_ICT_THREADS is at least 1")
+		});
+
+		queue.push((key, Tier::Fast));
+		crate::ict::queued();
 	}
 }
 

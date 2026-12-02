@@ -1088,6 +1088,13 @@ pub mod migration_queue {
 							let _pending = PendingOnDrop(status.migstats(), tier);
 							let mut finish = Finish { in_flight: &in_flight, key, landed: false };
 
+							// ict: the inclusive copy tier's copier (`crate::ict`): a copy into DRAM, never a move.
+							#[cfg(feature = "tiered_object_map")]
+							if tier == Tier::Fast && crate::ict::on() {
+								finish.landed = crate::ict::fill(&objects, &status, key);
+								continue;
+							}
+
 							// mr: sampled tiering's promoter makes the fast tier's room first (`crate::sampled_room`).
 							#[cfg(feature = "tiered_object_map")]
 							if tier == Tier::Fast && crate::sampled::on() {
@@ -3776,6 +3783,9 @@ where
 						#[cfg(feature = "hybrid_cache_common")]
 						crate::puf::dump(self.status.whole_fast_tier_capacity() as u64, self.status.effective_fast_capacity() as u64);
 
+						#[cfg(feature = "tiered_object_map")]
+						crate::ict::dump(&self.objects, &self.status);
+
 						if crate::sampled::on() {
 							crate::sampled::dump();
 						}
@@ -4220,6 +4230,9 @@ where
 			);
 
 			crate::puf::announce(worker.status.whole_fast_tier_capacity() as u64);
+
+			#[cfg(feature = "tiered_object_map")]
+			crate::ict::announce(worker.status.whole_fast_tier_capacity() as u64);
 		}
 		worker.publish_metadata(true);
 		worker.publish_gate();
