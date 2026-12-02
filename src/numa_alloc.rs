@@ -607,7 +607,44 @@ pub const NODE_FAST_VALUES: u32 = NODEMASK_BITS as u32;
 /// the arenas' VMA policy moves.
 #[inline]
 fn physical_node(node: u32) -> u32 {
-	if node == NODE_FAST_VALUES || node == NODE_FAST { fast_node_physical() } else { node }
+	if node == NODE_FAST_VALUES || node == NODE_FAST {
+		return fast_node_physical();
+	}
+
+	// dr: `PAPER_SLOW_NODE=<n>` binds the slow tier's arenas to node n instead (the DRAM node: an all-DRAM run of
+	// the tiered code -- every tier, table and counter unchanged, only the memory under the slow tier moved).
+	if node == NODE_SLOW {
+		if let Some(n) = slow_node_from_env() {
+			return n;
+		}
+	}
+
+	node
+}
+
+/// dr: `PAPER_SLOW_NODE`, if set to a valid node id. Read with `libc::getenv`: allocation-free, as
+/// `fast_node_from_env`, since it runs inside the allocator's arena setup.
+fn slow_node_from_env() -> Option<u32> {
+	let raw = unsafe { libc::getenv(c"PAPER_SLOW_NODE".as_ptr()) };
+	if raw.is_null() {
+		return None;
+	}
+
+	let mut n: u32 = 0;
+	let mut i = 0;
+	loop {
+		let c = unsafe { *raw.add(i) } as u8;
+		if c == 0 {
+			break;
+		}
+		if !c.is_ascii_digit() || i >= 4 {
+			return None;
+		}
+		n = n * 10 + (c - b'0') as u32;
+		i += 1;
+	}
+
+	(i > 0 && (n as usize) < NODEMASK_WORDS * 64).then_some(n)
 }
 
 /// The physical node the DRAM pools (and, by default, the cache's own threads,
