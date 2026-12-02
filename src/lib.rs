@@ -230,6 +230,9 @@ pub mod lru_ai;
 #[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
 pub(crate) mod sampled_room;
 
+// SCRATCH (bp-promoload, epr): periodic re-placement over static placement (off unless PAPER_EPOCH=1).
+pub mod epoch;
+
 #[cfg(all(feature = "tiered_object_map", feature = "merged_object_store"))]
 compile_error!("tiered_object_map and merged_object_store are two different object maps: enable one");
 
@@ -808,7 +811,19 @@ where
 				let prev = value.stamp();
 
 				crate::sampled::set_prev(prev);
-				value.touch(crate::sampled::hit_stamp(prev, crate::sampled::now(), served == Some(Tier::Slow)));
+
+				// epr: periodic re-placement (`crate::epoch`): the read counter, and a candidate push.
+				if crate::epoch::on() {
+					let (stamp, push) = crate::epoch::hit(prev, value.len(), served == Some(Tier::Slow));
+
+					value.touch(stamp);
+
+					if push {
+						crate::epoch::push_candidate(hashed_key);
+					}
+				} else {
+					value.touch(crate::sampled::hit_stamp(prev, crate::sampled::now(), served == Some(Tier::Slow)));
+				}
 			}
 		}
 
@@ -903,7 +918,19 @@ where
 				let prev = value.stamp();
 
 				crate::sampled::set_prev(prev);
-				value.touch(crate::sampled::hit_stamp(prev, crate::sampled::now(), served == Some(Tier::Slow)));
+
+				// epr: periodic re-placement (`crate::epoch`): the read counter, and a candidate push.
+				if crate::epoch::on() {
+					let (stamp, push) = crate::epoch::hit(prev, value.len(), served == Some(Tier::Slow));
+
+					value.touch(stamp);
+
+					if push {
+						crate::epoch::push_candidate(hashed_key);
+					}
+				} else {
+					value.touch(crate::sampled::hit_stamp(prev, crate::sampled::now(), served == Some(Tier::Slow)));
+				}
 			}
 		}
 
@@ -1336,6 +1363,11 @@ where
 		// sl: sampled LRU (`crate::sampled`): no policy events. A hit served from the slow tier queues its promotion.
 		#[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
 		if crate::sampled::on() {
+			// epr: every GET counts toward the epoch, on this thread's own slot (`crate::epoch`).
+			if crate::epoch::on() {
+				crate::epoch::count_get();
+			}
+
 			if served == Some(Tier::Slow) && (!crate::sampled::fixed() || crate::sampled::fixed_promotes()) {
 				self.sampled_promote(hashed_key);
 			}
@@ -2709,6 +2741,27 @@ where
 		});
 	}
 
+	/// SCRATCH (bp-promoload, epr): starts periodic re-placement's mover thread once, when `PAPER_EPOCH=1`
+	/// (`crate::epoch::mover`, on weak handles: it ends with the cache).
+	#[cfg(all(feature = "hybrid_cache_common", feature = "tiered_object_map"))]
+	fn epoch_start(&self) {
+		if !crate::epoch::on() {
+			return;
+		}
+
+		static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+		STARTED.get_or_init(|| {
+			let objects = Arc::downgrade(&self.objects);
+			let status = Arc::downgrade(&self.status);
+
+			std::thread::Builder::new()
+				.name("epoch-mover".into())
+				.spawn(move || crate::epoch::mover(objects, status))
+				.expect("spawn the epoch-mover thread");
+		});
+	}
+
 	/// SCRATCH (bp-promoload, sl): `begin_set`'s room in sampled mode (`crate::sampled`): evicts the oldest
 	/// sampled slow object while this set would put the cache over `high x max_size`, then -- for a value to be
 	/// built fast -- demotes the oldest sampled fast object while it would put the fast tier's value bytes over
@@ -2722,6 +2775,10 @@ where
 		// mr: the background threads, when asked for (`crate::sampled_room`).
 		#[cfg(feature = "hybrid_cache_common")]
 		self.sampled_bg_start(cfg);
+
+		// epr: the re-placement mover, when asked for (`crate::epoch`).
+		#[cfg(feature = "hybrid_cache_common")]
+		self.epoch_start();
 
 		let mut left = cfg.max_per_set;
 		let policy = self.status.policy();
@@ -2836,9 +2893,17 @@ where
 		};
 		let target = (eff as f64 * cfg.fast_frac) as i64;
 		let value = sizes.value as i64;
+		// epr: the bytes the re-placement mover holds for a promotion's room (0 unless it is making one).
+		let reserved = crate::epoch::reserved();
 
-		if crate::phys::fast_bytes_approx() + value <= target || crate::phys::fast_bytes_signed() + value <= target {
+		if crate::phys::fast_bytes_approx() + value + reserved <= target
+			|| crate::phys::fast_bytes_signed() + value + reserved <= target
+		{
 			return tier;
+		}
+
+		if reserved > 0 && crate::phys::fast_bytes_signed() + value <= target {
+			crate::epoch::note_reserve_hit();
 		}
 
 		sampled::count(Stat::StaticSlowSets, 1);

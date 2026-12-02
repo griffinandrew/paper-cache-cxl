@@ -324,6 +324,11 @@ pub fn moved_stamp(stamp: u32) -> u32 {
 /// cache's `demote_noop`) still counts: an over-count of at most that many.
 #[inline]
 pub fn landed_stamp(stamp: u32, fast: bool) -> u32 {
+	// epr: the read counter travels with the copy (`crate::epoch`).
+	if crate::epoch::on() {
+		return crate::epoch::landed(stamp);
+	}
+
 	let flag = flag_bit();
 
 	// q3: a copy joins its queue afresh: the hot pool (a promotion) or main (a demotion), counter 0, time now.
@@ -449,6 +454,11 @@ pub fn admits_promotion(now: u32) -> bool {
 /// (the high byte), then the periods since its last access (the low 24 bits: the oldest of equal counters first).
 #[inline]
 pub fn rank(now: u32, stamp: u32) -> u32 {
+	// epr: the fewest reads first (`crate::epoch::rank`).
+	if crate::epoch::on() {
+		return crate::epoch::rank(stamp);
+	}
+
 	if lfu() {
 		lfu_rank_at(lfu_period(now), stamp)
 	} else if s3() {
@@ -462,6 +472,11 @@ pub fn rank(now: u32, stamp: u32) -> u32 {
 /// sq: a new item's stamp: now (LRU), or the initial counter at the period now (LFU).
 #[inline]
 pub fn new_stamp() -> u32 {
+	// epr: one read (the miss that set it), this epoch.
+	if crate::epoch::on() {
+		return crate::epoch::new_stamp();
+	}
+
 	let now = now();
 
 	if lfu() {
