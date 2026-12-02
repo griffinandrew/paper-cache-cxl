@@ -45,6 +45,9 @@
 //! at each promotion -- and 0 while `dram_life()` is 0. A hit whose gap is under t_L leaves R as it was; t_L <=
 //! gap < `dram_life()` (or `dram_life()` 0) counts, R = min(3, R + 1); a longer gap resets R. A fast hit of a P
 //! object under t_L credits nothing and counts as a `burst_hit`. Off, t_L is 0 and both rules are the ones above.
+//! ldg3: `PAPER_LEDGER_WARM_TL=bytes`: t_L = LLC bytes / the bytes the hits touched per second over the last epoch
+//! (value + 128 B per hit), rounded to the nearest tick, at most the fast tier's life -- the LLC churns with every
+//! hit's copy, not with the fast tier's turnover.
 //!
 //! ldg2: COST MODES (`PAPER_LEDGER_COST`, `crate::ledger_cost`): `full` (the measured time, as above), `busy` (x w
 //! from the process's CPUs' busy fraction over the epoch), `budget` (a token bucket of move time; promotions within it
@@ -222,6 +225,68 @@ pub fn epoch_period() -> Option<Duration> {
 static RATIO: AtomicU64 = AtomicU64::new(0);
 static FAST_CAP: AtomicU64 = AtomicU64::new(0);
 
+/// ldg3: bytes a hit touches beyond its value (its index row and header lines), for the warm band's t_L.
+pub const TOUCH_OVERHEAD: u64 = 128;
+/// ldg3: a thread folds its touched bytes into `TOUCHED` once it has this many.
+const TOUCH_FLUSH: u64 = 1 << 20;
+/// ldg3: bytes the hits touched (folded), the last epoch's reading, t_L in ticks, and its run's sums (us, epochs).
+static TOUCHED: AtomicU64 = AtomicU64::new(0);
+static TL_LAST: AtomicU64 = AtomicU64::new(0);
+static TL_TICKS: AtomicU32 = AtomicU32::new(0);
+static TL_SUM_US: AtomicU64 = AtomicU64::new(0);
+static TL_N: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+	/// ldg3: bytes this thread's hits touched since its last fold into `TOUCHED`.
+	static TOUCH: Cell<u64> = const { Cell::new(0) };
+}
+
+/// ldg3: whether the warm band takes t_L from the touched bytes (`PAPER_LEDGER_WARM_TL=bytes`): one load after the
+/// first call; never without the warm band.
+#[inline]
+pub fn tl_bytes() -> bool {
+	static B: OnceLock<bool> = OnceLock::new();
+
+	*B.get_or_init(|| warm() && std::env::var("PAPER_LEDGER_WARM_TL").is_ok_and(|v| v.trim().eq_ignore_ascii_case("bytes")))
+}
+
+/// ldg3: t_L in seconds for `bytes` touched over `period`: the time they take to pass `llc` bytes through (0 when
+/// nothing was touched).
+pub fn tl_secs_from(llc: u64, bytes: u64, period: Duration) -> f64 {
+	if bytes == 0 { 0.0 } else { llc as f64 * period.as_secs_f64() / bytes as f64 }
+}
+
+/// ldg3: `secs` in ticks of `tick`, rounded to the nearest (0 for a zero tick).
+pub fn tl_ticks_of(secs: f64, tick: Duration) -> u32 {
+	if tick.is_zero() { 0 } else { (secs / tick.as_secs_f64()).round().clamp(0.0, f64::from(u32::MAX)) as u32 }
+}
+
+/// ldg3: the epoch's t_L from the bytes touched since the last one (`epoch`, when `tl_bytes`); `LEDGER warm tl: ...`
+/// every 10 epochs.
+fn tl_epoch(period: Duration, epoch: u32) {
+	let Some((llc, _)) = config().and_then(|c| c.warm) else { return };
+	let now = TOUCHED.load(Relaxed);
+	let d = now.wrapping_sub(TL_LAST.swap(now, Relaxed));
+	let tick = crate::sampled::config().map_or(Duration::from_millis(1), |c| c.tick);
+	let secs = tl_secs_from(llc, d, period);
+	let ticks = tl_ticks_of(secs, tick);
+
+	TL_TICKS.store(ticks, Relaxed);
+
+	if d > 0 {
+		TL_SUM_US.fetch_add((secs * 1e6) as u64, Relaxed);
+		TL_N.fetch_add(1, Relaxed);
+	}
+
+	if epoch % 10 == 0 {
+		eprintln!(
+			"LEDGER warm tl: epoch={epoch} gbps={:.2} t_L_us={:.0} t_L_ticks={ticks}",
+			d as f64 / period.as_secs_f64() / 1e9,
+			secs * 1e6
+		);
+	}
+}
+
 /// The fast tier's capacity in bytes, for the warm band's ratio (the cache's start, each promotion's room): a
 /// change is stored, the first prints `LEDGER warm on: ...`. Nothing unless the warm band is on.
 pub fn note_fast_capacity(bytes: u64) {
@@ -235,8 +300,15 @@ pub fn note_fast_capacity(bytes: u64) {
 	RATIO.store(ratio.to_bits(), Relaxed);
 
 	if FAST_CAP.swap(bytes, Relaxed) == 0 {
+		// ldg3: which t_L rule (`tl_bytes`).
+		let tl_desc = if tl_bytes() {
+			format!("llc/bytes_touched_per_s (+{TOUCH_OVERHEAD} B per hit, last epoch, at most dram_life)")
+		} else {
+			format!("dram_life x {ratio:.6}")
+		};
+
 		eprintln!(
-			"LEDGER warm on: llc_mb={:.1} llc_from={from} fast_cap_mib={:.1} t_L=dram_life x {ratio:.6} (reuses under t_L leave R as it was and credit no benefit)",
+			"LEDGER warm on: llc_mb={:.1} llc_from={from} fast_cap_mib={:.1} t_L={tl_desc} (reuses under t_L leave R as it was and credit no benefit)",
 			llc as f64 / 1_048_576.0,
 			bytes as f64 / 1_048_576.0
 		);
@@ -252,6 +324,11 @@ pub fn t_l_with(life: u32, ratio: f64) -> u32 {
 /// t_L now, at a fast-tier life of `life`: 0 with the warm band off.
 #[inline]
 fn t_l(life: u32) -> u32 {
+	// ldg3: from the touched bytes (`tl_bytes`), at most the fast tier's life; 0 while that is 0.
+	if tl_bytes() {
+		return if life == 0 { 0 } else { TL_TICKS.load(Relaxed).min(life) };
+	}
+
 	match RATIO.load(Relaxed) {
 		0 => 0,
 		bits => t_l_with(life, f64::from_bits(bits)),
@@ -580,6 +657,20 @@ fn note<const N: usize>(c: usize, adds: [(usize, u64); N]) {
 #[inline]
 pub fn set_len(len: u32) {
 	HIT_LEN.with(|l| l.set(len));
+
+	// ldg3: the bytes this hit touched, for the warm band's t_L (`tl_bytes`).
+	if tl_bytes() {
+		let _ = TOUCH.try_with(|t| {
+			let v = t.get() + u64::from(len) + TOUCH_OVERHEAD;
+
+			if v >= TOUCH_FLUSH {
+				TOUCHED.fetch_add(v, Relaxed);
+				t.set(0);
+			} else {
+				t.set(v);
+			}
+		});
+	}
 }
 
 /// ldg2: the reuse gap of this thread's last hit, in ticks (`crate::ledger_victim::note_candidate`).
@@ -811,6 +902,11 @@ pub fn epoch() {
 	let per_ns = tsc_per_ns();
 	// ldg2: the epoch's cost factor (`crate::ledger_cost`): full 1, busy its w, budget 0.
 	let factor = crate::ledger_cost::epoch_factor(epoch);
+
+	// ldg3: the warm band's t_L from the epoch's touched bytes (`tl_bytes`).
+	if tl_bytes() {
+		tl_epoch(cfg.epoch, epoch);
+	}
 	let mut guard = STATE.lock().unwrap_or_else(PoisonError::into_inner);
 	let st = &mut *guard;
 
@@ -930,6 +1026,17 @@ pub fn dump() {
 			t[PROMO_BYTES] as f64 / 1_048_576.0,
 			us(CHARGED_NS[c].load(Relaxed)),
 			t[BUDGET_REFUSED]
+		);
+	}
+
+	// ldg3: the warm band's bytes-based t_L over the run.
+	if tl_bytes() {
+		let n = TL_N.load(Relaxed);
+
+		eprintln!(
+			"LEDGER_WARM_TL mode=bytes mean_t_L_us={:.0} epochs={n} touched_gib={:.1} overhead_b={TOUCH_OVERHEAD}",
+			if n == 0 { 0.0 } else { TL_SUM_US.load(Relaxed) as f64 / n as f64 },
+			TOUCHED.load(Relaxed) as f64 / 1_073_741_824.0
 		);
 	}
 
@@ -1226,5 +1333,35 @@ mod tests {
 		assert_eq!(crate::sampled::age(10, 3 | P), 7 + (1 << 30), "bit 30 is time with the ledger off");
 		assert_eq!(crate::sampled::new_stamp() & FLAG, 0);
 		assert_eq!(crate::sampled::landed_stamp(5 | (1 << R_SHIFT), true), FLAG | 5 | (1 << R_SHIFT), "no P off");
+	}
+}
+
+#[cfg(test)]
+mod ldg3_tests {
+	use std::time::Duration;
+
+	#[test]
+	fn ldg3_tl_from_touched_bytes() {
+		let llc = 30u64 << 20;
+		let ms = Duration::from_millis(1);
+		// c49: ~42 GB/s of copies through 30 MiB: about 0.75 ms, one tick.
+		let c49 = super::tl_secs_from(llc, 42_000_000_000, Duration::from_secs(1));
+		assert!((c49 - 0.000749).abs() < 0.00001, "{c49}");
+		assert_eq!(super::tl_ticks_of(c49, ms), 1);
+		// c19-like: ~0.28 GB/s: about 112 ms.
+		assert_eq!(super::tl_ticks_of(super::tl_secs_from(llc, 280_000_000, Duration::from_secs(1)), ms), 112);
+		// A half-second epoch with half the bytes: the same rate, the same t_L.
+		assert_eq!(super::tl_ticks_of(super::tl_secs_from(llc, 140_000_000, Duration::from_millis(500)), ms), 112);
+		// Nothing touched, or a zero tick: 0.
+		assert_eq!(super::tl_secs_from(llc, 0, Duration::from_secs(1)), 0.0);
+		assert_eq!(super::tl_ticks_of(0.5, Duration::ZERO), 0);
+		// Under half a tick rounds to 0 (no band).
+		assert_eq!(super::tl_ticks_of(0.0004, ms), 0);
+	}
+
+	#[test]
+	fn ldg3_tl_bytes_off_without_the_env() {
+		// No PAPER_LEDGER / PAPER_LEDGER_WARM / PAPER_LEDGER_WARM_TL in the test environment.
+		assert!(!super::tl_bytes());
 	}
 }
