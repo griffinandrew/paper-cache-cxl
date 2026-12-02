@@ -100,7 +100,12 @@ fn tsc() -> u64 {
 fn every() -> u32 {
 	match EVERY.load(Relaxed) {
 		0 => {
-			let n = std::env::var("GET_STAGES_EVERY").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|&n| n > 0).unwrap_or(16);
+			let n = std::env::var("GET_STAGES_EVERY").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|&n| n > 0).unwrap_or(if cfg!(test) { 16 } else { u32::MAX });
+			// cto: step timing OFF unless GET_STAGES_EVERY=<n> is set (user 2026-11-30: "turn the step timing off by
+			// default"); u32::MAX = off. The unit tests keep 16.
+			if n == u32::MAX {
+				eprintln!("GETSTAGES off (default): set GET_STAGES_EVERY=<n> to time 1 GET in n per thread");
+			}
 			EVERY.store(n, Relaxed);
 			n
 		},
@@ -111,12 +116,18 @@ fn every() -> u32 {
 /// Starts timing this GET if it is this thread's one in `GET_STAGES_EVERY`.
 #[inline]
 pub fn begin() {
+	let every = every();
+	if every == u32::MAX {
+		ON.with(|flag| flag.set(false));
+		return;
+	}
+
 	let n = TICK.with(|tick| {
 		let n = tick.get().wrapping_add(1);
 		tick.set(n);
 		n
 	});
-	let on = n % every() == 0;
+	let on = n % every == 0;
 
 	ON.with(|flag| flag.set(on));
 

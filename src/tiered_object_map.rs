@@ -1030,9 +1030,28 @@ struct ShardCounters {
 	copy_fill_skips: AtomicU64,
 }
 
+/// cto: PAPER_MAP_COUNTERS -- whether the per-shard read/placement counters are kept: `on`, or off by DEFAULT outside
+/// tests (every GET hit bumped its shard's counter, a line every client reading that shard writes). Read once;
+/// announces itself.
+fn map_counters_on() -> bool {
+	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+	*ON.get_or_init(|| {
+		let on = match std::env::var("PAPER_MAP_COUNTERS").ok().as_deref().map(str::trim) {
+			Some("on") | Some("1") => true,
+			Some("off") | Some("0") => false,
+			_ => cfg!(test),
+		};
+		eprintln!("MAPCOUNTERS {}: the split map's per-shard read/placement counters (SPLITSTATS hits) {}", if on { "on" } else { "off" }, if on { "kept" } else { "not kept (0)" });
+		on
+	})
+}
+
 #[inline]
 fn bump(counter: &AtomicU64) {
-	counter.fetch_add(1, Ordering::Relaxed);
+	if map_counters_on() {
+		counter.fetch_add(1, Ordering::Relaxed);
+	}
 }
 
 /// Where a read found its key.
