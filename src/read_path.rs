@@ -116,6 +116,20 @@ impl ReadKnobs {
 
 /// The knobs, read from the environment on first use.
 #[inline]
+/// ctn: PAPER_GET_UNDER_LOCK=1 -- a hit copies its value while the shard read guard is held, with no reference-count
+/// bump and drop (`PaperCache::get_hashed`). Read once; announces itself.
+pub(crate) fn under_lock() -> bool {
+	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+	*ON.get_or_init(|| {
+		let on = std::env::var("PAPER_GET_UNDER_LOCK").is_ok_and(|v| v.trim() == "1");
+		if on {
+			eprintln!("GETUNDERLOCK on: hits copied under the shard read guard, no reference-count bump/drop");
+		}
+		on
+	})
+}
+
 pub(crate) fn knobs() -> ReadKnobs {
 	let word = WORD.load(Ordering::Relaxed);
 

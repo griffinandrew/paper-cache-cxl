@@ -67,6 +67,67 @@ fn signed_or_zero(value: u64) -> u64 {
 /// fields, the 8 size-split gauges are populated only under
 /// `PaperPolicy::LruSizedCompactHybrid` and read zero elsewhere.
 #[derive(Debug)]
+/// ctn: PAPER_LOCAL_COUNTS=1 -- the per-GET request counters (total gets / hits, the served-tier hits) in a slot of the
+/// calling thread's own instead of the shared atomics every client's GET wrote; readers add the slots in.
+#[derive(Default)]
+#[repr(align(128))]
+pub(crate) struct LocalCounts {
+	gets: AtomicU64,
+	hits: AtomicU64,
+	fast: AtomicU64,
+	slow: AtomicU64,
+}
+
+pub(crate) const LOCAL_SLOTS: usize = 64;
+
+/// ctn: PAPER_REQ_COUNTERS -- how a GET counts itself: `shared` (the shared atomics as before), `local`
+/// (a slot of the calling thread's own, summed when read) or `off` (DEFAULT outside tests: not counted at all; total
+/// gets / hits and the served-tier hits stay 0). Read once; announces itself unless shared.
+pub(crate) fn req_counters() -> u8 {
+	static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+
+	*MODE.get_or_init(|| {
+		let mode = match std::env::var("PAPER_REQ_COUNTERS").ok().as_deref().map(str::trim) {
+			Some("shared") => 0,
+			Some("local") => 1,
+			Some("off") => 2,
+			// Default OFF (user 2026-11-30): every client's GET wrote the same lines; the unit tests keep counting.
+			_ => if cfg!(test) { 0 } else { 2 },
+		};
+		match mode {
+			1 => eprintln!("REQCOUNTERS local: per-thread request counters ({LOCAL_SLOTS} slots of 128 B), summed when read"),
+			2 => eprintln!("REQCOUNTERS off: GETs are not counted (total gets / hits and served-tier hits stay 0)"),
+			_ => {},
+		}
+		mode
+	})
+}
+
+#[inline]
+fn local_counts_on() -> bool {
+	req_counters() == 1
+}
+
+/// ctn: the calling thread's counter slot, handed out round-robin on first use.
+#[inline]
+fn local_slot() -> usize {
+	static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+	thread_local! {
+		static SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+	}
+
+	SLOT.with(|s| {
+		let v = s.get();
+		if v != usize::MAX {
+			return v;
+		}
+		let n = NEXT.fetch_add(1, Ordering::Relaxed) % LOCAL_SLOTS;
+		s.set(n);
+		n
+	})
+}
+
 pub struct Status {
 	pid: u32,
 
@@ -119,6 +180,8 @@ pub struct AtomicStatus {
 
 	total_hits: AtomicU64,
 	total_gets: AtomicU64,
+	/// ctn: PAPER_LOCAL_COUNTS=1's per-thread slots.
+	local_counts: Box<[LocalCounts]>,
 	total_sets: AtomicU64,
 	total_dels: AtomicU64,
 
@@ -517,6 +580,7 @@ impl AtomicStatus {
 
 			total_hits: AtomicU64::default(),
 			total_gets: AtomicU64::default(),
+			local_counts: (0..LOCAL_SLOTS).map(|_| LocalCounts::default()).collect(),
 			total_sets: AtomicU64::default(),
 			total_dels: AtomicU64::default(),
 
@@ -693,12 +757,37 @@ impl AtomicStatus {
 	}
 
 	pub fn incr_hits(&self) {
+		if req_counters() == 2 {
+			return;
+		}
+
+		if local_counts_on() {
+			let c = &self.local_counts[local_slot()];
+			c.gets.fetch_add(1, Ordering::Relaxed);
+			c.hits.fetch_add(1, Ordering::Relaxed);
+			return;
+		}
+
 		self.total_gets.fetch_add(1, Ordering::Relaxed);
 		self.total_hits.fetch_add(1, Ordering::Relaxed);
 	}
 
 	pub fn incr_misses(&self) {
+		if req_counters() == 2 {
+			return;
+		}
+
+		if local_counts_on() {
+			self.local_counts[local_slot()].gets.fetch_add(1, Ordering::Relaxed);
+			return;
+		}
+
 		self.total_gets.fetch_add(1, Ordering::Relaxed);
+	}
+
+	/// ctn: the per-thread slots' sum of one counter.
+	fn local_sum(&self, f: impl Fn(&LocalCounts) -> &AtomicU64) -> u64 {
+		self.local_counts.iter().map(|c| f(c).load(Ordering::Relaxed)).sum()
 	}
 
 	pub fn incr_sets(&self) {
@@ -980,9 +1069,15 @@ impl AtomicStatus {
 	#[inline]
 	pub fn incr_served_hit(&self, _tier: crate::Tier) {
 		stat! {
-			let counter = match _tier {
-				crate::Tier::Fast => &self.hybrid_fast_hits,
-				crate::Tier::Slow => &self.hybrid_slow_hits,
+			if req_counters() == 2 {
+				return;
+			}
+
+			let counter = match (local_counts_on(), _tier) {
+				(true, crate::Tier::Fast) => &self.local_counts[local_slot()].fast,
+				(true, crate::Tier::Slow) => &self.local_counts[local_slot()].slow,
+				(false, crate::Tier::Fast) => &self.hybrid_fast_hits,
+				(false, crate::Tier::Slow) => &self.hybrid_slow_hits,
 			};
 
 			counter.fetch_add(1, Ordering::Relaxed);
@@ -1108,8 +1203,8 @@ impl AtomicStatus {
 			phys_fast_bytes_max: crate::phys::fast_bytes_max(),
 			effective_fast_capacity: gate.eff,
 			over_budget_byte_seconds: self.hybrid_over_budget_byte_seconds.load(Ordering::Relaxed),
-			fast_hits: self.hybrid_fast_hits.load(Ordering::Relaxed),
-			slow_hits: self.hybrid_slow_hits.load(Ordering::Relaxed),
+			fast_hits: self.hybrid_fast_hits.load(Ordering::Relaxed) + self.local_sum(|c| &c.fast),
+			slow_hits: self.hybrid_slow_hits.load(Ordering::Relaxed) + self.local_sum(|c| &c.slow),
 			live_tiered_caches: crate::phys::live_tiered_caches(),
 			live_flat_fast_caches: crate::phys::live_flat_fast_caches(),
 			dram_metadata_bytes: self.dram_metadata_bytes(),
@@ -1447,6 +1542,12 @@ impl AtomicStatus {
 
 		self.total_hits.store(0, Ordering::Relaxed);
 		self.total_gets.store(0, Ordering::Relaxed);
+		for c in self.local_counts.iter() {
+			c.gets.store(0, Ordering::Relaxed);
+			c.hits.store(0, Ordering::Relaxed);
+			c.fast.store(0, Ordering::Relaxed);
+			c.slow.store(0, Ordering::Relaxed);
+		}
 		self.total_sets.store(0, Ordering::Relaxed);
 		self.total_dels.store(0, Ordering::Relaxed);
 
@@ -1514,8 +1615,8 @@ impl AtomicStatus {
 			rss,
 			hwm,
 
-			total_hits: self.total_hits.load(Ordering::Relaxed),
-			total_gets: self.total_gets.load(Ordering::Relaxed),
+			total_hits: self.total_hits.load(Ordering::Relaxed) + self.local_sum(|c| &c.hits),
+			total_gets: self.total_gets.load(Ordering::Relaxed) + self.local_sum(|c| &c.gets),
 			total_sets: self.total_sets.load(Ordering::Relaxed),
 			total_dels: self.total_dels.load(Ordering::Relaxed),
 

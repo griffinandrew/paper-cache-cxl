@@ -709,6 +709,56 @@ where
 		// DRAM header before the checks read the first line it fetches.
 		let knobs = crate::read_path::knobs();
 
+		// ctn: PAPER_GET_UNDER_LOCK=1 -- copy the value while the shard read guard is held, with no reference-count
+		// bump and drop: every path that removes, replaces or moves an object takes the shard's write lock, so the
+		// map's own reference keeps the object alive for as long as the guard is held, and the bytes are immutable.
+		if crate::read_path::under_lock() && !crate::sampled::on() {
+			let (served, result) = match self.objects.get_ref(&hashed_key) {
+				Some(object) => {
+					object.value().prefetch(knobs);
+
+					match matches(&*object) && !object.is_expired() {
+						true => {
+							let value = object.value();
+							let tier = value.tier();
+
+							#[cfg(feature = "get_stages")]
+							crate::get_stages::mark(crate::get_stages::CHECK);
+
+							self.status.incr_hits();
+							V::hit_served(&self.status, tier);
+
+							(Some(tier), Ok(value.bytes().to_vec()))
+						},
+
+						false => (None, Err(CacheError::KeyNotFound)),
+					}
+				},
+
+				None => (None, Err(CacheError::KeyNotFound)),
+			};
+
+			if result.is_err() {
+				#[cfg(feature = "get_stages")]
+				crate::get_stages::mark(crate::get_stages::CHECK);
+
+				self.status.incr_misses();
+			}
+
+			#[cfg(feature = "get_stages")]
+			crate::get_stages::mark(crate::get_stages::COPY);
+
+			self.send_get(hashed_key, served)?;
+
+			#[cfg(feature = "get_stages")]
+			{
+				crate::get_stages::mark(crate::get_stages::EVENT);
+				crate::get_stages::finish(served);
+			}
+
+			return result;
+		}
+
 		let snapshot = match self.objects.get_ref(&hashed_key) {
 			Some(object) => {
 				object.value().prefetch(knobs);
