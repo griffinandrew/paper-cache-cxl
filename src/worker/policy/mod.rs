@@ -821,7 +821,10 @@ pub mod migration_queue {
 		}
 
 		// bw: the migration bandwidth budget (`crate::mig_bw`, `PAPER_MIG_BW_MBPS`): a copy over it is not built.
-		if !crate::mig_bw::admit(old_value.len() as u64) {
+		// bw2: only a promotion can be refused; a demotion always goes, and charges the budget.
+		if tier != Tier::Fast {
+			crate::mig_bw::charge(old_value.len() as u64);
+		} else if !crate::mig_bw::admit(old_value.len() as u64) {
 			#[cfg(feature = "mig_stages")]
 			crate::mig_stages::finish(crate::mig_stages::NOT_APPLIED);
 			return false;

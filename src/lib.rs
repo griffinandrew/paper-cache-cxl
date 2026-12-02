@@ -3001,12 +3001,6 @@ where
 			}
 		}
 
-		// bw: the move budget refused this set's room: build it slow rather than past the fast tier's target.
-		if crate::mig_bw::on() && crate::phys::fast_bytes_signed() + value > target {
-			crate::mig_bw::count_slow_set();
-			return Tier::Slow;
-		}
-
 		tier
 	}
 
@@ -3228,11 +3222,6 @@ where
 	#[cfg(feature = "tiered_object_map")]
 	fn sampled_demote_one(&self, n: usize) -> bool {
 		use crate::sampled::{self, Stat};
-
-		// bw: no move budget left (`crate::mig_bw`): no sample, no demotion.
-		if !crate::mig_bw::has_budget() {
-			return false;
-		}
 
 		let Some((key, rank, read)) = self.sampled_pick(Tier::Fast, n, sampled::now()) else {
 			sampled::count(Stat::DemoteEmpty, 1);

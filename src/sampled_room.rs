@@ -93,12 +93,6 @@ fn pick_fast<K: Clone, V>(objects: &ObjectMapRef<K, V>, n: usize, now: u32) -> O
 
 /// Demotes the fast tier's sampled oldest, as `PaperCache::sampled_demote_one`. `false` when the sample found nothing.
 pub(crate) fn demote_one<K: Clone, V>(objects: &ObjectMapRef<K, V>, status: &StatusRef, n: usize) -> bool {
-	// bw: no move budget left (`crate::mig_bw`): no sample, no demotion (the background pass ends, the promoter stops
-	// making room).
-	if !crate::mig_bw::has_budget() {
-		return false;
-	}
-
 	// q3: the hot pool's own CLOCK (`s3_hot_victim`).
 	#[cfg(feature = "get_stages")]
 	let t_pick = crate::set_stages::pick_begin();
@@ -273,6 +267,11 @@ pub(crate) fn make_room_for_promotion<K: Clone, V>(objects: &ObjectMapRef<K, V>,
 
 fn make_room_for_promotion_untimed<K: Clone, V>(objects: &ObjectMapRef<K, V>, status: &StatusRef, key: HashedKey) -> bool {
 	let Some(cfg) = sampled::config() else { return true };
+
+	// bw2: no budget left for the promotion itself (`crate::mig_bw`): make no room for it.
+	if !crate::mig_bw::has_budget() {
+		return;
+	}
 
 	if !cfg.promoter_room {
 		return true;
