@@ -56,6 +56,12 @@
 //! slow hits, which doubles each time a judgment keeps it at 4 (at most `EXPLORE_MAX`) and goes back to `EXPLORE`
 //! when the class turns on.
 //!
+//! ldg5 (ledger v3, `PAPER_LEDGER_COHORT=1`, off by default): THE COHORT LEDGER. A promotion's landing stamps its
+//! epoch mod 4 (bits 26-27; the tick keeps the low 26 bits) and the tick now; a DRAM hit of a P object credits S to
+//! that cohort while the cohort is under `COHORT_H` epochs old, and past that clears P (and the tag) instead. A
+//! cohort is judged when `COHORT_H` old, if its class's k has not changed since it began (else it is dropped as
+//! stale): no epoch is judged on another epoch's hits.
+//!
 //! ldg2: COST MODES (`PAPER_LEDGER_COST`, `crate::ledger_cost`): `full` (the measured time, as above), `busy` (x w
 //! from the process's CPUs' busy fraction over the epoch), `budget` (a token bucket of move time; promotions within it
 //! cost 0). THE VICTIM COMPARISON (`PAPER_LEDGER_VICTIM=1`, `crate::ledger_victim`): a promotion that needs room goes
@@ -83,6 +89,77 @@ pub const R_SHIFT: u32 = 28;
 pub const R: u32 = 3 << R_SHIFT;
 /// The tick, in the low 28 bits.
 pub const TIME: u32 = (1 << R_SHIFT) - 1;
+/// ldg5: under the cohort ledger, a P object's cohort tag (its landing epoch mod 4) in bits 26-27, the tick in the low
+/// 26 bits (a 1 ms tick wraps after 18.6 hours).
+pub const C_SHIFT: u32 = 26;
+pub const C: u32 = 3 << C_SHIFT;
+pub const TIME26: u32 = (1 << C_SHIFT) - 1;
+/// ldg5: the horizon: a promotion earns the DRAM hits of its landing epoch and the next `COHORT_H - 1`, and its
+/// cohort is judged when `COHORT_H` epochs old.
+pub const COHORT_H: u32 = 3;
+/// ldg5: a cohort's k when its class's k changed while it ran: never judged.
+const K_STALE: u8 = 0;
+/// ldg5: the cohort ledger's cohorts judged, dropped as stale (k changed) and dropped as late (judged at 4 or more).
+static COHORTS_JUDGED: AtomicU64 = AtomicU64::new(0);
+static COHORTS_STALE: AtomicU64 = AtomicU64::new(0);
+static COHORTS_LATE: AtomicU64 = AtomicU64::new(0);
+
+/// ldg5: whether the ledger judges promotions by cohort (`PAPER_LEDGER_COHORT=1`): one load after the first call;
+/// never without the ledger.
+#[inline]
+pub fn cohort() -> bool {
+	static CO: OnceLock<bool> = OnceLock::new();
+
+	*CO.get_or_init(|| on() && set("PAPER_LEDGER_COHORT"))
+}
+
+/// ldg5: the stamp's tick: 26 bits under the cohort ledger, else 28.
+#[inline]
+fn tmask() -> u32 {
+	if cohort() { TIME26 } else { TIME }
+}
+
+/// ldg5: what a hit's stamp keeps of the one it found besides R and the tick: P, and the tag under the cohort ledger.
+#[inline]
+fn kept() -> u32 {
+	if cohort() { P | C } else { P }
+}
+
+/// ldg5: a cohort epoch in ticks: the controller's epoch over the sampled tick, at least 1.
+fn cohort_ticks() -> u32 {
+	static E: OnceLock<u32> = OnceLock::new();
+
+	*E.get_or_init(|| {
+		let tick = crate::sampled::config().map_or(Duration::from_millis(1), |c| c.tick);
+		let epoch = config().map_or(Duration::from_secs(1), |c| c.epoch);
+
+		if tick.is_zero() { 1 } else { ((epoch.as_nanos() / tick.as_nanos()) as u32).max(1) }
+	})
+}
+
+/// ldg5: the cohort age, in epochs of `e` ticks, of the P object a hit at tick `now` found as `prev`. Its tag is its
+/// landing epoch mod 4, and each earlier hit came within the horizon (one past it clears P), so the age is the one
+/// value in [gap epochs, gap epochs + COHORT_H - 1] that matches the tag mod 4; `None` when none does.
+pub fn cohort_age(now: u32, prev: u32, e: u32) -> Option<u32> {
+	let e = e.max(1);
+	let gap = now.wrapping_sub(prev) & TIME26;
+	let cur = now / e;
+	let gap_e = cur - now.saturating_sub(gap) / e;
+	let tag = (prev & C) >> C_SHIFT;
+	let d = cur.wrapping_sub(tag).wrapping_sub(gap_e) & 3;
+
+	(d < COHORT_H).then_some(gap_e + d)
+}
+
+/// ldg5: `landed` under the cohort ledger at tick `now`, cohort epochs of `e` ticks: a promotion sets the flag, P, the
+/// tag of epoch `now / e` and the tick now; a demotion clears the flag, P and the tag. R is kept.
+pub fn landed_cohort(stamp: u32, fast: bool, now: u32, e: u32) -> u32 {
+	if fast {
+		(stamp & R) | FLAG | P | (((now / e.max(1)) & 3) << C_SHIFT) | (now & TIME26)
+	} else {
+		stamp & !(FLAG | P | C)
+	}
+}
 
 /// Size classes: class 0 under 128 B, class c in [2^(c+6), 2^(c+7)) B, class 15 2 MiB and up.
 pub const CLASSES: usize = 16;
@@ -276,6 +353,11 @@ pub fn config() -> Option<&'static Config> {
 			if room_own_env() { "own" } else { "target" },
 			u8::from(set("PAPER_LEDGER_EXPLORE_BACKOFF"))
 		);
+		// ldg5: the cohort ledger (`cohort`).
+		eprintln!(
+			"LEDGER v3 on: cohort={} horizon={COHORT_H} tag_bits=26-27 tick_bits=26",
+			u8::from(set("PAPER_LEDGER_COHORT"))
+		);
 
 		// ldg2: the cost mode's and the victim comparison's settings (`crate::ledger_cost`, `crate::ledger_victim`).
 		crate::ledger_cost::init(Duration::from_millis(epoch_ms));
@@ -431,13 +513,13 @@ pub fn r_of(stamp: u32) -> u32 {
 /// The age of `stamp` now, in ticks, wrapping in 28 bits (the flag, P and R are above the tick).
 #[inline]
 pub fn age(now: u32, stamp: u32) -> u32 {
-	now.wrapping_sub(stamp) & TIME
+	now.wrapping_sub(stamp) & tmask()
 }
 
 /// A new item's stamp: the tick now; no flag, P or R.
 #[inline]
 pub fn new_stamp(now: u32) -> u32 {
-	now & TIME
+	now & tmask()
 }
 
 /// R after a hit `gap` ticks after the previous access. In the warm band (gap < `t_l`; `t_l` is 0 with the band off)
@@ -460,7 +542,8 @@ pub fn next_r(r: u32, gap: u32, t_l: u32, life: u32) -> u32 {
 pub fn hit_stamp_with(prev: u32, now: u32, slow: bool, t_l: u32, life: u32) -> u32 {
 	let r = next_r(r_of(prev), age(now, prev), t_l, life);
 
-	(if slow { prev & FLAG } else { 0 }) | (prev & P) | (r << R_SHIFT) | (now & TIME)
+	// ldg5: the tag too, and the tick in 26 bits, under the cohort ledger (`kept`, `tmask`).
+	(if slow { prev & FLAG } else { 0 }) | (prev & kept()) | (r << R_SHIFT) | (now & tmask())
 }
 
 /// What a hit earns its class.
@@ -490,6 +573,11 @@ pub fn credit(prev: u32, slow: bool, gap: u32, t_l: u32) -> Credit {
 /// tick are kept.
 #[inline]
 pub fn landed(stamp: u32, fast: bool) -> u32 {
+	// ldg5: under the cohort ledger, with the landing epoch's tag and the tick now (`landed_cohort`).
+	if cohort() {
+		return landed_cohort(stamp, fast, crate::sampled::now(), cohort_ticks());
+	}
+
 	if fast { stamp | FLAG | P } else { stamp & !(FLAG | P) }
 }
 
@@ -653,7 +741,13 @@ const SLOW_TICKS: usize = 13;
 const SLOW_N: usize = 14;
 /// ldg2: admitted by the gate, refused by the cost budget (`crate::ledger_cost`, PAPER_LEDGER_COST=budget).
 const BUDGET_REFUSED: usize = 15;
-const FIELDS: usize = 16;
+/// ldg5: the cohort ledger's counts per cohort tag (0..4): S credited within the horizon, promotions and their cost;
+/// and fast hits of P objects past the horizon (P cleared, nothing credited).
+const BEN_C: usize = 16;
+const PRO_C: usize = 20;
+const COST_C: usize = 24;
+const EXPIRED_HITS: usize = 28;
+const FIELDS: usize = 29;
 
 static TOTALS: [[AtomicU64; FIELDS]; CLASSES] = [const { [const { AtomicU64::new(0) }; FIELDS] }; CLASSES];
 
@@ -792,7 +886,25 @@ pub fn hit_stamp(prev: u32, now: u32, slow: bool) -> u32 {
 			let len = HIT_LEN.with(Cell::get);
 			let c = class(len);
 
-			note(c, [(BENEFIT_NS, s_ns(c, len)), (P_HITS, 1)]);
+			// ldg5: under the cohort ledger, to its promotion's cohort while under the horizon; past it, nothing, and P
+			// and the tag are cleared.
+			if cohort() {
+				match cohort_age(now, prev, cohort_ticks()) {
+					Some(a) if a < COHORT_H => {
+						let s = s_ns(c, len);
+						let t = ((prev & C) >> C_SHIFT) as usize;
+
+						note(c, [(BENEFIT_NS, s), (P_HITS, 1), (BEN_C + t, s)]);
+					},
+					_ => {
+						note(c, [(EXPIRED_HITS, 1)]);
+
+						return new & !(P | C);
+					},
+				}
+			} else {
+				note(c, [(BENEFIT_NS, s_ns(c, len)), (P_HITS, 1)]);
+			}
 		},
 		Credit::Burst => note(class(HIT_LEN.with(Cell::get)), [(BURST_HITS, 1)]),
 	}
@@ -912,6 +1024,26 @@ pub fn promotion_end(t0: u64, moved: bool) {
 		return;
 	}
 
+	// ldg5: under the cohort ledger, also to the cohort of the epoch it landed in.
+	if cohort() {
+		let t = ((crate::sampled::now() / cohort_ticks()) & 3) as usize;
+
+		note(
+			class(len),
+			[
+				(PROMOS, 1),
+				(LANDED, u64::from(moved)),
+				(COST_NS, copy + room),
+				(ROOM_NS, room),
+				(PROMO_BYTES, u64::from(len)),
+				(PRO_C + t, 1),
+				(COST_C + t, copy + room),
+			],
+		);
+
+		return;
+	}
+
 	note(
 		class(len),
 		[(PROMOS, 1), (LANDED, u64::from(moved)), (COST_NS, copy + room), (ROOM_NS, room), (PROMO_BYTES, u64::from(len))],
@@ -932,12 +1064,27 @@ struct State {
 	last: [[u64; FIELDS]; CLASSES],
 	window: [Window; CLASSES],
 	run: [Run; CLASSES],
+	/// ldg5: the cohort ledger's slots, one per tag: the cohort's epoch + 1 (0: none), each class's k when it began
+	/// (`K_STALE`: changed while it ran), the counts (S, promotions, cost) at the slot's last judgment, and the epoch
+	/// after the last one given a slot (0: none yet).
+	slot_e: [u32; 4],
+	slot_k: [[u8; 4]; CLASSES],
+	base: [[[u64; 3]; 4]; CLASSES],
+	last_reg: u32,
+	/// ldg5: whether a slot's base is its next cohort's start (judged on time); a slot never used, or judged late,
+	/// is not.
+	clean: [bool; 4],
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
 	last: [[0; FIELDS]; CLASSES],
 	window: [Window::ZERO; CLASSES],
 	run: [Run { fast_ticks: 0, fast_n: 0, slow_ticks: 0, slow_n: 0 }; CLASSES],
+	slot_e: [0; 4],
+	slot_k: [[K_STALE; 4]; CLASSES],
+	base: [[[0; 3]; 4]; CLASSES],
+	last_reg: 0,
+	clean: [false; 4],
 });
 
 /// Each class's judged windows, and changes of its k.
@@ -1003,6 +1150,25 @@ pub fn epoch() {
 	let mut guard = STATE.lock().unwrap_or_else(PoisonError::into_inner);
 	let st = &mut *guard;
 
+	// ldg5: the cohort ledger (`cohort`): the cohort epoch now, the slots whose cohort is `COHORT_H` old (judged this
+	// epoch; late at 4 or more, when the slot already took the next cohort's counts), and each class's k before any
+	// judgment.
+	let cur = if cohort() { crate::sampled::now() / cohort_ticks() } else { 0 };
+	let mut done = [false; 4];
+	let mut late = [false; 4];
+	let k_pre: [u8; CLASSES] = std::array::from_fn(|c| K[c].load(Relaxed));
+
+	if cohort() {
+		for t in 0..4 {
+			let owner = st.slot_e[t];
+
+			if owner != 0 && cur >= owner - 1 + COHORT_H {
+				done[t] = true;
+				late[t] = cur >= owner - 1 + 4;
+			}
+		}
+	}
+
 	for c in 0..CLASSES {
 		let now: [u64; FIELDS] = std::array::from_fn(|f| TOTALS[c][f].load(Relaxed));
 		let d: [u64; FIELDS] = std::array::from_fn(|f| now[f].wrapping_sub(st.last[c][f]));
@@ -1035,7 +1201,47 @@ pub fn epoch() {
 
 		CHARGED_NS[c].fetch_add(charged, Relaxed);
 
-		let d = Window { benefit_ns: d[BENEFIT_NS], cost_ns: charged, promos: d[PROMOS], epochs: 0 };
+		// ldg5: under the cohort ledger, the counts of this class's cohorts judged this epoch, begun under the k it has
+		// now only; no such cohort, no judgment.
+		let d = if cohort() {
+			let mut w = Window::ZERO;
+			let mut any = false;
+
+			for t in 0..4 {
+				if !done[t] {
+					continue;
+				}
+
+				let b = [now[BEN_C + t], now[PRO_C + t], now[COST_C + t]];
+				let x: [u64; 3] = std::array::from_fn(|i| b[i].wrapping_sub(st.base[c][t][i]));
+
+				st.base[c][t] = b;
+
+				if x.iter().all(|&v| v == 0) {
+					continue;
+				}
+
+				if late[t] {
+					COHORTS_LATE.fetch_add(1, Relaxed);
+				} else if st.slot_k[c][t] != k {
+					COHORTS_STALE.fetch_add(1, Relaxed);
+				} else {
+					COHORTS_JUDGED.fetch_add(1, Relaxed);
+					w.benefit_ns += x[0];
+					w.promos += x[1];
+					w.cost_ns += crate::ledger_cost::charge(x[2], factor);
+					any = true;
+				}
+			}
+
+			if !any {
+				continue;
+			}
+
+			w
+		} else {
+			Window { benefit_ns: d[BENEFIT_NS], cost_ns: charged, promos: d[PROMOS], epochs: 0 }
+		};
 		let Some((next, w)) = control(k, &mut st.window[c], d, cfg.carry) else { continue };
 
 		JUDGED[c].fetch_add(1, Relaxed);
@@ -1065,6 +1271,61 @@ pub fn epoch() {
 				w.epochs,
 				t_l(crate::sampled::dram_life())
 			);
+		}
+	}
+
+	// ldg5: free the judged slots, then give each cohort epoch since the last one registered its slot, with each class's
+	// k before this epoch's judgments; the cohort now is stale for a class whose k this epoch changed, and for every
+	// class when its slot was judged late (its first counts went with the late cohort).
+	if cohort() {
+		for t in 0..4 {
+			if done[t] {
+				st.slot_e[t] = 0;
+				// Judged on time: its counts were taken, so the slot's base is its next cohort's start.
+				st.clean[t] = !late[t];
+			}
+		}
+
+		let mut e = if st.last_reg == 0 { cur } else { st.last_reg };
+
+		while e <= cur {
+			let t = (e & 3) as usize;
+			// A slot not freed on time (never used, judged late, or still held) holds counts that are not this
+			// cohort's: rebased, and the cohort is stale.
+			let fresh = st.clean[t] && st.slot_e[t] == 0;
+
+			if !fresh {
+				if st.slot_e[t] != 0 {
+					COHORTS_LATE.fetch_add(1, Relaxed);
+				}
+
+				for c in 0..CLASSES {
+					st.base[c][t] = [
+						TOTALS[c][BEN_C + t].load(Relaxed),
+						TOTALS[c][PRO_C + t].load(Relaxed),
+						TOTALS[c][COST_C + t].load(Relaxed),
+					];
+				}
+			}
+
+			st.slot_e[t] = e + 1;
+			st.clean[t] = false;
+
+			for c in 0..CLASSES {
+				st.slot_k[c][t] = if fresh { k_pre[c] } else { K_STALE };
+			}
+
+			e += 1;
+		}
+
+		st.last_reg = cur + 1;
+
+		let t = (cur & 3) as usize;
+
+		for c in 0..CLASSES {
+			if K[c].load(Relaxed) != k_pre[c] {
+				st.slot_k[c][t] = K_STALE;
+			}
 		}
 	}
 }
@@ -1140,6 +1401,19 @@ pub fn dump() {
 			"LEDGER_WARM_TL mode=bytes mean_t_L_us={:.0} epochs={n} touched_gib={:.1} overhead_b={TOUCH_OVERHEAD}",
 			if n == 0 { 0.0 } else { TL_SUM_US.load(Relaxed) as f64 / n as f64 },
 			TOUCHED.load(Relaxed) as f64 / 1_073_741_824.0
+		);
+	}
+
+	// ldg5: the cohort ledger's counts.
+	if cohort() {
+		let expired: u64 = (0..CLASSES).map(|c| TOTALS[c][EXPIRED_HITS].load(Relaxed)).sum();
+
+		eprintln!(
+			"LEDGER_COHORT on=1 horizon={COHORT_H} epoch_ticks={} judged={} stale={} late={} expired_hits={expired}",
+			cohort_ticks(),
+			COHORTS_JUDGED.load(Relaxed),
+			COHORTS_STALE.load(Relaxed),
+			COHORTS_LATE.load(Relaxed)
 		);
 	}
 
@@ -1546,5 +1820,83 @@ mod ldg4_tests {
 		// No PAPER_LEDGER / PAPER_LEDGER_ROOM / PAPER_LEDGER_EXPLORE_BACKOFF in the test environment.
 		assert!(!super::room_own());
 		assert!(!super::backoff());
+	}
+}
+
+#[cfg(test)]
+mod ldg5_tests {
+	use super::{C, C_SHIFT, COHORT_H, FLAG, P, R, R_SHIFT, TIME26, cohort_age, landed_cohort};
+
+	const E: u32 = 1000;
+
+	fn landed_at(now: u32) -> u32 {
+		landed_cohort(2 << R_SHIFT, true, now, E)
+	}
+
+	/// What a hit's stamp keeps under the cohort ledger: P and the tag, R (as it was here), the tick now.
+	fn hit(prev: u32, now: u32) -> u32 {
+		(prev & (P | C | R)) | (now & TIME26)
+	}
+
+	#[test]
+	fn ldg5_fields_cover_the_word_once() {
+		assert_eq!(FLAG | P | R | C | TIME26, u32::MAX);
+		assert_eq!(FLAG & P | P & R | R & C | C & TIME26 | FLAG & TIME26, 0);
+	}
+
+	#[test]
+	fn ldg5_landing_stamps_tag_and_tick_and_keeps_r() {
+		let s = landed_at(5_000);
+
+		assert_eq!(s & (FLAG | P), FLAG | P);
+		assert_eq!((s & C) >> C_SHIFT, 5 & 3);
+		assert_eq!(s & TIME26, 5_000);
+		assert_eq!(s & R, 2 << R_SHIFT);
+
+		// A demotion clears the flag, P and the tag; R and the tick stay.
+		let d = landed_cohort(s, false, 9_999, E);
+
+		assert_eq!(d & (FLAG | P | C), 0);
+		assert_eq!(d & R, 2 << R_SHIFT);
+		assert_eq!(d & TIME26, 5_000);
+	}
+
+	#[test]
+	fn ldg5_cohort_age_within_and_at_the_horizon() {
+		let s = landed_at(5_000);
+
+		assert_eq!(cohort_age(5_400, s, E), Some(0));
+
+		let s1 = hit(s, 5_400);
+
+		assert_eq!(cohort_age(6_100, s1, E), Some(1));
+
+		let s2 = hit(s1, 6_100);
+
+		assert_eq!(cohort_age(7_900, s2, E), Some(2));
+
+		let s3 = hit(s2, 7_900);
+
+		// Epoch 8: three old, the horizon (credits nothing).
+		assert_eq!(cohort_age(8_050, s3, E), Some(COHORT_H));
+	}
+
+	#[test]
+	fn ldg5_cohort_age_does_not_alias_four_epochs_on() {
+		let s = landed_at(5_000);
+
+		// No hit for four epochs: the tag matches epoch 9 mod 4, the gap says four.
+		assert_eq!(cohort_age(9_500, s, E), Some(4));
+		// A hit in epoch 6, then none until epoch 10: five, not one.
+		assert_eq!(cohort_age(10_200, hit(s, 6_500), E), Some(5));
+		// Eight epochs: eight, not zero.
+		assert_eq!(cohort_age(13_001, s, E), Some(8));
+		// A tag no age fits (an earlier hit past the horizon that kept P: none should): None.
+		assert_eq!(cohort_age(8_100, (P | 7_500) & !C, E), None);
+	}
+
+	#[test]
+	fn ldg5_off_without_the_env() {
+		assert!(!super::cohort());
 	}
 }
