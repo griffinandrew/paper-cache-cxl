@@ -3745,6 +3745,9 @@ where
 						for &(key, served) in gets.iter() {
 							self.handle_get(key, served);
 						}
+
+						// ebr: the buffer goes back to the clients
+						crate::event_batch::recycle(gets);
 					},
 
 					WorkerEvent::Set(key, size, resident, _, previous, built, mark, placement) => {

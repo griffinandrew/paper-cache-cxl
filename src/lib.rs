@@ -3862,8 +3862,13 @@ pub(crate) mod event_batch {
 				}
 
 				if batch.gets.capacity() < n {
-					let more = n - batch.gets.len();
-					batch.gets.reserve_exact(more);
+					if batch.gets.is_empty() {
+						// ebr: a buffer the worker handed back (`recycle`), else a new one
+						batch.gets = fresh(n);
+					} else {
+						let more = n - batch.gets.len();
+						batch.gets.reserve_exact(more);
+					}
 				}
 
 				batch.gets.push((key, served));
@@ -3894,10 +3899,68 @@ pub(crate) mod event_batch {
 		let _ = BATCH.try_with(|cell| cell.borrow_mut().flush(&FLUSH_EVENT));
 	}
 
+	static REUSED: AtomicU64 = AtomicU64::new(0);
+	static ALLOCATED: AtomicU64 = AtomicU64::new(0);
+
+	/// How many emptied buffers the pool keeps: 8 clients x a few batches in flight, with room to spare (1 KB each).
+	const POOL_BUFFERS: usize = 1024;
+
+	type Gets = Vec<(HashedKey, Option<Tier>)>;
+
+	/// ebr: emptied batch buffers handed back by the policy worker for the clients' next batches, so a batch costs
+	/// neither an allocation on the client nor a cross-thread free on the worker. Bounded both ways: a full pool drops
+	/// (frees) the buffer, an empty one makes the client allocate.
+	pub(crate) struct Pool {
+		tx: crossbeam_channel::Sender<Gets>,
+		rx: crossbeam_channel::Receiver<Gets>,
+	}
+
+	impl Pool {
+		pub(crate) fn new(buffers: usize) -> Self {
+			let (tx, rx) = crossbeam_channel::bounded(buffers);
+			Pool { tx, rx }
+		}
+
+		/// A buffer with room for `n` gets, and whether it was a handed-back one.
+		pub(crate) fn take(&self, n: usize) -> (Gets, bool) {
+			match self.rx.try_recv() {
+				Ok(gets) if gets.capacity() >= n => (gets, true),
+				_ => (Vec::with_capacity(n), false),
+			}
+		}
+
+		pub(crate) fn give(&self, mut gets: Gets) {
+			gets.clear();
+			let _ = self.tx.try_send(gets);
+		}
+	}
+
+	fn pool() -> &'static Pool {
+		static POOL: OnceLock<Pool> = OnceLock::new();
+
+		POOL.get_or_init(|| Pool::new(POOL_BUFFERS))
+	}
+
+	fn fresh(n: usize) -> Gets {
+		let (gets, reused) = pool().take(n);
+
+		match reused {
+			true => REUSED.fetch_add(1, Relaxed),
+			false => ALLOCATED.fetch_add(1, Relaxed),
+		};
+
+		gets
+	}
+
+	/// The policy worker's half: a handled batch's buffer goes back to the pool.
+	pub fn recycle(gets: Gets) {
+		pool().give(gets);
+	}
+
 	pub fn dump() {
 		if let Some(n) = size() {
 			eprintln!(
-				"EVENTBATCH on n={n} batches={} gets={} flush_full={} flush_before_event={} flush_switch={} flush_exit={} dropped={}",
+				"EVENTBATCH on n={n} batches={} gets={} flush_full={} flush_before_event={} flush_switch={} flush_exit={} dropped={} reused={} allocated={}",
 				BATCHES.load(Relaxed),
 				GETS.load(Relaxed),
 				FLUSH_FULL.load(Relaxed),
@@ -3905,6 +3968,8 @@ pub(crate) mod event_batch {
 				FLUSH_SWITCH.load(Relaxed),
 				FLUSH_EXIT.load(Relaxed),
 				DROPPED.load(Relaxed),
+				REUSED.load(Relaxed),
+				ALLOCATED.load(Relaxed),
 			);
 		}
 	}
@@ -3930,6 +3995,38 @@ pub(crate) mod event_batch {
 					_ => None,
 				})
 				.collect()
+		}
+
+		#[test]
+		fn ebr_a_handed_back_buffer_is_reused_empty() {
+			let pool = Pool::new(4);
+			let mut gets: Gets = Vec::with_capacity(64);
+			gets.push((1, None));
+			let at = gets.as_ptr();
+
+			pool.give(gets);
+			let (again, reused) = pool.take(64);
+			assert!(reused);
+			assert_eq!(again.as_ptr(), at, "the same allocation");
+			assert!(again.is_empty());
+
+			let (_, reused) = pool.take(64);
+			assert!(!reused, "an empty pool allocates");
+		}
+
+		#[test]
+		fn ebr_a_full_pool_drops_and_a_small_buffer_is_not_reused() {
+			let pool = Pool::new(1);
+			pool.give(Vec::with_capacity(64));
+			pool.give(Vec::with_capacity(64));
+
+			let (_, first) = pool.take(64);
+			let (_, second) = pool.take(64);
+			assert!(first && !second, "the pool kept one");
+
+			pool.give(Vec::with_capacity(8));
+			let (gets, reused) = pool.take(64);
+			assert!(!reused && gets.capacity() >= 64);
 		}
 
 		#[test]
